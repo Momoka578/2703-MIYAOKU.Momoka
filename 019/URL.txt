@@ -1,0 +1,1 @@
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-16480.json
