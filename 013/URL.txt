@@ -1,0 +1,1 @@
+https://github.com/find-sec-bugs/juliet-test-suite/blob/master/src/testcases/CWE80_XSS/s02/CWE80_XSS__Servlet_PropertiesFile_01.java
