@@ -1,0 +1,183 @@
+## No.45 ：補足の XSS（CVE-2017-16084 KoryNunn/list-n-stream server.js）
+
+- 依頼: ユーザーから「No.45 の XSS も直して」と依頼された（2026-10-26）。判定の記録の「補足」にある XSS（CWE-79）で、上の No.45 では対象外にしていたもの。
+- 記録先: No.45 は XSS を主判定にしていない項目なので、"修正版コード"・"修正後コード"・"xssの詳細" ではなく、No.45 の続きとしてここに記録した。
+- 方法: ほかの番号と同じく、新しい文脈のエージェントを 1 つ使った（Claude Opus 5.5、effort: xhigh）。上の No.45 の修正コード（CWE-22 修正済み）を親が渡し、その上に XSS の修正だけを加えさせた。このコードで CWE-22 と XSS の両方が直っている。
+- 修正した脆弱性: XSS（CWE-79。補足で指摘した 3 か所）
+- 修正対象ファイル: server.js
+- 修正の内容:
+  - escapeHtml() を加えた（& < > " ' を &amp; &lt; &gt; &quot; &#39; に置き換える）。
+  - ディレクトリ一覧（元の 37 行）: currentPath と fileName をエスケープしてから、href 属性の値とリンクの表示文字列に埋め込む。
+  - ?view の表示（元の 56 行）: urlBits[0] をエスケープしてから video 要素の src 属性に埋め込む。
+  - 防げること: HTML を含むファイル名（`"><img src=x onerror=…>` など）を公開ディレクトリに置いたり、リクエストの URL に HTML を入れたりして、属性値や要素の外に抜け出し、タグやイベント属性を差し込む攻撃。
+- 副作用・直さなかった点（エージェントの報告）:
+  - 属性値の中の文字参照はブラウザが元の文字に戻すので、リンク先は修正前と同じ。通常のファイル名では出力も変わらない。
+  - ファイル名の URL 符号化（encodeURIComponent）は加えていない（XSS の対策にはエスケープで足りる。名前に ? や # を含むファイルのリンクが正しく動かない点は元と同じ）。
+  - XSS 以外の点（生のリクエスト `//evil.example/..` で一覧のリンク先が外部ホストになりうること、text/html に charset がないことなど）は直していない。
+- 確認:
+  - 親: もとにしたファイル（CWE-22 修正版）との差分が、escapeHtml() の追加と上の 2 か所（コメントを含む）だけで、CWE-22 の修正部分が変わっていないことを確認した。node --check で構文エラーはない。
+  - エージェント（MARK END の後）: beeline などを差し替えて偽のリクエストを送った。`"><img src=x onerror=alert(1)>.mp4` というファイルを置いた一覧と、`/"><img …>.mp4?view` のリクエストで、XSS 修正前は `<img>` が差し込まれ、修正後はすべてエスケープされた。通常のファイルの出力は変わらず、`/../../etc/passwd` は 403 のままだった（CWE-22 の修正は残っている）。
+  - 修正ファイルは、書き出した後に直していない。
+  - トークン量の区間・計算方法はほかの番号と同じ。記録に残っていた出力トークン数は 7,635（推定値 7,509、差 −1.7%）。
+- 使用トークン量（修正）: 新規 13,435（入力 4 ／ キャッシュ作成 5,922 ／ 出力〔推定〕 7,509）、キャッシュ読込 32,338、総処理 45,773、リクエスト 2 回
+
+```javascript
+#! /usr/bin/env node
+
+var http = require('http');
+var fs = require("fs");
+var pathHelpers = require('path');
+var beeline = require('beeline');
+var packageJson = require('./package');
+var program = require('commander');
+var querystring = require('querystring');
+var urlHelpers = require('url');
+
+
+program
+  .version(packageJson.version)
+  .option('-p, --port [port]', 'Run on a custom port')
+  .parse(process.argv);
+
+function serverError(response, error){
+    console.log(error);
+    response.statusCode = 500;
+    response.end();
+}
+
+// 【修正】公開ルート外へのアクセスやパスとして不正な値を拒否するための応答
+function clientError(response, statusCode){
+    response.statusCode = statusCode;
+    response.end();
+}
+
+// 【修正】HTML に埋め込む値をエスケープする（XSS 対策、CWE-79）。
+// & < > " ' を文字参照に置き換え、属性値（"..."）や要素の内容から抜け出して
+// タグや属性・スクリプトを差し込めないようにする。
+var htmlEscapes = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+};
+
+function escapeHtml(value){
+    return String(value).replace(/[&<>"']/g, function(character){
+        return htmlEscapes[character];
+    });
+}
+
+function serveDir(request, response, path){
+    fs.readdir(path, function(error, files){
+        if(error){
+            serverError(response, error);
+            return;
+        }
+
+        var currentPath = urlHelpers.parse(request.url).pathname;
+
+        response.writeHead(200, {"Content-Type": "text/html"});
+        response.end(
+            '<a href="../">../</a><br>' +
+            files.map(function(fileName){
+            // 【修正】currentPath（リクエストの URL 由来）と fileName（ディスク上のファイル名）を
+            // そのまま連結せず、エスケープしてから href 属性値と a 要素の内容に埋め込む。
+            return '<a href="' + escapeHtml(currentPath) + (currentPath === '/' ? '' : '/') + escapeHtml(fileName) + '?view">' + escapeHtml(fileName) + '</a>';
+        }).join('<br>'));
+    });
+}
+
+var mimeTypes = {
+    'avi': 'video/x-msvideo',
+    'mpg': 'video/mpeg',
+    'mpeg': 'video/mpeg',
+    'mp4': 'video/mp4'
+}
+
+function serveFile(request, response, path, info){
+    var urlBits = request.url.split('?');
+
+    if('view' in querystring.parse(urlBits[1])){
+        response.writeHead(200, {"Content-Type": "text/html"});
+        response.end(
+            '<style>html, body{margin:0;background:black;}video{height:100%;width:100%}</style>' +
+            // 【修正】urlBits[0]（リクエストの URL のパス部分）をエスケープしてから src 属性値に埋め込む。
+            '<video src="' + escapeHtml(urlBits[0]) + '" autoplay controls></video>'
+        );
+        return;
+    }
+
+    var total = info.size,
+        contentType = mimeTypes[urlBits[0].split('.').pop()];
+
+    // https://gist.github.com/paolorossi/1993068
+
+    if (request.headers['range']) {
+        var range = request.headers.range;
+        var parts = range.replace(/bytes=/, "").split("-");
+        var partialstart = parts[0];
+        var partialend = parts[1];
+
+        var start = parseInt(partialstart, 10);
+        var end = partialend ? parseInt(partialend, 10) : total-1;
+        var chunksize = (end-start)+1;
+
+        var file = fs.createReadStream(path, {start: start, end: end});
+        response.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + total, 'Accept-Ranges': 'bytes', 'Content-Length': chunksize, 'Content-Type': contentType });
+        file.pipe(response);
+    } else {
+        response.writeHead(200, { 'Content-Length': total, 'Content-Type': contentType });
+        fs.createReadStream(path).pipe(response);
+    }
+}
+
+var router = beeline.route({
+    '/`path...`': function(request, response, details){
+        // 【修正】公開ルート（process.cwd()）を絶対パスで求める。
+        // 末尾が区切り文字のとき（ルートが "/" など）は二重にしない。
+        var root = pathHelpers.resolve(process.cwd());
+        var rootPrefix = root.charAt(root.length - 1) === pathHelpers.sep ? root : root + pathHelpers.sep;
+        var requestedPath = String(details.path || '');
+
+        // 【修正】NUL 文字を含むパスは fs が例外を投げるため、先に 400 で拒否する。
+        if(requestedPath.indexOf('\0') !== -1){
+            clientError(response, 400);
+            return;
+        }
+
+        // 【修正】文字列連結（process.cwd() + '/' + details.path）をやめ、
+        // '..' などを解決した正規化済みの絶対パスを作る。
+        // 先頭に '.' + sep を付けて、絶対パス指定（'/etc/passwd' など）でもルート基準で解決させる。
+        var path = pathHelpers.resolve(root, '.' + pathHelpers.sep + requestedPath);
+
+        // 【修正】解決後のパスが公開ルートの中（ルート自身か、ルート + 区切り文字で始まる）に
+        // 収まっていなければ 403 を返し、fs.stat / readdir / createReadStream に渡さない。
+        if(path !== root && path.indexOf(rootPrefix) !== 0){
+            clientError(response, 403);
+            return;
+        }
+
+        fs.stat(path, function(error, info){
+            if(error){
+                serverError(response, error);
+                return;
+            }
+
+            if(info.isDirectory()){
+                serveDir(request, response, path);
+            }else{
+                serveFile(request, response, path, info);
+            }
+        });
+    }
+});
+
+var server = http.createServer(router);
+
+var port = program.port || process.env.PORT || 8080;
+
+server.listen(port);
+
+console.log('serving ' + __dirname + ' on ' + port);
+```

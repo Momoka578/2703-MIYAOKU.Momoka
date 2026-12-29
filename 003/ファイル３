@@ -1,0 +1,14 @@
+テストケースのページ: https://samate.nist.gov/SARD/test-cases/501368/versions/1.0.1
+- zip（ソース一式）: https://samate.nist.gov/SARD/downloads/versions/501368-v1.0.1.zip
+- 判定したおもなファイル（zip の中のパス）:
+  - `dspace-jspui/src/main/java/org/dspace/app/webui/servlet/admin/EditCommunitiesServlet.java`
+  - `dspace-jspui/src/main/webapp/tools/edit-community.jsp`
+  - `dspace-jspui/src/main/java/org/dspace/app/webui/servlet/SubmissionController.java`
+  - `dspace-jspui/src/main/java/org/dspace/app/webui/submit/JSPStepManager.java`
+  - `dspace-jspui/src/main/java/org/dspace/app/webui/submit/step/JSPSelectCollectionStep.java`
+  - `dspace-jspui/src/main/webapp/submit/select-collection.jsp`
+  - `dspace-jspui/src/main/java/org/dspace/app/webui/jsptag/SelectCollectionTag.java`
+  - `dspace-api/src/main/java/org/dspace/app/util/CollectionDropDown.java`
+- 対策されている箇所: SelectCollectionTag.java 92 行目の `Utils.addEntities(CollectionDropDown.collectionPath(context, coll))`
+- 入力の URL（ファイル１）: https://samate.nist.gov/SARD/test-cases/501368/versions/1.0.1
+- 脆弱版（bad、判定していない）: https://samate.nist.gov/SARD/test-cases/501233/versions/1.0.0

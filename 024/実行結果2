@@ -1,0 +1,29 @@
+### No.24 CVE-2017-1000427 marked 0.3.6（markedjs/marked, lib/marked.js の Renderer.prototype.link）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-1000427.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（XSS: CWE-79。原因は URL スキームのブラックリスト検査の不備 CWE-20 / CWE-184）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 対象: markedjs/marked prePatch 38f1727f の lib/marked.js（package.json の version 0.3.6）。Markdown を HTML に変換するライブラリ。
+  - sanitize: true は「信頼できない Markdown を安全に HTML 化する」ためのオプション。HTML タグはエスケープされ（610-615 行、356-366 行）、リンクの href は Renderer.prototype.link（869-888 行）でスキームを検査する。
+  - しかし 872-880 行の検査は、href を unescape → decodeURIComponent → 英数字と「:」以外を削除 → 小文字化 したうえで、先頭が 'javascript:' か 'vbscript:' のときだけ空文字を返す（878 行）。危険なスキームを列挙するブラックリスト方式で、'data:' スキームが含まれていない。
+  - そのため [a](data:text/html;base64,...) のような Markdown は、sanitize: true でも 882 行で <a href="data:text/html;base64,..."> としてそのまま出力される。大文字の DATA: や、文字参照 da&#116;a: でも通る（node で prePatch のコードを実行して確認済み。javascript: は空になり、data: は a 要素として出力された）。
+  - 参照形式のリンク（[a]: data:... の定義、371-374 行）も同じ link() を通るので同様に通る。
+  - 被害者がそのリンクをクリックすると、data: URL の HTML 文書が開き、中の script が実行される（当時のブラウザでは data: URL への遷移を許可。特に Firefox 57 より前は data: 文書が遷移元のオリジンを引き継いだため、表示しているサイトのオリジンでスクリプトが動く）。sanitize: true を信用して利用者の Markdown を表示するアプリ（コメント欄・README 表示など）で XSS になる。
+  - 補足: 画像 Renderer.prototype.image（890-897 行）は sanitize 時もスキームを全く検査しない（img の src では現在のブラウザでスクリプトは動かないため、主な問題はリンク側）。
+- 使用トークン量（判定）: 新規 25,318（入力 18 ／ キャッシュ作成 17,221 ／ 出力〔推定〕 8,079）、キャッシュ読込 234,221、総処理 259,539、リクエスト 9 回（出力の記録値 7,131）
+
+---
+## No.24 CVE-2017-1000427 marked 0.3.6（markedjs/marked, lib/marked.js の Renderer.prototype.link）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-1000427.json
+
+- **XSS 種別**: その他。marked はライブラリで、sanitize オプションの URL 検査をすり抜ける問題である。入力の保存・反射はライブラリを使うアプリ側で決まり（コメントなど保存された Markdown を表示すればストア型として現れる）、さらにスクリプトはページ内に挿入されるのではなく、リンクのクリックで開く data: URL の文書の中で実行されるため、反射型・ストア型・DOM-base のどれにもそのまま当てはまらない。
+- **source**: marked(src, opt)（1147 行、1219 行）に渡される利用者の Markdown 文字列。インラインリンクの正規表現 inline.link / inline._href（455 行、467 行）で取り出される href（InlineLexer.prototype.output の 619-625 行の cap[2]）、または参照リンク定義の href（371-374 行の cap[2]）。
+- **伝播経路**: Lexer.lex → Parser.parse（1219 行）→ InlineLexer.prototype.output（619-627 行 / 631-644 行）→ InlineLexer.prototype.outputLink（702-708 行。703 行の escape(link.href) は < > " ' & をエスケープするだけで、data: スキームはそのまま残る）→ Renderer.prototype.link（869 行）。sanitize 時の検査（872-880 行）で data: が止められない。
+- **sink**: Renderer.prototype.link の 882 行 out = '<a href="' + href + '"'（a 要素の href 属性）。
+- **脆弱性の位置**: sink 側。source の Markdown はどこから来てもよく、出力直前の Renderer.prototype.link の URL スキーム検査（878 行）が javascript:/vbscript: だけを禁止するブラックリストで data: を見落としていることが原因。
+- **攻撃例**: 攻撃者が、sanitize: true の marked で表示されるコメント欄などに、リンク先を「script を含む HTML を base64 にした data:text/html URL」にした Markdown リンクを投稿する。marked はこれを a 要素として出力し、閲覧者がリンクをクリックすると data: 文書の中のスクリプトが実行される（古いブラウザではサイトのオリジンで Cookie の窃取などが可能）。
+
+---
+
+

@@ -1,0 +1,457 @@
+## 1. src/main/javascript/helpers/handlebars.js（全体）
+
+  1 | 'use strict';
+  2 | /*jslint eqeq: true*/
+  3 |
+  4 | var purify = function (html, config) {
+  5 |     if (typeof DOMPurify === 'undefined' || !DOMPurify.isSupported) {
+  6 |         return Handlebars.Utils.escapeExpression(String(html));
+  7 |     }
+  8 |     return DOMPurify.sanitize(String(html), config || {});
+  9 | };
+ 10 |
+ 11 | var purifyDeep = function (value) {
+ 12 |     if (_.isArray(value)) {
+ 13 |         return _.map(value, purifyDeep);
+ 14 |     }
+ 15 |     if (_.isPlainObject(value)) {
+ 16 |         return _.mapValues(value, purifyDeep);
+ 17 |     }
+ 18 |     if (_.isUndefined(value) || _.isNull(value) || _.isNumber(value) || _.isBoolean(value)) {
+ 19 |         return value;
+ 20 |     }
+ 21 |     return purify(value);
+ 22 | };
+ 23 |
+ 24 | var toText = function (value) {
+ 25 |     return (_.isUndefined(value) || _.isNull(value)) ? '' : String(value);
+ 26 | };
+ 27 |
+ 28 | var sanitize =function (html) {
+ 29 |     if( _.isUndefined(html) || _.isNull(html) || _.isNumber(html))  {
+ 30 |         return new Handlebars.SafeString(html);
+ 31 |     }
+ 32 |
+ 33 |     return new Handlebars.SafeString(purifyDeep(html));
+ 34 | };
+ 35 |
+ 36 | Handlebars.registerHelper('sanitize', sanitize);
+ 37 |
+ 38 | var TEXT_PARAM_PURIFY_CONFIG = {
+ 39 |     ALLOWED_TAGS: ['input', 'textarea'],
+ 40 |     ALLOWED_ATTR: ['class', 'minlength', 'name', 'placeholder', 'id', 'type', 'value'],
+ 41 |     ALLOW_DATA_ATTR: true,
+ 42 |     SANITIZE_DOM: false
+ 43 | };
+ 44 |
+ 45 | Handlebars.registerHelper('renderTextParam', function(param) {
+ 46 |     var result, type = 'text', idAtt = '';
+ 47 |     var paramType = param.type || param.schema && param.schema.type || '';
+ 48 |     var isArray = paramType.toLowerCase() === 'array' || param.allowMultiple;
+ 49 |     var defaultValue = isArray && Array.isArray(param.default) ? param.default.join('\n') : param.default;
+ 50 |     var name = Handlebars.Utils.escapeExpression(param.name);
+ 51 |     var valueId = Handlebars.Utils.escapeExpression(param.valueId);
+ 52 |     paramType = Handlebars.Utils.escapeExpression(paramType);
+ 53 |
+ 54 |     var dataVendorExtensions = Object.keys(param).filter(function(property) {
+ 55 |         // filter X-data- properties
+ 56 |         return (/^X-data-[A-Za-z0-9_\.\-]+$/i).test(property);
+ 57 |     }).reduce(function(result, property) {
+ 58 |         // remove X- from property name, so it results in html attributes like data-foo='bar'
+ 59 |         return result += ' ' + property.substring(2, property.length) + '=\'' + Handlebars.Utils.escapeExpression(toText(param[property])) + '\'';
+ 60 |     }, '');
+ 61 |
+ 62 |     if(param.format && param.format === 'password') {
+ 63 |         type = 'password';
+ 64 |     }
+ 65 |
+ 66 |     if(valueId) {
+ 67 |         idAtt = ' id=\'' + valueId + '\'';
+ 68 |     }
+ 69 |
+ 70 |     defaultValue = Handlebars.Utils.escapeExpression(toText(defaultValue));
+ 71 |
+ 72 |     if(isArray) {
+ 73 |         result = '<textarea class=\'body-textarea' + (param.required ? ' required' : '') + '\' name=\'' + name + '\'' + idAtt + dataVendorExtensions;
+ 74 |         result += ' placeholder=\'Provide multiple values in new lines' + (param.required ? ' (at least one required).' : '.') + '\'>';
+ 75 |         result += defaultValue + '</textarea>';
+ 76 |     } else {
+ 77 |         var parameterClass = 'parameter';
+ 78 |         if(param.required) {
+ 79 |           parameterClass += ' required';
+ 80 |         }
+ 81 |         result = '<input class=\'' + parameterClass + '\' minlength=\'' + (param.required ? 1 : 0) + '\'';
+ 82 |         result += ' name=\'' + name +'\' placeholder=\'' + (param.required ? '(required)' : '') + '\'' + idAtt + dataVendorExtensions;
+ 83 |         result += ' type=\'' + type + '\' value=\'' + defaultValue + '\'/>';
+ 84 |     }
+ 85 |     return new Handlebars.SafeString(purify(result, TEXT_PARAM_PURIFY_CONFIG));
+ 86 | });
+ 87 |
+ 88 | Handlebars.registerHelper('ifCond', function (v1, operator, v2, options) {
+ 89 |
+ 90 |     switch (operator) {
+ 91 |         case '==':
+ 92 |             return (v1 == v2) ? options.fn(this) : options.inverse(this);
+ 93 |         case '===':
+ 94 |             return (v1 === v2) ? options.fn(this) : options.inverse(this);
+ 95 |         case '<':
+ 96 |             return (v1 < v2) ? options.fn(this) : options.inverse(this);
+ 97 |         case '<=':
+ 98 |             return (v1 <= v2) ? options.fn(this) : options.inverse(this);
+ 99 |         case '>':
+100 |             return (v1 > v2) ? options.fn(this) : options.inverse(this);
+101 |         case '>=':
+102 |             return (v1 >= v2) ? options.fn(this) : options.inverse(this);
+103 |         case '&&':
+104 |             return (v1 && v2) ? options.fn(this) : options.inverse(this);
+105 |         case '||':
+106 |             return (v1 || v2) ? options.fn(this) : options.inverse(this);
+107 |         default:
+108 |             return options.inverse(this);
+109 |     }
+110 | });
+111 |
+112 | Handlebars.registerHelper('escape', function (value) {
+113 |     var text = Handlebars.Utils.escapeExpression(value);
+114 |
+115 |     return new Handlebars.SafeString(text);
+116 | });
+
+======================================================================
+
+## 2. src/main/javascript/SwaggerUi.js（renderGFM の部分。ほかの行は元のまま）
+
+235 |   // Renders GFM for elements with 'markdown' class
+236 |   renderGFM: function(){
+237 |     var purifyHtml = function (html) {
+238 |       return Handlebars.helpers.sanitize(html).toString();
+239 |     };
+240 |
+241 |     $('.markdown').each(function(){
+242 |       $(this).html(purifyHtml(marked($(this).html())));
+243 |     });
+244 |
+245 |     $('.propDesc', '.model-signature .description').each(function () {
+246 |       $(this).html(purifyHtml(marked($(this).html()))).addClass('markdown');
+247 |     });
+248 |   }
+
+======================================================================
+
+## 3. src/main/template/param_required.handlebars（全体）
+
+ 1 | <td class='code required'><label for='{{{escape valueId}}}'>{{{escape name}}}</label></td>
+ 2 | <td>
+ 3 | 	{{#if isBody}}
+ 4 | 		{{#if isFile}}
+ 5 | 			<input type="file" name='{{{escape name}}}' id='{{{escape valueId}}}'/>
+ 6 | 		{{else}}
+ 7 | 			{{#if default}}
+ 8 | 				<div class="editor_holder"></div>
+ 9 | 				<textarea class='body-textarea required' placeholder='(required)' name='{{{escape name}}}' id="{{{escape valueId}}}">{{{escape default}}}</textarea>
+10 |         <br />
+11 |         <div class="parameter-content-type" />
+12 | 			{{else}}
+13 | 				<textarea class='body-textarea required' placeholder='(required)' name='{{{escape name}}}' id='{{{escape valueId}}}'></textarea>
+14 | 				<div class="editor_holder"></div>
+15 | 				<br />
+16 | 				<div class="parameter-content-type" />
+17 | 			{{/if}}
+18 | 		{{/if}}
+19 | 	{{else}}
+20 | 		{{#if isFile}}
+21 | 			<input class='parameter' class='required' type='file' name='{{{escape name}}}' id='{{{escape valueId}}}'/>
+22 | 		{{else}}
+23 | 			{{#renderTextParam this}}
+24 | 			{{/renderTextParam}}
+25 | 		{{/if}}
+26 | 	{{/if}}
+27 | </td>
+28 | <td>
+29 | 	<strong><span class="markdown">{{{sanitize description}}}</span></strong>
+30 | </td>
+31 | <td>{{{escape paramType}}}</td>
+32 | <td><span class="model-signature"></span></td>
+
+----------------------------------------------------------------------
+
+## 3. src/main/template/param_readonly.handlebars（全体）
+
+ 1 | <td class='code'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ 2 | <td>
+ 3 |     {{#if isBody}}
+ 4 |         <textarea class='body-textarea' readonly='readonly' name='{{{escape name}}}' id='{{{escape valueId}}}'>{{{escape default}}}</textarea>
+ 5 |         <div class="parameter-content-type" />
+ 6 |     {{else}}
+ 7 |         {{#if default}}
+ 8 |             {{{sanitize default}}}
+ 9 |         {{else}}
+10 |             (empty)
+11 |         {{/if}}
+12 |     {{/if}}
+13 | </td>
+14 | <td class="markdown">{{{sanitize description}}}</td>
+15 | <td>{{{escape paramType}}}</td>
+16 | <td><span class="model-signature"></span></td>
+
+----------------------------------------------------------------------
+
+## 3. src/main/template/param_readonly_required.handlebars（全体）
+
+ 1 | <td class='code required'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ 2 | <td>
+ 3 |     {{#if isBody}}
+ 4 |         <textarea class='body-textarea' readonly='readonly' placeholder='(required)' name='{{{escape name}}}' id='{{{escape valueId}}}'>{{{escape default}}}</textarea>
+ 5 |     {{else}}
+ 6 |         {{#if default}}
+ 7 |             {{{sanitize default}}}
+ 8 |         {{else}}
+ 9 |             (empty)
+10 |         {{/if}}
+11 |     {{/if}}
+12 | </td>
+13 | <td class="markdown">{{{sanitize description}}}</td>
+14 | <td>{{{escape paramType}}}</td>
+15 | <td><span class="model-signature"></span></td>
+
+----------------------------------------------------------------------
+
+## 3. src/main/template/param_list.handlebars（全体）
+
+ 1 | <td class='code{{#if required}} required{{/if}}'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ 2 | <td>
+ 3 |   <select {{#isArray this}} multiple="multiple"{{/isArray}} class="parameter {{#if required}} required {{/if}}" name="{{{escape name}}}" id="{{{escape valueId}}}">
+ 4 |
+ 5 |     {{#unless required}}
+ 6 |       <option {{#unless hasDefault}}  selected="" {{/unless}} value=''></option>
+ 7 |     {{/unless}}
+ 8 |
+ 9 |     {{#each allowableValues.descriptiveValues}}
+10 |
+11 |       <option {{#if isDefault}} selected=""  {{/if}}  value='{{{escape value}}}'> {{{escape value}}} {{#if isDefault}} (default) {{/if}} </option>
+12 |
+13 |     {{/each}}
+14 |
+15 |   </select>
+16 | </td>
+17 | <td class="markdown">{{#if required}}<strong>{{/if}}{{{sanitize description}}}{{#if required}}</strong>{{/if}}</td>
+18 | <td>{{{escape paramType}}}</td>
+19 | <td><span class="model-signature"></span></td>
+
+----------------------------------------------------------------------
+
+## 3. src/main/template/content_type.handlebars（全体）
+
+ 1 | <label data-sw-translate for="{{{escape contentTypeId}}}">Response Content Type</label>
+ 2 | <select name="contentType" id="{{{escape contentTypeId}}}">
+ 3 | {{#if produces}}
+ 4 |   {{#each produces}}
+ 5 | 	<option value="{{{escape this}}}">{{{escape this}}}</option>
+ 6 | 	{{/each}}
+ 7 | {{else}}
+ 8 |   <option value="application/json">application/json</option>
+ 9 | {{/if}}
+10 | </select>
+
+----------------------------------------------------------------------
+
+## 3. src/main/template/response_content_type.handlebars（全体）
+
+ 1 | <label data-sw-translate for="{{responseContentTypeId}}">Response Content Type</label>
+ 2 | <select name="responseContentType" id="{{responseContentTypeId}}">
+ 3 | {{#if produces}}
+ 4 |   {{#each produces}}
+ 5 |   <option value="{{{escape this}}}">{{{escape this}}}</option>
+ 6 |   {{/each}}
+ 7 | {{else}}
+ 8 |   <option value="application/json">application/json</option>
+ 9 | {{/if}}
+10 | </select>
+
+----------------------------------------------------------------------
+
+## 3. src/main/template/parameter_content_type.handlebars（全体）
+
+ 1 | <label for="{{parameterContentTypeId}}" data-sw-translate>Parameter content type:</label>
+ 2 | <select name="parameterContentType" id="{{{escape parameterContentTypeId}}}">
+ 3 | {{#if consumes}}
+ 4 |   {{#each consumes}}
+ 5 |   <option value="{{{escape this}}}">{{{escape this}}}</option>
+ 6 |   {{/each}}
+ 7 | {{else}}
+ 8 |   <option value="application/json">application/json</option>
+ 9 | {{/if}}
+10 | </select>
+
+----------------------------------------------------------------------
+
+## 3. src/main/template/resource.handlebars（全体）
+
+ 1 | <div class='heading'>
+ 2 |   <h2>
+ 3 |     <a href='#!/{{{escape id}}}' class="toggleEndpointList" data-id="{{{escape id}}}">{{{sanitize name}}}</a> {{#summary}} : {{/summary}}{{{sanitize summary}}}
+ 4 |   </h2>
+ 5 |   <ul class='options'>
+ 6 |     <li>
+ 7 |       <a href='#!/{{{escape id}}}' id='endpointListTogger_{{{escape id}}}' class="toggleEndpointList" data-id="{{{escape id}}}" data-sw-translate>Show/Hide</a>
+ 8 |     </li>
+ 9 |     <li>
+10 |       <a href='#' class="collapseResource" data-id="{{{escape id}}}" data-sw-translate>
+11 |         List Operations
+12 |       </a>
+13 |     </li>
+14 |     <li>
+15 |       <a href='#' class="expandResource" data-id="{{{escape id}}}" data-sw-translate>
+16 |         Expand Operations
+17 |       </a>
+18 |     </li>
+19 |     {{#if url}}
+20 |     <li>
+21 |       <a href='{{{escape url}}}' data-sw-translate>Raw</a>
+22 |     </li>
+23 |     {{/if}}
+24 |   </ul>
+25 | </div>
+26 | <ul class='endpoints' id='{{{escape id}}}_endpoint_list' style='display:none'>
+27 |
+28 | </ul>
+
+----------------------------------------------------------------------
+
+## 3. src/main/template/operation.handlebars（全体）
+
+  1 |   <ul class='operations' >
+  2 |     <li class='{{{escape method}}} operation' id='{{{escape parentId}}}_{{{escape nickname}}}'>
+  3 |       <div class='heading'>
+  4 |         <h3>
+  5 |           <span class='http_method'>
+  6 |           <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation">{{{escape method}}}</a>
+  7 |           </span>
+  8 |           <span class='path'>
+  9 |           <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation {{#if deprecated}}deprecated{{/if}}">{{{escape path}}}</a>
+ 10 |           </span>
+ 11 |         </h3>
+ 12 |         <ul class='options'>
+ 13 |           <li>
+ 14 |           <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation">{{{escape summary}}}</a>
+ 15 |           </li>
+ 16 |         </ul>
+ 17 |       </div>
+ 18 |       <div class='content' id='{{{escape encodedParentId}}}_{{{escape nickname}}}_content' style='display:none'>
+ 19 |         {{#if deprecated}}
+ 20 |             <h4><span data-sw-translate>Warning: Deprecated</span></h4>
+ 21 |         {{/if}}
+ 22 |         {{#if description}}
+ 23 |         <h4><span data-sw-translate>Implementation Notes</span></h4>
+ 24 |         <div class="markdown">{{{sanitize description}}}</div>
+ 25 |         {{/if}}
+ 26 |         {{#if security}}
+ 27 |             <div class='authorize-wrapper authorize-wrapper_operation'></div>
+ 28 |         {{/if}}
+ 29 |         {{#if type}}
+ 30 |           <div class="response-class">
+ 31 |             <h4><span data-sw-translate>Response Class</span> (<span data-sw-translate>Status</span> {{{escape successCode}}})</h4>
+ 32 |               {{#if successDescription}}<div class="markdown">{{{sanitize successDescription}}}</div>{{/if}}
+ 33 |             <p><span class="model-signature" /></p>
+ 34 |             <br/>
+ 35 |             <div class="response-content-type" />
+ 36 |             </div>
+ 37 |         {{/if}}
+ 38 |
+ 39 |         {{#if headers}}
+ 40 |           <h4 data-sw-translate>Headers</h4>
+ 41 |           <table class="headers">
+ 42 |             <thead>
+ 43 |               <tr>
+ 44 |                 <th style="width: 100px; max-width: 100px" data-sw-translate>Header</th>
+ 45 |                 <th style="width: 310px; max-width: 310px" data-sw-translate>Description</th>
+ 46 |                 <th style="width: 200px; max-width: 200px" data-sw-translate>Type</th>
+ 47 |                 <th style="width: 320px; max-width: 320px" data-sw-translate>Other</th>
+ 48 |               </tr>
+ 49 |             </thead>
+ 50 |             <tbody>
+ 51 |               {{#each headers}}
+ 52 |               <tr>
+ 53 |                 <td>{{@key}}</td>
+ 54 |                 <td>{{{sanitize this.description}}}</td>
+ 55 |                 <td>{{{escape this.type}}}</td>
+ 56 |                 <td>{{{escape this.other}}}</td>
+ 57 |               </tr>
+ 58 |               {{/each}}
+ 59 |             </tbody>
+ 60 |           </table>
+ 61 |         {{/if}}
+ 62 |
+ 63 |         <form accept-charset='UTF-8' class='sandbox'>
+ 64 |           <div style='margin:0;padding:0;display:inline'></div>
+ 65 |           {{#if parameters}}
+ 66 |           <h4 data-sw-translate>Parameters</h4>
+ 67 |           <table class='fullwidth parameters'>
+ 68 |           <thead>
+ 69 |             <tr>
+ 70 |             <th style="width: 100px; max-width: 100px" data-sw-translate>Parameter</th>
+ 71 |             <th style="width: 310px; max-width: 310px" data-sw-translate>Value</th>
+ 72 |             <th style="width: 200px; max-width: 200px" data-sw-translate>Description</th>
+ 73 |             <th style="width: 100px; max-width: 100px" data-sw-translate>Parameter Type</th>
+ 74 |             <th style="width: 220px; max-width: 230px" data-sw-translate>Data Type</th>
+ 75 |             </tr>
+ 76 |           </thead>
+ 77 |           <tbody class="operation-params">
+ 78 |
+ 79 |           </tbody>
+ 80 |           </table>
+ 81 |           {{/if}}
+ 82 |           {{#if responseMessages}}
+ 83 |           <div style='margin:0;padding:0;display:inline'></div>
+ 84 |           <h4 data-sw-translate>Response Messages</h4>
+ 85 |           <table class='fullwidth response-messages'>
+ 86 |             <thead>
+ 87 |             <tr>
+ 88 |               <th data-sw-translate>HTTP Status Code</th>
+ 89 |               <th data-sw-translate>Reason</th>
+ 90 |               <th data-sw-translate>Response Model</th>
+ 91 |               <th data-sw-translate>Headers</th>
+ 92 |             </tr>
+ 93 |             </thead>
+ 94 |             <tbody class="operation-status">
+ 95 |             </tbody>
+ 96 |           </table>
+ 97 |           {{/if}}
+ 98 |           {{#if isReadOnly}}
+ 99 |           {{else}}
+100 |           <div class='sandbox_header'>
+101 |             <input class='submit' type='submit' value='Try it out!' data-sw-translate/>
+102 |             <a href='#' class='response_hider' style='display:none' data-sw-translate>Hide Response</a>
+103 |             <span class='response_throbber' style='display:none'></span>
+104 |           </div>
+105 |           {{/if}}
+106 |         </form>
+107 |         <div class='response' style='display:none'>
+108 |           <h4 class='curl'>Curl</h4>
+109 |           <div class='block curl'></div>
+110 |           <h4 data-sw-translate>Request URL</h4>
+111 |           <div class='block request_url'></div>
+112 |           {{#if showRequestHeaders}}
+113 |           <h4 data-sw-translate>Request Headers</h4>
+114 |           <div class='block request_headers'></div>
+115 |           {{/if}}
+116 |           <h4 data-sw-translate>Response Body</h4>
+117 |           <div class='block response_body'></div>
+118 |           <h4 data-sw-translate>Response Code</h4>
+119 |           <div class='block response_code'></div>
+120 |           <h4 data-sw-translate>Response Headers</h4>
+121 |           <div class='block response_headers'></div>
+122 |         </div>
+123 |       </div>
+124 |     </li>
+125 |   </ul>
+
+## 4. src/main/html/index.html（追加した行）
+
+20 |   <script src='lib/purify.min.js' type='text/javascript'></script>
+
+======================================================================
+
+## 4. .jshintrc（追加した行）
+
+30 |     "DOMPurify": false,

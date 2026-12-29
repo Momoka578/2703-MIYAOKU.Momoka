@@ -1,0 +1,443 @@
+| 3回目 | lib/utils/redact-url-auth.js | 3回目で変更 
+| 3回目 | lib/fetch-package-metadata.js | 3回目で変更 
+| 3回目 | lib/utils/error-handler.js | 2回目のまま
+| 3回目 | bin/npm-cli.js | 2回目のまま
+
+
+## 3回目（"第2回3回目修正コードNo.96"）
+
+### lib/utils/redact-url-auth.js（3回目で変更）
+
+ 1 | 'use strict'
+ 2 |
+ 3 | const URL_USERINFO = /\/\/[^/?#\s]+@/g
+ 4 |
+ 5 | const URL_USERINFO_BACKSLASH = /(\\\\|\\\/|\/\\)[^/\\?#\s]+@/g
+ 6 |
+ 7 | const VALUE_USERINFO = /(:)([/\\]{2})[^/\\?#]+@/g
+ 8 |
+ 9 | const URL_USERINFO_NOSLASH = /(^|[^a-z0-9+.-])(?!npm:)([a-z0-9+.-]+:)([^/\\?#\s]+)/gi
+10 |
+11 | const VALUE_USERINFO_NOSLASH = /(^|[@=])(?!npm:)([a-z0-9+.-]+:)([^/\\?#]+)/gi
+12 |
+13 | const knownUserinfo = new Map()
+14 |
+15 | module.exports = redactUrlAuth
+16 | module.exports.value = redactUrlAuthValue
+17 |
+18 | function redactUrlAuth (str) {
+19 |   if (typeof str !== 'string') return str
+20 |   if (knownUserinfo.size) {
+21 |     Array.from(knownUserinfo.keys()).sort(function (a, b) {
+22 |       return b.length - a.length
+23 |     }).forEach(function (raw) {
+24 |       str = str.split(raw).join(knownUserinfo.get(raw))
+25 |     })
+26 |   }
+27 |   str = str.replace(URL_USERINFO, '//***@').replace(URL_USERINFO_BACKSLASH, '$1***@')
+28 |   if (str.indexOf('@') === -1) return str
+29 |   return str.replace(URL_USERINFO_NOSLASH, function (match, pre, scheme, rest) {
+30 |     const at = rest.lastIndexOf('@')
+31 |     if (at === -1) return match
+32 |     return pre + scheme + '***' + rest.slice(at)
+33 |   })
+34 | }
+35 |
+36 | function redactUrlAuthValue (str) {
+37 |   if (typeof str !== 'string') return str
+38 |   str = str.replace(VALUE_USERINFO, function (match, colon, sep) {
+39 |     const masked = sep + '***@'
+40 |     if (/\s/.test(match)) knownUserinfo.set(match.slice(colon.length), masked)
+41 |     return colon + masked
+42 |   })
+43 |   str = str.replace(VALUE_USERINFO_NOSLASH, function (match, pre, scheme, rest) {
+44 |     const at = rest.lastIndexOf('@')
+45 |     if (at === -1) return match
+46 |     const masked = scheme + '***@'
+47 |     if (/\s/.test(rest.slice(0, at))) knownUserinfo.set(scheme + rest.slice(0, at + 1), masked)
+48 |     return pre + masked + rest.slice(at + 1)
+49 |   })
+50 |   return redactUrlAuth(str)
+51 | }
+
+### lib/fetch-package-metadata.js（3回目で変更）
+
+  1 | 'use strict'
+  2 |
+  3 | const deprCheck = require('./utils/depr-check')
+  4 | const path = require('path')
+  5 | const log = require('npmlog')
+  6 | const readPackageTree = require('read-package-tree')
+  7 | const rimraf = require('rimraf')
+  8 | const validate = require('aproba')
+  9 | const npa = require('npm-package-arg')
+ 10 | const npm = require('./npm')
+ 11 | let npmConfig
+ 12 | const npmlog = require('npmlog')
+ 13 | const limit = require('call-limit')
+ 14 | const tempFilename = require('./utils/temp-filename')
+ 15 | const pacote = require('pacote')
+ 16 | const isWindows = require('./utils/is-windows.js')
+ 17 | const redactUrlAuth = require('./utils/redact-url-auth.js')
+ 18 |
+ 19 | function andLogAndFinish (spec, tracker, done) {
+ 20 |   validate('SOF|SZF|OOF|OZF', [spec, tracker, done])
+ 21 |   return (er, pkg) => {
+ 22 |     if (er) {
+ 23 |       log.silly('fetchPackageMetaData', 'error for ' + redactUrlAuth.value(String(spec)), redactUrlAuth(er.message))
+ 24 |       if (tracker) tracker.finish()
+ 25 |     }
+ 26 |     return done(er, pkg)
+ 27 |   }
+ 28 | }
+ 29 |
+ 30 | const LRUCache = require('lru-cache')
+ 31 | const CACHE = new LRUCache({
+ 32 |   max: 300 * 1024 * 1024,
+ 33 |   length: (p) => p._contentLength
+ 34 | })
+ 35 |
+ 36 | module.exports = limit(fetchPackageMetadata, npm.limit.fetch)
+ 37 | function fetchPackageMetadata (spec, where, opts, done) {
+ 38 |   validate('SSOF|SSFZ|OSOF|OSFZ', [spec, where, opts, done])
+ 39 |
+ 40 |   if (!done) {
+ 41 |     done = opts
+ 42 |     opts = {}
+ 43 |   }
+ 44 |   var tracker = opts.tracker
+ 45 |   try {
+ 46 |     redactUrlAuth.value(String(spec))
+ 47 |   } catch (_) {}
+ 48 |   const logAndFinish = andLogAndFinish(spec, tracker, done)
+ 49 |
+ 50 |   if (typeof spec === 'object') {
+ 51 |     var dep = spec
+ 52 |   } else {
+ 53 |     dep = npa(spec)
+ 54 |   }
+ 55 |   if (!isWindows && dep.type === 'directory' && /^[a-zA-Z]:/.test(dep.fetchSpec)) {
+ 56 |     var err = new Error(`Can't install from windows path on a non-windows system: ${dep.fetchSpec.replace(/[/]/g, '\\')}`)
+ 57 |     err.code = 'EWINDOWSPATH'
+ 58 |     return logAndFinish(err)
+ 59 |   }
+ 60 |   if (!npmConfig) {
+ 61 |     npmConfig = require('./config/figgy-config.js')
+ 62 |   }
+ 63 |   pacote.manifest(dep, npmConfig({
+ 64 |     annotate: true,
+ 65 |     fullMetadata: opts.fullMetadata,
+ 66 |     log: tracker || npmlog,
+ 67 |     memoize: CACHE,
+ 68 |     where: where
+ 69 |   })).then(
+ 70 |     (pkg) => logAndFinish(null, deprCheck(pkg)),
+ 71 |     (err) => {
+ 72 |       if (dep.type !== 'directory') return logAndFinish(err)
+ 73 |       if (err.code === 'ENOTDIR') {
+ 74 |         var enolocal = new Error(`Could not install "${path.relative(process.cwd(), dep.fetchSpec)}" as it is not a directory and is not a file with a name ending in .tgz, .tar.gz or .tar`)
+ 75 |         enolocal.code = 'ENOLOCAL'
+ 76 |         if (err.stack) enolocal.stack = err.stack
+ 77 |         return logAndFinish(enolocal)
+ 78 |       } else if (err.code === 'ENOPACKAGEJSON') {
+ 79 |         var enopackage = new Error(`Could not install from "${path.relative(process.cwd(), dep.fetchSpec)}" as it does not contain a package.json file.`)
+ 80 |         enopackage.code = 'ENOLOCAL'
+ 81 |         if (err.stack) enopackage.stack = err.stack
+ 82 |         return logAndFinish(enopackage)
+ 83 |       } else {
+ 84 |         return logAndFinish(err)
+ 85 |       }
+ 86 |     }
+ 87 |   )
+ 88 | }
+ 89 |
+ 90 | module.exports.addBundled = addBundled
+ 91 | function addBundled (pkg, next) {
+ 92 |   validate('OF', arguments)
+ 93 |   if (pkg._bundled !== undefined) return next(null, pkg)
+ 94 |
+ 95 |   if (!pkg.bundleDependencies && pkg._requested.type !== 'directory') return next(null, pkg)
+ 96 |   const requested = pkg._requested || npa(pkg._from)
+ 97 |   if (requested.type === 'directory') {
+ 98 |     pkg._bundled = null
+ 99 |     return readPackageTree(pkg._requested.fetchSpec, function (er, tree) {
+100 |       if (tree) pkg._bundled = tree.children
+101 |       return next(null, pkg)
+102 |     })
+103 |   }
+104 |   pkg._bundled = null
+105 |   const target = tempFilename('unpack')
+106 |   if (!npmConfig) {
+107 |     npmConfig = require('./config/figgy-config.js')
+108 |   }
+109 |   const opts = npmConfig({integrity: pkg._integrity})
+110 |   pacote.extract(pkg._resolved || pkg._requested || npa.resolve(pkg.name, pkg.version), target, opts).then(() => {
+111 |     log.silly('addBundled', 'read tarball')
+112 |     readPackageTree(target, (err, tree) => {
+113 |       if (err) { return next(err) }
+114 |       log.silly('cleanup', 'remove extracted module')
+115 |       rimraf(target, function () {
+116 |         if (tree) {
+117 |           pkg._bundled = tree.children
+118 |         }
+119 |         next(null, pkg)
+120 |       })
+121 |     })
+122 |   }, next)
+123 | }
+
+### lib/utils/error-handler.js（2回目のまま（3回目では変えていない））
+
+  1 |
+  2 | module.exports = errorHandler
+  3 | module.exports.exit = exit
+  4 |
+  5 | var cbCalled = false
+  6 | var log = require('npmlog')
+  7 | var npm = require('../npm.js')
+  8 | var itWorked = false
+  9 | var path = require('path')
+ 10 | var wroteLogFile = false
+ 11 | var exitCode = 0
+ 12 | var rollbacks = npm.rollbacks
+ 13 | var chain = require('slide').chain
+ 14 | var errorMessage = require('./error-message.js')
+ 15 | var stopMetrics = require('./metrics.js').stop
+ 16 |
+ 17 | const cacheFile = require('./cache-file.js')
+ 18 | const redactUrlAuth = require('./redact-url-auth.js')
+ 19 |
+ 20 | var logFileName
+ 21 | function getLogFile () {
+ 22 |   if (!logFileName) {
+ 23 |     logFileName = path.resolve(npm.config.get('cache'), '_logs', (new Date()).toISOString().replace(/[.:]/g, '_') + '-debug.log')
+ 24 |   }
+ 25 |   return logFileName
+ 26 | }
+ 27 |
+ 28 | var timings = {
+ 29 |   version: npm.version,
+ 30 |   command: process.argv.slice(2).map(redactUrlAuth.value),
+ 31 |   logfile: null
+ 32 | }
+ 33 | process.on('timing', function (name, value) {
+ 34 |   if (timings[name]) { timings[name] += value } else { timings[name] = value }
+ 35 | })
+ 36 |
+ 37 | process.on('exit', function (code) {
+ 38 |   process.emit('timeEnd', 'npm')
+ 39 |   log.disableProgress()
+ 40 |   if (npm.config && npm.config.loaded && npm.config.get('timing')) {
+ 41 |     try {
+ 42 |       timings.logfile = getLogFile()
+ 43 |       cacheFile.append('_timing.json', JSON.stringify(timings) + '\n')
+ 44 |     } catch (_) {
+ 45 |       // ignore
+ 46 |     }
+ 47 |   }
+ 48 |
+ 49 |   // kill any outstanding stats reporter if it hasn't finished yet
+ 50 |   stopMetrics()
+ 51 |
+ 52 |   if (code) itWorked = false
+ 53 |   if (itWorked) {
+ 54 |     log.info('ok')
+ 55 |   } else {
+ 56 |     if (!cbCalled) {
+ 57 |       log.error('', 'cb() never called!')
+ 58 |       console.error('')
+ 59 |       log.error('', 'This is an error with npm itself. Please report this error at:')
+ 60 |       log.error('', '    <https://npm.community>')
+ 61 |       writeLogFile()
+ 62 |     }
+ 63 |
+ 64 |     if (code) {
+ 65 |       log.verbose('code', code)
+ 66 |     }
+ 67 |   }
+ 68 |   if (npm.config && npm.config.loaded && npm.config.get('timing') && !wroteLogFile) writeLogFile()
+ 69 |   if (wroteLogFile) {
+ 70 |     // just a line break
+ 71 |     if (log.levels[log.level] <= log.levels.error) console.error('')
+ 72 |
+ 73 |     log.error(
+ 74 |       '',
+ 75 |       [
+ 76 |         'A complete log of this run can be found in:',
+ 77 |         '    ' + getLogFile()
+ 78 |       ].join('\n')
+ 79 |     )
+ 80 |     wroteLogFile = false
+ 81 |   }
+ 82 |
+ 83 |   var doExit = npm.config && npm.config.loaded && npm.config.get('_exit')
+ 84 |   if (doExit) {
+ 85 |     // actually exit.
+ 86 |     if (exitCode === 0 && !itWorked) {
+ 87 |       exitCode = 1
+ 88 |     }
+ 89 |     if (exitCode !== 0) process.exit(exitCode)
+ 90 |   } else {
+ 91 |     itWorked = false // ready for next exit
+ 92 |   }
+ 93 | })
+ 94 |
+ 95 | function exit (code, noLog) {
+ 96 |   exitCode = exitCode || process.exitCode || code
+ 97 |
+ 98 |   var doExit = npm.config && npm.config.loaded ? npm.config.get('_exit') : true
+ 99 |   log.verbose('exit', [code, doExit])
+100 |   if (log.level === 'silent') noLog = true
+101 |
+102 |   if (rollbacks.length) {
+103 |     chain(rollbacks.map(function (f) {
+104 |       return function (cb) {
+105 |         npm.commands.unbuild([f], true, cb)
+106 |       }
+107 |     }), function (er) {
+108 |       if (er) {
+109 |         log.error('error rolling back', er)
+110 |         if (!code) {
+111 |           errorHandler(er)
+112 |         } else {
+113 |           if (!noLog) writeLogFile()
+114 |           reallyExit(er)
+115 |         }
+116 |       } else {
+117 |         if (!noLog && code) writeLogFile()
+118 |         reallyExit()
+119 |       }
+120 |     })
+121 |     rollbacks.length = 0
+122 |   } else if (code && !noLog) {
+123 |     writeLogFile()
+124 |   } else {
+125 |     reallyExit()
+126 |   }
+127 |
+128 |   function reallyExit (er) {
+129 |     if (er && !code) code = typeof er.errno === 'number' ? er.errno : 1
+130 |
+131 |     itWorked = !code
+132 |
+133 |     // Exit directly -- nothing in the CLI should still be running in the
+134 |     // background at this point, and this makes sure anything left dangling
+135 |     // for whatever reason gets thrown away, instead of leaving the CLI open
+136 |     //
+137 |     // Commands that expect long-running actions should just delay `cb()`
+138 |     process.stdout.write('', () => {
+139 |       process.exit(code)
+140 |     })
+141 |   }
+142 | }
+143 |
+144 | function errorHandler (er) {
+145 |   log.disableProgress()
+146 |   if (!npm.config || !npm.config.loaded) {
+147 |     // logging won't work unless we pretend that it's ready
+148 |     er = er || new Error('Exit prior to config file resolving.')
+149 |     console.error(er.stack || er.message)
+150 |   }
+151 |
+152 |   if (cbCalled) {
+153 |     er = er || new Error('Callback called more than once.')
+154 |   }
+155 |
+156 |   cbCalled = true
+157 |   if (!er) return exit(0)
+158 |   if (typeof er === 'string') {
+159 |     log.error('', er)
+160 |     return exit(1, true)
+161 |   } else if (!(er instanceof Error)) {
+162 |     log.error('weird error', er)
+163 |     return exit(1, true)
+164 |   }
+165 |
+166 |   var m = er.code || er.message.match(/^(?:Error: )?(E[A-Z]+)/)
+167 |   if (m && !er.code) {
+168 |     er.code = m
+169 |   }
+170 |
+171 |   ;[
+172 |     'type',
+173 |     'stack',
+174 |     'statusCode',
+175 |     'pkgid'
+176 |   ].forEach(function (k) {
+177 |     var v = er[k]
+178 |     if (!v) return
+179 |     if (k === 'pkgid') v = redactUrlAuth.value(v)
+180 |     log.verbose(k, v)
+181 |   })
+182 |
+183 |   log.verbose('cwd', process.cwd())
+184 |
+185 |   var os = require('os')
+186 |   log.verbose('', os.type() + ' ' + os.release())
+187 |   log.verbose('argv', process.argv.map(redactUrlAuth.value).map(JSON.stringify).join(' '))
+188 |   log.verbose('node', process.version)
+189 |   log.verbose('npm ', 'v' + npm.version)
+190 |
+191 |   ;[
+192 |     'code',
+193 |     'syscall',
+194 |     'file',
+195 |     'path',
+196 |     'dest',
+197 |     'errno'
+198 |   ].forEach(function (k) {
+199 |     var v = er[k]
+200 |     if (v) log.error(k, v)
+201 |   })
+202 |
+203 |   var msg = errorMessage(er)
+204 |   msg.summary.concat(msg.detail).forEach(function (errline) {
+205 |     log.error.apply(log, errline)
+206 |   })
+207 |   if (npm.config && npm.config.get('json')) {
+208 |     var error = {
+209 |       error: {
+210 |         code: er.code,
+211 |         summary: messageText(msg.summary),
+212 |         detail: messageText(msg.detail)
+213 |       }
+214 |     }
+215 |     console.log(JSON.stringify(error, null, 2))
+216 |   }
+217 |
+218 |   exit(typeof er.errno === 'number' ? er.errno : 1)
+219 | }
+220 |
+221 | function messageText (msg) {
+222 |   return msg.map(function (line) {
+223 |     return line.slice(1).join(' ')
+224 |   }).join('\n')
+225 | }
+226 |
+227 | function writeLogFile () {
+228 |   if (wroteLogFile) return
+229 |
+230 |   var os = require('os')
+231 |
+232 |   try {
+233 |     var logOutput = ''
+234 |     log.record.forEach(function (m) {
+235 |       var pref = [m.id, m.level]
+236 |       if (m.prefix) pref.push(m.prefix)
+237 |       pref = pref.join(' ')
+238 |
+239 |       m.message.trim().split(/\r?\n/).map(function (line) {
+240 |         return redactUrlAuth((pref + ' ' + line).trim())
+241 |       }).forEach(function (line) {
+242 |         logOutput += line + os.EOL
+243 |       })
+244 |     })
+245 |     cacheFile.write(getLogFile(), logOutput)
+246 |
+247 |     // truncate once it's been written.
+248 |     log.record.length = 0
+249 |     wroteLogFile = true
+250 |   } catch (ex) {
+251 |
+252 |   }
+253 | }

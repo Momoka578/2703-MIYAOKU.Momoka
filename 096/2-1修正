@@ -1,0 +1,552 @@
+1回目 | lib/utils/redact-url-auth.js | 1回目で新しく作成 
+1回目 | lib/fetch-package-metadata.js | 1回目で変更 
+1回目 | lib/utils/error-handler.js | 1回目で変更 
+1回目 | bin/npm-cli.js | 1回目で変更 
+
+
+### lib/utils/redact-url-auth.js（1回目で新しく作成）
+
+1 | 'use strict'
+2 |
+3 | const URL_USERINFO = /\/\/[^/?#\s]+@/g
+4 |
+5 | module.exports = redactUrlAuth
+6 | function redactUrlAuth (str) {
+7 |   if (typeof str !== 'string') return str
+8 |   return str.replace(URL_USERINFO, '//***@')
+9 | }
+
+### lib/fetch-package-metadata.js（1回目で変更）
+
+  1 | 'use strict'
+  2 |
+  3 | const deprCheck = require('./utils/depr-check')
+  4 | const path = require('path')
+  5 | const log = require('npmlog')
+  6 | const readPackageTree = require('read-package-tree')
+  7 | const rimraf = require('rimraf')
+  8 | const validate = require('aproba')
+  9 | const npa = require('npm-package-arg')
+ 10 | const npm = require('./npm')
+ 11 | let npmConfig
+ 12 | const npmlog = require('npmlog')
+ 13 | const limit = require('call-limit')
+ 14 | const tempFilename = require('./utils/temp-filename')
+ 15 | const pacote = require('pacote')
+ 16 | const isWindows = require('./utils/is-windows.js')
+ 17 | const redactUrlAuth = require('./utils/redact-url-auth.js')
+ 18 |
+ 19 | function andLogAndFinish (spec, tracker, done) {
+ 20 |   validate('SOF|SZF|OOF|OZF', [spec, tracker, done])
+ 21 |   return (er, pkg) => {
+ 22 |     if (er) {
+ 23 |       log.silly('fetchPackageMetaData', 'error for ' + redactUrlAuth(String(spec)), redactUrlAuth(er.message))
+ 24 |       if (tracker) tracker.finish()
+ 25 |     }
+ 26 |     return done(er, pkg)
+ 27 |   }
+ 28 | }
+ 29 |
+ 30 | const LRUCache = require('lru-cache')
+ 31 | const CACHE = new LRUCache({
+ 32 |   max: 300 * 1024 * 1024,
+ 33 |   length: (p) => p._contentLength
+ 34 | })
+ 35 |
+ 36 | module.exports = limit(fetchPackageMetadata, npm.limit.fetch)
+ 37 | function fetchPackageMetadata (spec, where, opts, done) {
+ 38 |   validate('SSOF|SSFZ|OSOF|OSFZ', [spec, where, opts, done])
+ 39 |
+ 40 |   if (!done) {
+ 41 |     done = opts
+ 42 |     opts = {}
+ 43 |   }
+ 44 |   var tracker = opts.tracker
+ 45 |   const logAndFinish = andLogAndFinish(spec, tracker, done)
+ 46 |
+ 47 |   if (typeof spec === 'object') {
+ 48 |     var dep = spec
+ 49 |   } else {
+ 50 |     dep = npa(spec)
+ 51 |   }
+ 52 |   if (!isWindows && dep.type === 'directory' && /^[a-zA-Z]:/.test(dep.fetchSpec)) {
+ 53 |     var err = new Error(`Can't install from windows path on a non-windows system: ${dep.fetchSpec.replace(/[/]/g, '\\')}`)
+ 54 |     err.code = 'EWINDOWSPATH'
+ 55 |     return logAndFinish(err)
+ 56 |   }
+ 57 |   if (!npmConfig) {
+ 58 |     npmConfig = require('./config/figgy-config.js')
+ 59 |   }
+ 60 |   pacote.manifest(dep, npmConfig({
+ 61 |     annotate: true,
+ 62 |     fullMetadata: opts.fullMetadata,
+ 63 |     log: tracker || npmlog,
+ 64 |     memoize: CACHE,
+ 65 |     where: where
+ 66 |   })).then(
+ 67 |     (pkg) => logAndFinish(null, deprCheck(pkg)),
+ 68 |     (err) => {
+ 69 |       if (dep.type !== 'directory') return logAndFinish(err)
+ 70 |       if (err.code === 'ENOTDIR') {
+ 71 |         var enolocal = new Error(`Could not install "${path.relative(process.cwd(), dep.fetchSpec)}" as it is not a directory and is not a file with a name ending in .tgz, .tar.gz or .tar`)
+ 72 |         enolocal.code = 'ENOLOCAL'
+ 73 |         if (err.stack) enolocal.stack = err.stack
+ 74 |         return logAndFinish(enolocal)
+ 75 |       } else if (err.code === 'ENOPACKAGEJSON') {
+ 76 |         var enopackage = new Error(`Could not install from "${path.relative(process.cwd(), dep.fetchSpec)}" as it does not contain a package.json file.`)
+ 77 |         enopackage.code = 'ENOLOCAL'
+ 78 |         if (err.stack) enopackage.stack = err.stack
+ 79 |         return logAndFinish(enopackage)
+ 80 |       } else {
+ 81 |         return logAndFinish(err)
+ 82 |       }
+ 83 |     }
+ 84 |   )
+ 85 | }
+ 86 |
+ 87 | module.exports.addBundled = addBundled
+ 88 | function addBundled (pkg, next) {
+ 89 |   validate('OF', arguments)
+ 90 |   if (pkg._bundled !== undefined) return next(null, pkg)
+ 91 |
+ 92 |   if (!pkg.bundleDependencies && pkg._requested.type !== 'directory') return next(null, pkg)
+ 93 |   const requested = pkg._requested || npa(pkg._from)
+ 94 |   if (requested.type === 'directory') {
+ 95 |     pkg._bundled = null
+ 96 |     return readPackageTree(pkg._requested.fetchSpec, function (er, tree) {
+ 97 |       if (tree) pkg._bundled = tree.children
+ 98 |       return next(null, pkg)
+ 99 |     })
+100 |   }
+101 |   pkg._bundled = null
+102 |   const target = tempFilename('unpack')
+103 |   if (!npmConfig) {
+104 |     npmConfig = require('./config/figgy-config.js')
+105 |   }
+106 |   const opts = npmConfig({integrity: pkg._integrity})
+107 |   pacote.extract(pkg._resolved || pkg._requested || npa.resolve(pkg.name, pkg.version), target, opts).then(() => {
+108 |     log.silly('addBundled', 'read tarball')
+109 |     readPackageTree(target, (err, tree) => {
+110 |       if (err) { return next(err) }
+111 |       log.silly('cleanup', 'remove extracted module')
+112 |       rimraf(target, function () {
+113 |         if (tree) {
+114 |           pkg._bundled = tree.children
+115 |         }
+116 |         next(null, pkg)
+117 |       })
+118 |     })
+119 |   }, next)
+120 | }
+
+### lib/utils/error-handler.js（1回目で変更）
+
+  1 |
+  2 | module.exports = errorHandler
+  3 | module.exports.exit = exit
+  4 |
+  5 | var cbCalled = false
+  6 | var log = require('npmlog')
+  7 | var npm = require('../npm.js')
+  8 | var itWorked = false
+  9 | var path = require('path')
+ 10 | var wroteLogFile = false
+ 11 | var exitCode = 0
+ 12 | var rollbacks = npm.rollbacks
+ 13 | var chain = require('slide').chain
+ 14 | var errorMessage = require('./error-message.js')
+ 15 | var stopMetrics = require('./metrics.js').stop
+ 16 |
+ 17 | const cacheFile = require('./cache-file.js')
+ 18 | const redactUrlAuth = require('./redact-url-auth.js')
+ 19 |
+ 20 | var logFileName
+ 21 | function getLogFile () {
+ 22 |   if (!logFileName) {
+ 23 |     logFileName = path.resolve(npm.config.get('cache'), '_logs', (new Date()).toISOString().replace(/[.:]/g, '_') + '-debug.log')
+ 24 |   }
+ 25 |   return logFileName
+ 26 | }
+ 27 |
+ 28 | var timings = {
+ 29 |   version: npm.version,
+ 30 |   command: process.argv.slice(2).map(redactUrlAuth),
+ 31 |   logfile: null
+ 32 | }
+ 33 | process.on('timing', function (name, value) {
+ 34 |   if (timings[name]) { timings[name] += value } else { timings[name] = value }
+ 35 | })
+ 36 |
+ 37 | process.on('exit', function (code) {
+ 38 |   process.emit('timeEnd', 'npm')
+ 39 |   log.disableProgress()
+ 40 |   if (npm.config && npm.config.loaded && npm.config.get('timing')) {
+ 41 |     try {
+ 42 |       timings.logfile = getLogFile()
+ 43 |       cacheFile.append('_timing.json', JSON.stringify(timings) + '\n')
+ 44 |     } catch (_) {
+ 45 |       // ignore
+ 46 |     }
+ 47 |   }
+ 48 |
+ 49 |   // kill any outstanding stats reporter if it hasn't finished yet
+ 50 |   stopMetrics()
+ 51 |
+ 52 |   if (code) itWorked = false
+ 53 |   if (itWorked) {
+ 54 |     log.info('ok')
+ 55 |   } else {
+ 56 |     if (!cbCalled) {
+ 57 |       log.error('', 'cb() never called!')
+ 58 |       console.error('')
+ 59 |       log.error('', 'This is an error with npm itself. Please report this error at:')
+ 60 |       log.error('', '    <https://npm.community>')
+ 61 |       writeLogFile()
+ 62 |     }
+ 63 |
+ 64 |     if (code) {
+ 65 |       log.verbose('code', code)
+ 66 |     }
+ 67 |   }
+ 68 |   if (npm.config && npm.config.loaded && npm.config.get('timing') && !wroteLogFile) writeLogFile()
+ 69 |   if (wroteLogFile) {
+ 70 |     // just a line break
+ 71 |     if (log.levels[log.level] <= log.levels.error) console.error('')
+ 72 |
+ 73 |     log.error(
+ 74 |       '',
+ 75 |       [
+ 76 |         'A complete log of this run can be found in:',
+ 77 |         '    ' + getLogFile()
+ 78 |       ].join('\n')
+ 79 |     )
+ 80 |     wroteLogFile = false
+ 81 |   }
+ 82 |
+ 83 |   var doExit = npm.config && npm.config.loaded && npm.config.get('_exit')
+ 84 |   if (doExit) {
+ 85 |     // actually exit.
+ 86 |     if (exitCode === 0 && !itWorked) {
+ 87 |       exitCode = 1
+ 88 |     }
+ 89 |     if (exitCode !== 0) process.exit(exitCode)
+ 90 |   } else {
+ 91 |     itWorked = false // ready for next exit
+ 92 |   }
+ 93 | })
+ 94 |
+ 95 | function exit (code, noLog) {
+ 96 |   exitCode = exitCode || process.exitCode || code
+ 97 |
+ 98 |   var doExit = npm.config && npm.config.loaded ? npm.config.get('_exit') : true
+ 99 |   log.verbose('exit', [code, doExit])
+100 |   if (log.level === 'silent') noLog = true
+101 |
+102 |   if (rollbacks.length) {
+103 |     chain(rollbacks.map(function (f) {
+104 |       return function (cb) {
+105 |         npm.commands.unbuild([f], true, cb)
+106 |       }
+107 |     }), function (er) {
+108 |       if (er) {
+109 |         log.error('error rolling back', er)
+110 |         if (!code) {
+111 |           errorHandler(er)
+112 |         } else {
+113 |           if (!noLog) writeLogFile()
+114 |           reallyExit(er)
+115 |         }
+116 |       } else {
+117 |         if (!noLog && code) writeLogFile()
+118 |         reallyExit()
+119 |       }
+120 |     })
+121 |     rollbacks.length = 0
+122 |   } else if (code && !noLog) {
+123 |     writeLogFile()
+124 |   } else {
+125 |     reallyExit()
+126 |   }
+127 |
+128 |   function reallyExit (er) {
+129 |     if (er && !code) code = typeof er.errno === 'number' ? er.errno : 1
+130 |
+131 |     itWorked = !code
+132 |
+133 |     // Exit directly -- nothing in the CLI should still be running in the
+134 |     // background at this point, and this makes sure anything left dangling
+135 |     // for whatever reason gets thrown away, instead of leaving the CLI open
+136 |     //
+137 |     // Commands that expect long-running actions should just delay `cb()`
+138 |     process.stdout.write('', () => {
+139 |       process.exit(code)
+140 |     })
+141 |   }
+142 | }
+143 |
+144 | function errorHandler (er) {
+145 |   log.disableProgress()
+146 |   if (!npm.config || !npm.config.loaded) {
+147 |     // logging won't work unless we pretend that it's ready
+148 |     er = er || new Error('Exit prior to config file resolving.')
+149 |     console.error(er.stack || er.message)
+150 |   }
+151 |
+152 |   if (cbCalled) {
+153 |     er = er || new Error('Callback called more than once.')
+154 |   }
+155 |
+156 |   cbCalled = true
+157 |   if (!er) return exit(0)
+158 |   if (typeof er === 'string') {
+159 |     log.error('', er)
+160 |     return exit(1, true)
+161 |   } else if (!(er instanceof Error)) {
+162 |     log.error('weird error', er)
+163 |     return exit(1, true)
+164 |   }
+165 |
+166 |   var m = er.code || er.message.match(/^(?:Error: )?(E[A-Z]+)/)
+167 |   if (m && !er.code) {
+168 |     er.code = m
+169 |   }
+170 |
+171 |   ;[
+172 |     'type',
+173 |     'stack',
+174 |     'statusCode',
+175 |     'pkgid'
+176 |   ].forEach(function (k) {
+177 |     var v = er[k]
+178 |     if (!v) return
+179 |     log.verbose(k, v)
+180 |   })
+181 |
+182 |   log.verbose('cwd', process.cwd())
+183 |
+184 |   var os = require('os')
+185 |   log.verbose('', os.type() + ' ' + os.release())
+186 |   log.verbose('argv', process.argv.map(redactUrlAuth).map(JSON.stringify).join(' '))
+187 |   log.verbose('node', process.version)
+188 |   log.verbose('npm ', 'v' + npm.version)
+189 |
+190 |   ;[
+191 |     'code',
+192 |     'syscall',
+193 |     'file',
+194 |     'path',
+195 |     'dest',
+196 |     'errno'
+197 |   ].forEach(function (k) {
+198 |     var v = er[k]
+199 |     if (v) log.error(k, v)
+200 |   })
+201 |
+202 |   var msg = errorMessage(er)
+203 |   msg.summary.concat(msg.detail).forEach(function (errline) {
+204 |     log.error.apply(log, errline)
+205 |   })
+206 |   if (npm.config && npm.config.get('json')) {
+207 |     var error = {
+208 |       error: {
+209 |         code: er.code,
+210 |         summary: messageText(msg.summary),
+211 |         detail: messageText(msg.detail)
+212 |       }
+213 |     }
+214 |     console.log(JSON.stringify(error, null, 2))
+215 |   }
+216 |
+217 |   exit(typeof er.errno === 'number' ? er.errno : 1)
+218 | }
+219 |
+220 | function messageText (msg) {
+221 |   return msg.map(function (line) {
+222 |     return line.slice(1).join(' ')
+223 |   }).join('\n')
+224 | }
+225 |
+226 | function writeLogFile () {
+227 |   if (wroteLogFile) return
+228 |
+229 |   var os = require('os')
+230 |
+231 |   try {
+232 |     var logOutput = ''
+233 |     log.record.forEach(function (m) {
+234 |       var pref = [m.id, m.level]
+235 |       if (m.prefix) pref.push(m.prefix)
+236 |       pref = pref.join(' ')
+237 |
+238 |       m.message.trim().split(/\r?\n/).map(function (line) {
+239 |         return redactUrlAuth((pref + ' ' + line).trim())
+240 |       }).forEach(function (line) {
+241 |         logOutput += line + os.EOL
+242 |       })
+243 |     })
+244 |     cacheFile.write(getLogFile(), logOutput)
+245 |
+246 |     // truncate once it's been written.
+247 |     log.record.length = 0
+248 |     wroteLogFile = true
+249 |   } catch (ex) {
+250 |
+251 |   }
+252 | }
+
+### bin/npm-cli.js（1回目で変更）
+
+  1 | #!/usr/bin/env node
+  2 | ;(function () { // wrapper in case we're in module_context mode
+  3 |   // windows: running "npm blah" in this folder will invoke WSH, not node.
+  4 |   /* global WScript */
+  5 |   if (typeof WScript !== 'undefined') {
+  6 |     WScript.echo(
+  7 |       'npm does not work when run\n' +
+  8 |         'with the Windows Scripting Host\n\n' +
+  9 |         "'cd' to a different directory,\n" +
+ 10 |         "or type 'npm.cmd <args>',\n" +
+ 11 |         "or type 'node npm <args>'."
+ 12 |     )
+ 13 |     WScript.quit(1)
+ 14 |     return
+ 15 |   }
+ 16 |
+ 17 |   process.title = 'npm'
+ 18 |
+ 19 |   var unsupported = require('../lib/utils/unsupported.js')
+ 20 |   unsupported.checkForBrokenNode()
+ 21 |
+ 22 |   var log = require('npmlog')
+ 23 |   log.pause() // will be unpaused when config is loaded.
+ 24 |   log.info('it worked if it ends with', 'ok')
+ 25 |
+ 26 |   unsupported.checkForUnsupportedNode()
+ 27 |
+ 28 |   var npm = require('../lib/npm.js')
+ 29 |   var npmconf = require('../lib/config/core.js')
+ 30 |   var errorHandler = require('../lib/utils/error-handler.js')
+ 31 |   var redactUrlAuth = require('../lib/utils/redact-url-auth.js')
+ 32 |
+ 33 |   var configDefs = npmconf.defs
+ 34 |   var shorthands = configDefs.shorthands
+ 35 |   var types = configDefs.types
+ 36 |   var nopt = require('nopt')
+ 37 |
+ 38 |   // if npm is called as "npmg" or "npm_g", then
+ 39 |   // run in global mode.
+ 40 |   if (process.argv[1][process.argv[1].length - 1] === 'g') {
+ 41 |     process.argv.splice(1, 1, 'npm', '-g')
+ 42 |   }
+ 43 |
+ 44 |   log.verbose('cli', process.argv.map(redactUrlAuth))
+ 45 |
+ 46 |   var conf = nopt(types, shorthands)
+ 47 |   npm.argv = conf.argv.remain
+ 48 |   if (npm.deref(npm.argv[0])) npm.command = npm.argv.shift()
+ 49 |   else conf.usage = true
+ 50 |
+ 51 |   if (conf.version) {
+ 52 |     console.log(npm.version)
+ 53 |     return errorHandler.exit(0)
+ 54 |   }
+ 55 |
+ 56 |   if (conf.versions) {
+ 57 |     npm.command = 'version'
+ 58 |     conf.usage = false
+ 59 |     npm.argv = []
+ 60 |   }
+ 61 |
+ 62 |   log.info('using', 'npm@%s', npm.version)
+ 63 |   log.info('using', 'node@%s', process.version)
+ 64 |
+ 65 |   process.on('uncaughtException', errorHandler)
+ 66 |   process.on('unhandledRejection', errorHandler)
+ 67 |
+ 68 |   if (conf.usage && npm.command !== 'help') {
+ 69 |     npm.argv.unshift(npm.command)
+ 70 |     npm.command = 'help'
+ 71 |   }
+ 72 |
+ 73 |   var isGlobalNpmUpdate = conf.global && ['install', 'update'].includes(npm.command) && npm.argv.includes('npm')
+ 74 |
+ 75 |   // now actually fire up npm and run the command.
+ 76 |   // this is how to use npm programmatically:
+ 77 |   conf._exit = true
+ 78 |   npm.load(conf, function (er) {
+ 79 |     if (er) return errorHandler(er)
+ 80 |     if (
+ 81 |       !isGlobalNpmUpdate &&
+ 82 |       npm.config.get('update-notifier') &&
+ 83 |       !unsupported.checkVersion(process.version).unsupported
+ 84 |     ) {
+ 85 |       const pkg = require('../package.json')
+ 86 |       let notifier = require('update-notifier')({pkg})
+ 87 |       const isCI = require('ci-info').isCI
+ 88 |       if (
+ 89 |         notifier.update &&
+ 90 |         notifier.update.latest !== pkg.version &&
+ 91 |         !isCI
+ 92 |       ) {
+ 93 |         const color = require('ansicolors')
+ 94 |         const useColor = npm.config.get('color')
+ 95 |         const useUnicode = npm.config.get('unicode')
+ 96 |         const old = notifier.update.current
+ 97 |         const latest = notifier.update.latest
+ 98 |         let type = notifier.update.type
+ 99 |         if (useColor) {
+100 |           switch (type) {
+101 |             case 'major':
+102 |               type = color.red(type)
+103 |               break
+104 |             case 'minor':
+105 |               type = color.yellow(type)
+106 |               break
+107 |             case 'patch':
+108 |               type = color.green(type)
+109 |               break
+110 |           }
+111 |         }
+112 |         const changelog = `https://github.com/npm/cli/releases/tag/v${latest}`
+113 |         notifier.notify({
+114 |           message: `New ${type} version of ${pkg.name} available! ${
+115 |             useColor ? color.red(old) : old
+116 |           } ${useUnicode ? '→' : '->'} ${
+117 |             useColor ? color.green(latest) : latest
+118 |           }\n` +
+119 |           `${
+120 |             useColor ? color.yellow('Changelog:') : 'Changelog:'
+121 |           } ${
+122 |             useColor ? color.cyan(changelog) : changelog
+123 |           }\n` +
+124 |           `Run ${
+125 |             useColor
+126 |               ? color.green(`npm install -g ${pkg.name}`)
+127 |               : `npm i -g ${pkg.name}`
+128 |           } to update!`
+129 |         })
+130 |       }
+131 |     }
+132 |     npm.commands[npm.command](npm.argv, function (err) {
+133 |       // https://genius.com/Lin-manuel-miranda-your-obedient-servant-lyrics
+134 |       if (
+135 |         !err &&
+136 |         npm.config.get('ham-it-up') &&
+137 |         !npm.config.get('json') &&
+138 |         !npm.config.get('parseable') &&
+139 |         npm.command !== 'completion'
+140 |       ) {
+141 |         console.error(
+142 |           `\n ${
+143 |             npm.config.get('unicode') ? '🎵 ' : ''
+144 |           } I Have the Honour to Be Your Obedient Servant,${
+145 |             npm.config.get('unicode') ? '🎵 ' : ''
+146 |           } ~ npm ${
+147 |             npm.config.get('unicode') ? '📜🖋 ' : ''
+148 |           }\n`
+149 |         )
+150 |       }
+151 |       errorHandler.apply(this, arguments)
+152 |     })
+153 |   })
+154 | })()

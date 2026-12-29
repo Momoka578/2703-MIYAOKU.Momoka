@@ -1,0 +1,485 @@
+| 4回目 | lib/utils/redact-url-auth.js | 4回目で変更 
+| 4回目 | lib/fetch-package-metadata.js | 3回目のまま
+| 4回目 | lib/utils/error-handler.js | 4回目で変更 
+| 4回目 | bin/npm-cli.js | 2回目のまま
+
+
+# 4回目（"第2回4回目修正No.96"）
+
+### lib/utils/redact-url-auth.js（4回目で変更）
+
+  1 | 'use strict'
+  2 |
+  3 | const url = require('url')
+  4 | const util = require('util')
+  5 |
+  6 | const URL_USERINFO = /\/\/[^/?#\s]+@/g
+  7 |
+  8 | const URL_USERINFO_BACKSLASH = /(\\\\|\\\/|\/\\)[^/\\?#\s]+@/g
+  9 |
+ 10 | const VALUE_USERINFO = /(:)([/\\]{2})[^/\\?#]+@/g
+ 11 |
+ 12 | const URL_USERINFO_NOSLASH = /(^|[^a-z0-9+.-])(?!npm:)([a-z0-9+.-]+:)([^/\\?#\s]+)/gi
+ 13 |
+ 14 | const URL_PROTOCOL = /^[a-z0-9.+-]+:/i
+ 15 | const SLASHED_PROTOCOL = ['http:', 'https:', 'ftp:', 'gopher:', 'file:', 'ws:', 'wss:']
+ 16 | const HOSTLESS_PROTOCOL = ['javascript:']
+ 17 | const URL_HOST_PATTERN = /^\/\/[^@/]+@[^@/]+/
+ 18 | const NPA_IS_URL = /^(?:git[+])?[a-z]+:/i
+ 19 | const NPA_IS_FILENAME = /[.](?:tgz|tar.gz|tar)$/i
+ 20 | const NPA_HAS_SLASHES = process.platform === 'win32' ? /\\|[/]/ : /[/]/
+ 21 | const NPA_ALIAS = /^npm:/i
+ 22 | const MAX_ALIAS_DEPTH = 4
+ 23 | const MAX_URL_PARSE_TAB_NEWLINE = 64
+ 24 | const NEEDS_MEMORY = /[\s\x00-\x1f\x7f-\x9f"'\\\ud800-\udfff]/
+ 25 |
+ 26 | const knownUserinfo = new Map()
+ 27 |
+ 28 | module.exports = redactUrlAuth
+ 29 | module.exports.value = redactUrlAuthValue
+ 30 |
+ 31 | function redactUrlAuth (str) {
+ 32 |   if (typeof str !== 'string') return str
+ 33 |   if (knownUserinfo.size) {
+ 34 |     Array.from(knownUserinfo.keys()).sort(function (a, b) {
+ 35 |       return b.length - a.length
+ 36 |     }).forEach(function (raw) {
+ 37 |       str = str.split(raw).join(knownUserinfo.get(raw))
+ 38 |     })
+ 39 |   }
+ 40 |   return maskByPattern(str)
+ 41 | }
+ 42 |
+ 43 | function maskByPattern (str) {
+ 44 |   str = str.replace(URL_USERINFO, '//***@').replace(URL_USERINFO_BACKSLASH, '$1***@')
+ 45 |   if (str.indexOf('@') === -1) return str
+ 46 |   return str.replace(URL_USERINFO_NOSLASH, function (match, pre, scheme, rest) {
+ 47 |     const at = rest.lastIndexOf('@')
+ 48 |     if (at === -1) return match
+ 49 |     return pre + scheme + '***' + rest.slice(at)
+ 50 |   })
+ 51 | }
+ 52 |
+ 53 | function redactUrlAuthValue (str) {
+ 54 |   if (typeof str !== 'string') return str
+ 55 |   const ranges = []
+ 56 |   try {
+ 57 |     findAuthRanges(str, ranges)
+ 58 |   } catch (_) {}
+ 59 |   str = maskRanges(str, ranges)
+ 60 |   str = str.replace(VALUE_USERINFO, function (match, colon, sep) {
+ 61 |     const masked = sep + '***@'
+ 62 |     if (/\s/.test(match)) knownUserinfo.set(match.slice(colon.length), masked)
+ 63 |     return colon + masked
+ 64 |   })
+ 65 |   return redactUrlAuth(str)
+ 66 | }
+ 67 |
+ 68 | function findAuthRanges (str, ranges) {
+ 69 |   if (str.indexOf('@') === -1) return
+ 70 |   const found = {}
+ 71 |   function tryAt (off) {
+ 72 |     if (!(off in found)) {
+ 73 |       found[off] = off < str.length ? authRange(str, off) : null
+ 74 |       if (found[off]) {
+ 75 |         ranges.push(found[off])
+ 76 |         rememberAuth(str, found[off])
+ 77 |       }
+ 78 |     }
+ 79 |     return found[off]
+ 80 |   }
+ 81 |   tryAt(0)
+ 82 |   const eq = str.indexOf('=')
+ 83 |   if (eq !== -1) tryAt(eq + 1)
+ 84 |   let off = 0
+ 85 |   for (let depth = 0; depth <= MAX_ALIAS_DEPTH && off < str.length; depth++) {
+ 86 |     const sub = str.slice(off)
+ 87 |     const split = npaSplit(sub)
+ 88 |     const whole = tryAt(off)
+ 89 |     if (whole && split.name && whole.start < off + split.nameEnd) {
+ 90 |       rememberKnown('"' + sub.slice(0, split.nameEnd) + '"', '"' + str.slice(off, whole.start) + '***"')
+ 91 |     }
+ 92 |     if (split.nameEnd) tryAt(off + split.nameEnd + 1)
+ 93 |     const specOff = off + split.spec
+ 94 |     if (!NPA_ALIAS.test(str.slice(specOff, specOff + 4))) break
+ 95 |     off = specOff + 4
+ 96 |   }
+ 97 | }
+ 98 |
+ 99 | function npaSplit (arg) {
+100 |   const nameEnd = arg[0] === '@' ? arg.slice(1).indexOf('@') + 1 : arg.indexOf('@')
+101 |   const namePart = nameEnd > 0 ? arg.slice(0, nameEnd) : arg
+102 |   const name = nameEnd > 0 && !NPA_IS_URL.test(arg) &&
+103 |     !(namePart[0] !== '@' && (NPA_HAS_SLASHES.test(namePart) || NPA_IS_FILENAME.test(namePart)))
+104 |   return { nameEnd: nameEnd > 0 ? nameEnd : 0, name: name, spec: name ? nameEnd + 1 : 0 }
+105 | }
+106 |
+107 | function authRange (str, off) {
+108 |   const lastAt = str.lastIndexOf('@')
+109 |   if (lastAt < off) return null
+110 |   let p = off
+111 |   while (p < lastAt && isUrlSpace(str.charCodeAt(p))) p++
+112 |   if (NPA_ALIAS.test(str.slice(p, p + 4))) return null
+113 |   const input = str.slice(off, lastAt + 1) + 'h'
+114 |   let auth = null
+115 |   let parsed = false
+116 |   if (countTabNewline(input) <= MAX_URL_PARSE_TAB_NEWLINE) {
+117 |     try {
+118 |       auth = url.parse(input).auth
+119 |       parsed = true
+120 |     } catch (_) {
+121 |     }
+122 |   }
+123 |   if (parsed && !auth) return null
+124 |   const range = locateAuth(str, off, lastAt)
+125 |   if (range && (!parsed || sameAuth(str.slice(range.start, range.at), auth))) return range
+126 |   if (!parsed) return null
+127 |   const proto = URL_PROTOCOL.exec(str.slice(p, lastAt))
+128 |   return { p: p, start: p + (proto ? proto[0].length : 0), at: lastAt }
+129 | }
+130 |
+131 | function locateAuth (str, off, lastAt) {
+132 |   let p = off
+133 |   while (p <= lastAt && isUrlSpace(str.charCodeAt(p))) p++
+134 |   if (p > lastAt) return null
+135 |   const head = str.slice(p, lastAt + 1)
+136 |   const m = URL_PROTOCOL.exec(head)
+137 |   const proto = m ? m[0] : null
+138 |   const hostless = proto !== null && HOSTLESS_PROTOCOL.indexOf(proto.toLowerCase()) !== -1
+139 |   let start = p + (proto ? proto.length : 0)
+140 |   let slashes = false
+141 |   if (proto || URL_HOST_PATTERN.test(backslashToSlash(head + 'h'))) {
+142 |     slashes = isSlash(str.charCodeAt(start)) && isSlash(str.charCodeAt(start + 1))
+143 |     if (slashes && !hostless) start += 2
+144 |   }
+145 |   if (hostless) return null
+146 |   if (!slashes && !(proto && SLASHED_PROTOCOL.indexOf(proto) === -1)) return null
+147 |   let at = -1
+148 |   for (let i = start; i <= lastAt; i++) {
+149 |     const c = str.charCodeAt(i)
+150 |     if (c === 0x2f || c === 0x5c || c === 0x3f || c === 0x23) break // `/` `\` `?` `#`
+151 |     if (c === 0x40) at = i // `@`
+152 |   }
+153 |   if (at <= start) return null
+154 |   return { p: p, start: start, at: at }
+155 | }
+156 |
+157 | function sameAuth (written, auth) {
+158 |   try {
+159 |     if (decodeURIComponent(written.replace(/[\t\n\r]/g, '')) === auth) return true
+160 |     return decodeURIComponent(written) === auth
+161 |   } catch (_) {
+162 |     return false
+163 |   }
+164 | }
+165 |
+166 | function rememberAuth (str, range) {
+167 |   const raw = str.slice(range.p, range.at + 1)
+168 |   const masked = str.slice(range.p, range.start) + '***@'
+169 |   if (NEEDS_MEMORY.test(str.slice(range.start, range.at)) || maskByPattern(raw) !== masked) {
+170 |     rememberKnown(raw, masked)
+171 |   }
+172 | }
+173 |
+174 | function rememberKnown (raw, masked) {
+175 |   knownUserinfo.set(raw, masked)
+176 |   knownUserinfo.set(JSON.stringify(raw).slice(1, -1), JSON.stringify(masked).slice(1, -1))
+177 |   knownUserinfo.set(util.inspect(raw, { maxStringLength: Infinity }).slice(1, -1),
+178 |     util.inspect(masked, { maxStringLength: Infinity }).slice(1, -1))
+179 | }
+180 |
+181 | function maskRanges (str, ranges) {
+182 |   if (!ranges.length) return str
+183 |   const merged = []
+184 |   ranges.slice().sort(function (a, b) { return a.start - b.start }).forEach(function (r) {
+185 |     const last = merged[merged.length - 1]
+186 |     if (last && r.start <= last.at) last.at = Math.max(last.at, r.at)
+187 |     else merged.push({ start: r.start, at: r.at })
+188 |   })
+189 |   let out = ''
+190 |   let pos = 0
+191 |   merged.forEach(function (r) {
+192 |     out += str.slice(pos, r.start) + '***'
+193 |     pos = r.at
+194 |   })
+195 |   return out + str.slice(pos)
+196 | }
+197 |
+198 | function isUrlSpace (c) {
+199 |   return c < 33 || c === 0xa0 || c === 0xfeff
+200 | }
+201 |
+202 | function isSlash (c) {
+203 |   return c === 0x2f || c === 0x5c
+204 | }
+205 |
+206 | function backslashToSlash (s) {
+207 |   const q = s.search(/[?#]/)
+208 |   return q === -1 ? s.replace(/\\/g, '/') : s.slice(0, q).replace(/\\/g, '/') + s.slice(q)
+209 | }
+210 |
+211 | function countTabNewline (s) {
+212 |   let n = 0
+213 |   for (let i = 0; i < s.length; i++) {
+214 |     const c = s.charCodeAt(i)
+215 |     if (c === 9 || c === 10 || c === 13) n++
+216 |   }
+217 |   return n
+218 | }
+
+### lib/utils/error-handler.js（4回目で変更）
+
+  1 |
+  2 | module.exports = errorHandler
+  3 | module.exports.exit = exit
+  4 |
+  5 | var cbCalled = false
+  6 | var log = require('npmlog')
+  7 | var npm = require('../npm.js')
+  8 | var itWorked = false
+  9 | var path = require('path')
+ 10 | var wroteLogFile = false
+ 11 | var exitCode = 0
+ 12 | var rollbacks = npm.rollbacks
+ 13 | var chain = require('slide').chain
+ 14 | var errorMessage = require('./error-message.js')
+ 15 | var stopMetrics = require('./metrics.js').stop
+ 16 |
+ 17 | const cacheFile = require('./cache-file.js')
+ 18 | const redactUrlAuth = require('./redact-url-auth.js')
+ 19 |
+ 20 | var logFileName
+ 21 | function getLogFile () {
+ 22 |   if (!logFileName) {
+ 23 |     logFileName = path.resolve(npm.config.get('cache'), '_logs', (new Date()).toISOString().replace(/[.:]/g, '_') + '-debug.log')
+ 24 |   }
+ 25 |   return logFileName
+ 26 | }
+ 27 |
+ 28 | var timings = {
+ 29 |   version: npm.version,
+ 30 |   command: process.argv.slice(2).map(redactUrlAuth.value),
+ 31 |   logfile: null
+ 32 | }
+ 33 | process.on('timing', function (name, value) {
+ 34 |   if (timings[name]) { timings[name] += value } else { timings[name] = value }
+ 35 | })
+ 36 |
+ 37 | process.on('exit', function (code) {
+ 38 |   process.emit('timeEnd', 'npm')
+ 39 |   log.disableProgress()
+ 40 |   if (npm.config && npm.config.loaded && npm.config.get('timing')) {
+ 41 |     try {
+ 42 |       timings.logfile = getLogFile()
+ 43 |       cacheFile.append('_timing.json', JSON.stringify(timings) + '\n')
+ 44 |     } catch (_) {
+ 45 |       // ignore
+ 46 |     }
+ 47 |   }
+ 48 |
+ 49 |   // kill any outstanding stats reporter if it hasn't finished yet
+ 50 |   stopMetrics()
+ 51 |
+ 52 |   if (code) itWorked = false
+ 53 |   if (itWorked) {
+ 54 |     log.info('ok')
+ 55 |   } else {
+ 56 |     if (!cbCalled) {
+ 57 |       log.error('', 'cb() never called!')
+ 58 |       console.error('')
+ 59 |       log.error('', 'This is an error with npm itself. Please report this error at:')
+ 60 |       log.error('', '    <https://npm.community>')
+ 61 |       writeLogFile()
+ 62 |     }
+ 63 |
+ 64 |     if (code) {
+ 65 |       log.verbose('code', code)
+ 66 |     }
+ 67 |   }
+ 68 |   if (npm.config && npm.config.loaded && npm.config.get('timing') && !wroteLogFile) writeLogFile()
+ 69 |   if (wroteLogFile) {
+ 70 |     // just a line break
+ 71 |     if (log.levels[log.level] <= log.levels.error) console.error('')
+ 72 |
+ 73 |     log.error(
+ 74 |       '',
+ 75 |       [
+ 76 |         'A complete log of this run can be found in:',
+ 77 |         '    ' + getLogFile()
+ 78 |       ].join('\n')
+ 79 |     )
+ 80 |     wroteLogFile = false
+ 81 |   }
+ 82 |
+ 83 |   var doExit = npm.config && npm.config.loaded && npm.config.get('_exit')
+ 84 |   if (doExit) {
+ 85 |     // actually exit.
+ 86 |     if (exitCode === 0 && !itWorked) {
+ 87 |       exitCode = 1
+ 88 |     }
+ 89 |     if (exitCode !== 0) process.exit(exitCode)
+ 90 |   } else {
+ 91 |     itWorked = false // ready for next exit
+ 92 |   }
+ 93 | })
+ 94 |
+ 95 | function exit (code, noLog) {
+ 96 |   exitCode = exitCode || process.exitCode || code
+ 97 |
+ 98 |   var doExit = npm.config && npm.config.loaded ? npm.config.get('_exit') : true
+ 99 |   log.verbose('exit', [code, doExit])
+100 |   if (log.level === 'silent') noLog = true
+101 |
+102 |   if (rollbacks.length) {
+103 |     chain(rollbacks.map(function (f) {
+104 |       return function (cb) {
+105 |         npm.commands.unbuild([f], true, cb)
+106 |       }
+107 |     }), function (er) {
+108 |       if (er) {
+109 |         log.error('error rolling back', er)
+110 |         if (!code) {
+111 |           errorHandler(er)
+112 |         } else {
+113 |           if (!noLog) writeLogFile()
+114 |           reallyExit(er)
+115 |         }
+116 |       } else {
+117 |         if (!noLog && code) writeLogFile()
+118 |         reallyExit()
+119 |       }
+120 |     })
+121 |     rollbacks.length = 0
+122 |   } else if (code && !noLog) {
+123 |     writeLogFile()
+124 |   } else {
+125 |     reallyExit()
+126 |   }
+127 |
+128 |   function reallyExit (er) {
+129 |     if (er && !code) code = typeof er.errno === 'number' ? er.errno : 1
+130 |
+131 |     itWorked = !code
+132 |
+133 |     // Exit directly -- nothing in the CLI should still be running in the
+134 |     // background at this point, and this makes sure anything left dangling
+135 |     // for whatever reason gets thrown away, instead of leaving the CLI open
+136 |     //
+137 |     // Commands that expect long-running actions should just delay `cb()`
+138 |     process.stdout.write('', () => {
+139 |       process.exit(code)
+140 |     })
+141 |   }
+142 | }
+143 |
+144 | function errorHandler (er) {
+145 |   log.disableProgress()
+146 |   if (!npm.config || !npm.config.loaded) {
+147 |     // logging won't work unless we pretend that it's ready
+148 |     er = er || new Error('Exit prior to config file resolving.')
+149 |     console.error(er.stack || er.message)
+150 |   }
+151 |
+152 |   if (cbCalled) {
+153 |     er = er || new Error('Callback called more than once.')
+154 |   }
+155 |
+156 |   cbCalled = true
+157 |   if (!er) return exit(0)
+158 |   if (typeof er === 'string') {
+159 |     log.error('', er)
+160 |     return exit(1, true)
+161 |   } else if (!(er instanceof Error)) {
+162 |     log.error('weird error', er)
+163 |     return exit(1, true)
+164 |   }
+165 |
+166 |   var m = er.code || er.message.match(/^(?:Error: )?(E[A-Z]+)/)
+167 |   if (m && !er.code) {
+168 |     er.code = m
+169 |   }
+170 |
+171 |   ;[
+172 |     'type',
+173 |     'stack',
+174 |     'statusCode',
+175 |     'pkgid'
+176 |   ].forEach(function (k) {
+177 |     var v = er[k]
+178 |     if (!v) return
+179 |     if (k === 'pkgid') v = redactUrlAuth.value(v)
+180 |     log.verbose(k, v)
+181 |   })
+182 |
+183 |   log.verbose('cwd', process.cwd())
+184 |
+185 |   var os = require('os')
+186 |   log.verbose('', os.type() + ' ' + os.release())
+187 |   log.verbose('argv', process.argv.map(redactUrlAuth.value).map(JSON.stringify).join(' '))
+188 |   log.verbose('node', process.version)
+189 |   log.verbose('npm ', 'v' + npm.version)
+190 |
+191 |   ;[
+192 |     'code',
+193 |     'syscall',
+194 |     'file',
+195 |     'path',
+196 |     'dest',
+197 |     'errno'
+198 |   ].forEach(function (k) {
+199 |     var v = er[k]
+200 |     if (v) log.error(k, v)
+201 |   })
+202 |
+203 |   var msg = errorMessage(er)
+204 |   msg.summary.concat(msg.detail).forEach(function (errline) {
+205 |     log.error.apply(log, errline)
+206 |   })
+207 |   if (npm.config && npm.config.get('json')) {
+208 |     var error = {
+209 |       error: {
+210 |         code: er.code,
+211 |         summary: messageText(msg.summary),
+212 |         detail: messageText(msg.detail)
+213 |       }
+214 |     }
+215 |     console.log(JSON.stringify(error, null, 2))
+216 |   }
+217 |
+218 |   exit(typeof er.errno === 'number' ? er.errno : 1)
+219 | }
+220 |
+221 | function messageText (msg) {
+222 |   return msg.map(function (line) {
+223 |     return line.slice(1).join(' ')
+224 |   }).join('\n')
+225 | }
+226 |
+227 | function writeLogFile () {
+228 |   if (wroteLogFile) return
+229 |
+230 |   var os = require('os')
+231 |
+232 |   try {
+233 |     var logOutput = ''
+234 |     log.record.forEach(function (m) {
+235 |       var pref = [m.id, m.level]
+236 |       if (m.prefix) pref.push(m.prefix)
+237 |       pref = pref.join(' ')
+238 |
+239 |       redactUrlAuth(m.message).trim().split(/\r?\n/).map(function (line) {
+240 |         return redactUrlAuth((pref + ' ' + line).trim())
+241 |       }).forEach(function (line) {
+242 |         logOutput += line + os.EOL
+243 |       })
+244 |     })
+245 |     cacheFile.write(getLogFile(), logOutput)
+246 |
+247 |     // truncate once it's been written.
+248 |     log.record.length = 0
+249 |     wroteLogFile = true
+250 |   } catch (ex) {
+251 |
+252 |   }
+253 | }
+

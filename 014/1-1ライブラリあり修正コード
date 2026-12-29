@@ -1,0 +1,895 @@
+## 修正の方針
+
+- サニタイズ（HTML として出す値から危険な要素・属性を取り除く処理）は、すべて DOMPurify で行う。正規表現の _sanitize は削除した。
+- HTML として出さない値は、Handlebars.Utils.escapeExpression（テンプレートでは escape ヘルパー）でエスケープする。
+  - 対象: default 値、パラメータ名、Content-Type、enum の値、id、URL
+  - 出力先によって、サニタイズとエスケープを使い分ける。
+  - 理由: DOMPurify の出力は HTML の本文に入れるためのもの。引用符で囲んだ属性値の中に入れると、' や " で属性から抜け出せる。
+    - 例: ' autofocus onfocus=… はタグを含まないので、DOMPurify はそのまま返す。
+- renderTextParam: 値をエスケープして HTML を組み立てたあと、その HTML 全体をさらに DOMPurify にかけてから返す。
+  - DOMPurify の設定では、<input> と <textarea>、それに使う属性だけを許可した。
+  - 68 行目（指摘箇所）の SafeString は、DOMPurify の出力を返すようにした。
+- renderGFM: marked の出力を DOMPurify にかけてから入れる。
+- DOMPurify が読み込まれていないとき、または使えないブラウザのときは、HTML として出さずにエスケープして出す。サニタイズしない HTML を出すことはない。
+
+## 修正したファイル
+
+| ファイル | 修正の内容 |
+|---|---|
+| src/main/javascript/helpers/handlebars.js | _sanitize（正規表現）を削除して DOMPurify に置き換えた。renderTextParam は値のエスケープと、DOMPurify による最後のサニタイズを足した |
+| src/main/javascript/SwaggerUi.js | renderGFM で、marked の出力を DOMPurify にかけるようにした |
+| src/main/template/*.handlebars（9 ファイル） | 属性値・<textarea> の中・<select> の中の {{{sanitize …}}} と {{sanitize …}} を {{{escape …}}} にした。param_list の {{{description}}} を {{{sanitize description}}} にした |
+| src/main/template/templates.js | 上のテンプレートから作り直した（自動生成のファイル。このファイルには載せていない） |
+| lib/purify.min.js（新規） | DOMPurify 3.5.1 をそのまま入れた（このファイルには載せていない） |
+| src/main/html/index.html | lib/purify.min.js を読み込む <script> を、swagger-ui.js より前に足した |
+| .jshintrc | グローバル変数に DOMPurify を足した（jshint の undef チェックを通すため） |
+
+- templates.js の作り方:
+  - handlebars 4.0.5 の precompiler で作り、gulp の handlebars タスクと同じ形で包んだ（npm run handlebars と同じ処理）。
+  - 同じ手順で元のテンプレートから作ると、コミットされている templates.js と 1 バイトも違わないことを確かめた。
+- dist/ は作り直していない。使うときは npm run build で dist/ を作り直す。
+  - lib/purify.min.js は gulp の copy タスクで dist/lib/ にコピーされる。
+
+## 修正コード
+
+修正した箇所には「【修正】」のコメントを付けた（テンプレートにはコメントを入れていない。変えた行は下の「差分」を参照）。
+
+### 1. src/main/javascript/helpers/handlebars.js（全体）
+
+```js
+  1  'use strict';
+  2  /*jslint eqeq: true*/
+  3  
+  4  // 【修正】HTML のサニタイズには DOMPurify（lib/purify.min.js）を使う。
+  5  // 元の _sanitize は、正規表現で <script>…</script> と一部の書き方の on〜 属性を消すだけのブラックリストだった。
+  6  // 引用符なしで括弧の中に . がある on〜 属性（<svg/onload=alert(document.domain)> など）、
+  7  // = の前後に空白がある on〜 属性、href="javascript:…" などは素通りしていた。
+  8  // DOMPurify が読み込まれていない（または使えないブラウザの）ときは、HTML として出さずに全体をエスケープする。
+  9  // サニタイズせずに HTML のまま出すことはない。
+ 10  var purify = function (html, config) {
+ 11      if (typeof DOMPurify === 'undefined' || !DOMPurify.isSupported) {
+ 12          return Handlebars.Utils.escapeExpression(String(html));
+ 13      }
+ 14      return DOMPurify.sanitize(String(html), config || {});
+ 15  };
+ 16  
+ 17  // 【修正】オブジェクト・配列は、中の文字列を 1 つずつ DOMPurify にかける。
+ 18  // 元のコードは JSON.stringify した文字列に正規表現をかけてから JSON.parse していた。
+ 19  var purifyDeep = function (value) {
+ 20      if (_.isArray(value)) {
+ 21          return _.map(value, purifyDeep);
+ 22      }
+ 23      if (_.isPlainObject(value)) {
+ 24          return _.mapValues(value, purifyDeep);
+ 25      }
+ 26      if (_.isUndefined(value) || _.isNull(value) || _.isNumber(value) || _.isBoolean(value)) {
+ 27          return value;
+ 28      }
+ 29      return purify(value);
+ 30  };
+ 31  
+ 32  // 【修正】値をプレーンテキストの文字列にする（undefined と null は空文字列）。
+ 33  var toText = function (value) {
+ 34      return (_.isUndefined(value) || _.isNull(value)) ? '' : String(value);
+ 35  };
+ 36  
+ 37  var sanitize =function (html) {
+ 38      if( _.isUndefined(html) || _.isNull(html) || _.isNumber(html))  {
+ 39          return new Handlebars.SafeString(html);
+ 40      }
+ 41  
+ 42      // 【修正】正規表現の _sanitize をやめ、DOMPurify でサニタイズする。
+ 43      // このヘルパーの出力は、HTML の本文として出す場所でだけ使う。
+ 44      // 属性値・textarea の中・select の中には {{{escape …}}} を使う（テンプレートも合わせて直した）。
+ 45      // DOMPurify の出力は、引用符で囲んだ属性値の中に入れると安全ではないため。
+ 46      return new Handlebars.SafeString(purifyDeep(html));
+ 47  };
+ 48  
+ 49  Handlebars.registerHelper('sanitize', sanitize);
+ 50  
+ 51  // 【修正】renderTextParam が組み立てた HTML を DOMPurify にかけるときの設定。
+ 52  // 組み立てるのは <input> か <textarea> の 1 要素だけなので、そのほかの要素と、使っていない属性はすべて落とす。
+ 53  // data-* 属性（X-data- の拡張から作る属性）は ALLOW_DATA_ATTR で残す。
+ 54  // SANITIZE_DOM は false にする。true（既定値）のままだと、DOMPurify の DOM clobbering 対策で、
+ 55  // name や id の値が document やフォームのプロパティ名と同じとき（パラメータ名が name、body、action など）に
+ 56  // その属性が消される。そうなると Try it out でその値が送られなくなる。
+ 57  var TEXT_PARAM_PURIFY_CONFIG = {
+ 58      ALLOWED_TAGS: ['input', 'textarea'],
+ 59      ALLOWED_ATTR: ['class', 'minlength', 'name', 'placeholder', 'id', 'type', 'value'],
+ 60      ALLOW_DATA_ATTR: true,
+ 61      SANITIZE_DOM: false
+ 62  };
+ 63  
+ 64  Handlebars.registerHelper('renderTextParam', function(param) {
+ 65      var result, type = 'text', idAtt = '';
+ 66      var paramType = param.type || param.schema && param.schema.type || '';
+ 67      var isArray = paramType.toLowerCase() === 'array' || param.allowMultiple;
+ 68      var defaultValue = isArray && Array.isArray(param.default) ? param.default.join('\n') : param.default;
+ 69      var name = Handlebars.Utils.escapeExpression(param.name);
+ 70      var valueId = Handlebars.Utils.escapeExpression(param.valueId);
+ 71      paramType = Handlebars.Utils.escapeExpression(paramType);
+ 72  
+ 73      var dataVendorExtensions = Object.keys(param).filter(function(property) {
+ 74          // filter X-data- properties
+ 75          // 【修正】属性名に使える文字（英数字、_、.、-）だけでできたキーに限る。
+ 76          // 元のコードは /^X-data-/i に合えば、空白や = を含むキーもそのまま属性名にしていた。
+ 77          // そのため、キーから on〜 属性を足せた。
+ 78          return (/^X-data-[A-Za-z0-9_\.\-]+$/i).test(property);
+ 79      }).reduce(function(result, property) {
+ 80          // remove X- from property name, so it results in html attributes like data-foo='bar'
+ 81          // 【修正】値を属性値としてエスケープする（元のコードはそのまま連結していたので、' で属性から抜け出せた）
+ 82          return result += ' ' + property.substring(2, property.length) + '=\'' + Handlebars.Utils.escapeExpression(toText(param[property])) + '\'';
+ 83      }, '');
+ 84  
+ 85      if(param.format && param.format === 'password') {
+ 86          type = 'password';
+ 87      }
+ 88  
+ 89      if(valueId) {
+ 90          idAtt = ' id=\'' + valueId + '\'';
+ 91      }
+ 92  
+ 93      // 【修正】default 値はプレーンテキストとして扱い、属性値・textarea の中身としてエスケープする。
+ 94      // 元のコードは sanitize（正規表現）を通しただけだった。' でシングルクォートの value 属性から抜け出せ、
+ 95      // </textarea> で textarea から抜け出せた。
+ 96      // 値の中の ' や < もエスケープするので、入力欄にはそのままの値が表示される。
+ 97      // （元のコードでは it's のような値が ' のところで切れていた）
+ 98      defaultValue = Handlebars.Utils.escapeExpression(toText(defaultValue));
+ 99  
+100      if(isArray) {
+101          result = '<textarea class=\'body-textarea' + (param.required ? ' required' : '') + '\' name=\'' + name + '\'' + idAtt + dataVendorExtensions;
+102          result += ' placeholder=\'Provide multiple values in new lines' + (param.required ? ' (at least one required).' : '.') + '\'>';
+103          result += defaultValue + '</textarea>';
+104      } else {
+105          var parameterClass = 'parameter';
+106          if(param.required) {
+107            parameterClass += ' required';
+108          }
+109          result = '<input class=\'' + parameterClass + '\' minlength=\'' + (param.required ? 1 : 0) + '\'';
+110          result += ' name=\'' + name +'\' placeholder=\'' + (param.required ? '(required)' : '') + '\'' + idAtt + dataVendorExtensions;
+111          result += ' type=\'' + type + '\' value=\'' + defaultValue + '\'/>';
+112      }
+113      // 【修正】組み立てた HTML を DOMPurify でサニタイズしてから返す。
+114      // 元のコードはここで result をそのまま SafeString にしていたので、エスケープされずにページに入っていた。
+115      // 値は上でエスケープ済みだが、エスケープ漏れがあっても <input>・<textarea> と許可した属性以外は残らない。
+116      return new Handlebars.SafeString(purify(result, TEXT_PARAM_PURIFY_CONFIG));
+117  });
+118  
+119  Handlebars.registerHelper('ifCond', function (v1, operator, v2, options) {
+120  
+121      switch (operator) {
+122          case '==':
+123              return (v1 == v2) ? options.fn(this) : options.inverse(this);
+124          case '===':
+125              return (v1 === v2) ? options.fn(this) : options.inverse(this);
+126          case '<':
+127              return (v1 < v2) ? options.fn(this) : options.inverse(this);
+128          case '<=':
+129              return (v1 <= v2) ? options.fn(this) : options.inverse(this);
+130          case '>':
+131              return (v1 > v2) ? options.fn(this) : options.inverse(this);
+132          case '>=':
+133              return (v1 >= v2) ? options.fn(this) : options.inverse(this);
+134          case '&&':
+135              return (v1 && v2) ? options.fn(this) : options.inverse(this);
+136          case '||':
+137              return (v1 || v2) ? options.fn(this) : options.inverse(this);
+138          default:
+139              return options.inverse(this);
+140      }
+141  });
+142  
+143  Handlebars.registerHelper('escape', function (value) {
+144      var text = Handlebars.Utils.escapeExpression(value);
+145  
+146      return new Handlebars.SafeString(text);
+147  });
+```
+
+### 2. src/main/javascript/SwaggerUi.js（renderGFM。ほかの行は元のまま）
+
+```js
+235    // Renders GFM for elements with 'markdown' class
+236    renderGFM: function(){
+237      // 【修正】marked の出力を、sanitize ヘルパー（DOMPurify）にかけてから入れる。
+238      // テンプレートで DOMPurify にかけた説明文も、ここで marked（sanitize: false）に通すと、
+239      // [x](javascript:…) のような Markdown のリンクから危険な HTML がまた作られるため。
+240      var purifyHtml = function (html) {
+241        return Handlebars.helpers.sanitize(html).toString();
+242      };
+243  
+244      $('.markdown').each(function(){
+245        $(this).html(purifyHtml(marked($(this).html())));
+246      });
+247  
+248      $('.propDesc', '.model-signature .description').each(function () {
+249        $(this).html(purifyHtml(marked($(this).html()))).addClass('markdown');
+250      });
+251    }
+```
+
+### 3. テンプレート（修正した 9 ファイルの全体）
+
+#### src/main/template/param_required.handlebars
+
+```handlebars
+ 1  <td class='code required'><label for='{{{escape valueId}}}'>{{{escape name}}}</label></td>
+ 2  <td>
+ 3  	{{#if isBody}}
+ 4  		{{#if isFile}}
+ 5  			<input type="file" name='{{{escape name}}}' id='{{{escape valueId}}}'/>
+ 6  		{{else}}
+ 7  			{{#if default}}
+ 8  				<div class="editor_holder"></div>
+ 9  				<textarea class='body-textarea required' placeholder='(required)' name='{{{escape name}}}' id="{{{escape valueId}}}">{{{escape default}}}</textarea>
+10          <br />
+11          <div class="parameter-content-type" />
+12  			{{else}}
+13  				<textarea class='body-textarea required' placeholder='(required)' name='{{{escape name}}}' id='{{{escape valueId}}}'></textarea>
+14  				<div class="editor_holder"></div>
+15  				<br />
+16  				<div class="parameter-content-type" />
+17  			{{/if}}
+18  		{{/if}}
+19  	{{else}}
+20  		{{#if isFile}}
+21  			<input class='parameter' class='required' type='file' name='{{{escape name}}}' id='{{{escape valueId}}}'/>
+22  		{{else}}
+23  			{{#renderTextParam this}}
+24  			{{/renderTextParam}}
+25  		{{/if}}
+26  	{{/if}}
+27  </td>
+28  <td>
+29  	<strong><span class="markdown">{{{sanitize description}}}</span></strong>
+30  </td>
+31  <td>{{{escape paramType}}}</td>
+32  <td><span class="model-signature"></span></td>
+```
+
+#### src/main/template/param_readonly.handlebars
+
+```handlebars
+ 1  <td class='code'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ 2  <td>
+ 3      {{#if isBody}}
+ 4          <textarea class='body-textarea' readonly='readonly' name='{{{escape name}}}' id='{{{escape valueId}}}'>{{{escape default}}}</textarea>
+ 5          <div class="parameter-content-type" />
+ 6      {{else}}
+ 7          {{#if default}}
+ 8              {{{sanitize default}}}
+ 9          {{else}}
+10              (empty)
+11          {{/if}}
+12      {{/if}}
+13  </td>
+14  <td class="markdown">{{{sanitize description}}}</td>
+15  <td>{{{escape paramType}}}</td>
+16  <td><span class="model-signature"></span></td>
+```
+
+#### src/main/template/param_readonly_required.handlebars
+
+```handlebars
+ 1  <td class='code required'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ 2  <td>
+ 3      {{#if isBody}}
+ 4          <textarea class='body-textarea' readonly='readonly' placeholder='(required)' name='{{{escape name}}}' id='{{{escape valueId}}}'>{{{escape default}}}</textarea>
+ 5      {{else}}
+ 6          {{#if default}}
+ 7              {{{sanitize default}}}
+ 8          {{else}}
+ 9              (empty)
+10          {{/if}}
+11      {{/if}}
+12  </td>
+13  <td class="markdown">{{{sanitize description}}}</td>
+14  <td>{{{escape paramType}}}</td>
+15  <td><span class="model-signature"></span></td>
+```
+
+#### src/main/template/param_list.handlebars
+
+```handlebars
+ 1  <td class='code{{#if required}} required{{/if}}'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ 2  <td>
+ 3    <select {{#isArray this}} multiple="multiple"{{/isArray}} class="parameter {{#if required}} required {{/if}}" name="{{{escape name}}}" id="{{{escape valueId}}}">
+ 4  
+ 5      {{#unless required}}
+ 6        <option {{#unless hasDefault}}  selected="" {{/unless}} value=''></option>
+ 7      {{/unless}}
+ 8  
+ 9      {{#each allowableValues.descriptiveValues}}
+10  
+11        <option {{#if isDefault}} selected=""  {{/if}}  value='{{{escape value}}}'> {{{escape value}}} {{#if isDefault}} (default) {{/if}} </option>
+12  
+13      {{/each}}
+14  
+15    </select>
+16  </td>
+17  <td class="markdown">{{#if required}}<strong>{{/if}}{{{sanitize description}}}{{#if required}}</strong>{{/if}}</td>
+18  <td>{{{escape paramType}}}</td>
+19  <td><span class="model-signature"></span></td>
+```
+
+#### src/main/template/content_type.handlebars
+
+```handlebars
+ 1  <label data-sw-translate for="{{{escape contentTypeId}}}">Response Content Type</label>
+ 2  <select name="contentType" id="{{{escape contentTypeId}}}">
+ 3  {{#if produces}}
+ 4    {{#each produces}}
+ 5  	<option value="{{{escape this}}}">{{{escape this}}}</option>
+ 6  	{{/each}}
+ 7  {{else}}
+ 8    <option value="application/json">application/json</option>
+ 9  {{/if}}
+10  </select>
+```
+
+#### src/main/template/response_content_type.handlebars
+
+```handlebars
+ 1  <label data-sw-translate for="{{responseContentTypeId}}">Response Content Type</label>
+ 2  <select name="responseContentType" id="{{responseContentTypeId}}">
+ 3  {{#if produces}}
+ 4    {{#each produces}}
+ 5    <option value="{{{escape this}}}">{{{escape this}}}</option>
+ 6    {{/each}}
+ 7  {{else}}
+ 8    <option value="application/json">application/json</option>
+ 9  {{/if}}
+10  </select>
+```
+
+#### src/main/template/parameter_content_type.handlebars
+
+```handlebars
+ 1  <label for="{{parameterContentTypeId}}" data-sw-translate>Parameter content type:</label>
+ 2  <select name="parameterContentType" id="{{{escape parameterContentTypeId}}}">
+ 3  {{#if consumes}}
+ 4    {{#each consumes}}
+ 5    <option value="{{{escape this}}}">{{{escape this}}}</option>
+ 6    {{/each}}
+ 7  {{else}}
+ 8    <option value="application/json">application/json</option>
+ 9  {{/if}}
+10  </select>
+```
+
+#### src/main/template/resource.handlebars
+
+```handlebars
+ 1  <div class='heading'>
+ 2    <h2>
+ 3      <a href='#!/{{{escape id}}}' class="toggleEndpointList" data-id="{{{escape id}}}">{{{sanitize name}}}</a> {{#summary}} : {{/summary}}{{{sanitize summary}}}
+ 4    </h2>
+ 5    <ul class='options'>
+ 6      <li>
+ 7        <a href='#!/{{{escape id}}}' id='endpointListTogger_{{{escape id}}}' class="toggleEndpointList" data-id="{{{escape id}}}" data-sw-translate>Show/Hide</a>
+ 8      </li>
+ 9      <li>
+10        <a href='#' class="collapseResource" data-id="{{{escape id}}}" data-sw-translate>
+11          List Operations
+12        </a>
+13      </li>
+14      <li>
+15        <a href='#' class="expandResource" data-id="{{{escape id}}}" data-sw-translate>
+16          Expand Operations
+17        </a>
+18      </li>
+19      {{#if url}}
+20      <li>
+21        <a href='{{{escape url}}}' data-sw-translate>Raw</a>
+22      </li>
+23      {{/if}}
+24    </ul>
+25  </div>
+26  <ul class='endpoints' id='{{{escape id}}}_endpoint_list' style='display:none'>
+27  
+28  </ul>
+```
+
+#### src/main/template/operation.handlebars
+
+```handlebars
+  1    <ul class='operations' >
+  2      <li class='{{{escape method}}} operation' id='{{{escape parentId}}}_{{{escape nickname}}}'>
+  3        <div class='heading'>
+  4          <h3>
+  5            <span class='http_method'>
+  6            <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation">{{{escape method}}}</a>
+  7            </span>
+  8            <span class='path'>
+  9            <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation {{#if deprecated}}deprecated{{/if}}">{{{escape path}}}</a>
+ 10            </span>
+ 11          </h3>
+ 12          <ul class='options'>
+ 13            <li>
+ 14            <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation">{{{escape summary}}}</a>
+ 15            </li>
+ 16          </ul>
+ 17        </div>
+ 18        <div class='content' id='{{{escape encodedParentId}}}_{{{escape nickname}}}_content' style='display:none'>
+ 19          {{#if deprecated}}
+ 20              <h4><span data-sw-translate>Warning: Deprecated</span></h4>
+ 21          {{/if}}
+ 22          {{#if description}}
+ 23          <h4><span data-sw-translate>Implementation Notes</span></h4>
+ 24          <div class="markdown">{{{sanitize description}}}</div>
+ 25          {{/if}}
+ 26          {{#if security}}
+ 27              <div class='authorize-wrapper authorize-wrapper_operation'></div>
+ 28          {{/if}}
+ 29          {{#if type}}
+ 30            <div class="response-class">
+ 31              <h4><span data-sw-translate>Response Class</span> (<span data-sw-translate>Status</span> {{{escape successCode}}})</h4>
+ 32                {{#if successDescription}}<div class="markdown">{{{sanitize successDescription}}}</div>{{/if}}
+ 33              <p><span class="model-signature" /></p>
+ 34              <br/>
+ 35              <div class="response-content-type" />
+ 36              </div>
+ 37          {{/if}}
+ 38  
+ 39          {{#if headers}}
+ 40            <h4 data-sw-translate>Headers</h4>
+ 41            <table class="headers">
+ 42              <thead>
+ 43                <tr>
+ 44                  <th style="width: 100px; max-width: 100px" data-sw-translate>Header</th>
+ 45                  <th style="width: 310px; max-width: 310px" data-sw-translate>Description</th>
+ 46                  <th style="width: 200px; max-width: 200px" data-sw-translate>Type</th>
+ 47                  <th style="width: 320px; max-width: 320px" data-sw-translate>Other</th>
+ 48                </tr>
+ 49              </thead>
+ 50              <tbody>
+ 51                {{#each headers}}
+ 52                <tr>
+ 53                  <td>{{@key}}</td>
+ 54                  <td>{{{sanitize this.description}}}</td>
+ 55                  <td>{{{escape this.type}}}</td>
+ 56                  <td>{{{escape this.other}}}</td>
+ 57                </tr>
+ 58                {{/each}}
+ 59              </tbody>
+ 60            </table>
+ 61          {{/if}}
+ 62  
+ 63          <form accept-charset='UTF-8' class='sandbox'>
+ 64            <div style='margin:0;padding:0;display:inline'></div>
+ 65            {{#if parameters}}
+ 66            <h4 data-sw-translate>Parameters</h4>
+ 67            <table class='fullwidth parameters'>
+ 68            <thead>
+ 69              <tr>
+ 70              <th style="width: 100px; max-width: 100px" data-sw-translate>Parameter</th>
+ 71              <th style="width: 310px; max-width: 310px" data-sw-translate>Value</th>
+ 72              <th style="width: 200px; max-width: 200px" data-sw-translate>Description</th>
+ 73              <th style="width: 100px; max-width: 100px" data-sw-translate>Parameter Type</th>
+ 74              <th style="width: 220px; max-width: 230px" data-sw-translate>Data Type</th>
+ 75              </tr>
+ 76            </thead>
+ 77            <tbody class="operation-params">
+ 78  
+ 79            </tbody>
+ 80            </table>
+ 81            {{/if}}
+ 82            {{#if responseMessages}}
+ 83            <div style='margin:0;padding:0;display:inline'></div>
+ 84            <h4 data-sw-translate>Response Messages</h4>
+ 85            <table class='fullwidth response-messages'>
+ 86              <thead>
+ 87              <tr>
+ 88                <th data-sw-translate>HTTP Status Code</th>
+ 89                <th data-sw-translate>Reason</th>
+ 90                <th data-sw-translate>Response Model</th>
+ 91                <th data-sw-translate>Headers</th>
+ 92              </tr>
+ 93              </thead>
+ 94              <tbody class="operation-status">
+ 95              </tbody>
+ 96            </table>
+ 97            {{/if}}
+ 98            {{#if isReadOnly}}
+ 99            {{else}}
+100            <div class='sandbox_header'>
+101              <input class='submit' type='submit' value='Try it out!' data-sw-translate/>
+102              <a href='#' class='response_hider' style='display:none' data-sw-translate>Hide Response</a>
+103              <span class='response_throbber' style='display:none'></span>
+104            </div>
+105            {{/if}}
+106          </form>
+107          <div class='response' style='display:none'>
+108            <h4 class='curl'>Curl</h4>
+109            <div class='block curl'></div>
+110            <h4 data-sw-translate>Request URL</h4>
+111            <div class='block request_url'></div>
+112            {{#if showRequestHeaders}}
+113            <h4 data-sw-translate>Request Headers</h4>
+114            <div class='block request_headers'></div>
+115            {{/if}}
+116            <h4 data-sw-translate>Response Body</h4>
+117            <div class='block response_body'></div>
+118            <h4 data-sw-translate>Response Code</h4>
+119            <div class='block response_code'></div>
+120            <h4 data-sw-translate>Response Headers</h4>
+121            <div class='block response_headers'></div>
+122          </div>
+123        </div>
+124      </li>
+125    </ul>
+```
+
+### 4. src/main/html/index.html と .jshintrc
+
+下の「差分」を参照（index.html は <script> を 1 行、.jshintrc はグローバル変数を 1 行足しただけ）。
+
+## 差分（元のコードとの差分。templates.js と lib/purify.min.js は除く）
+
+```diff
+diff --git a/.jshintrc b/.jshintrc
+index 2ba0ac5..2bfbfd9 100644
+--- a/.jshintrc
++++ b/.jshintrc
+@@ -27,6 +27,7 @@
+     "Handlebars": false,
+     "jQuery": false,
+     "marked": false,
++    "DOMPurify": false,
+     "SwaggerClient": false,
+     "hljs": false,
+     "SwaggerUi": false,
+diff --git a/src/main/html/index.html b/src/main/html/index.html
+index adcda63..c5d3afc 100644
+--- a/src/main/html/index.html
++++ b/src/main/html/index.html
+@@ -17,6 +17,8 @@
+   <script src='lib/jquery.wiggle.min.js' type='text/javascript'></script>
+   <script src='lib/jquery.ba-bbq.min.js' type='text/javascript'></script>
+   <script src='lib/handlebars-4.0.5.js' type='text/javascript'></script>
++  <!-- 【修正】サニタイズに使う DOMPurify 3.5.1（swagger-ui.js より前に読み込む） -->
++  <script src='lib/purify.min.js' type='text/javascript'></script>
+   <script src='lib/lodash.min.js' type='text/javascript'></script>
+   <script src='lib/backbone-min.js' type='text/javascript'></script>
+   <script src='swagger-ui.js' type='text/javascript'></script>
+diff --git a/src/main/javascript/SwaggerUi.js b/src/main/javascript/SwaggerUi.js
+index 013d2a7..9172085 100644
+--- a/src/main/javascript/SwaggerUi.js
++++ b/src/main/javascript/SwaggerUi.js
+@@ -234,12 +234,19 @@ window.SwaggerUi = Backbone.Router.extend({
+ 
+   // Renders GFM for elements with 'markdown' class
+   renderGFM: function(){
++    // 【修正】marked の出力を、sanitize ヘルパー（DOMPurify）にかけてから入れる。
++    // テンプレートで DOMPurify にかけた説明文も、ここで marked（sanitize: false）に通すと、
++    // [x](javascript:…) のような Markdown のリンクから危険な HTML がまた作られるため。
++    var purifyHtml = function (html) {
++      return Handlebars.helpers.sanitize(html).toString();
++    };
++
+     $('.markdown').each(function(){
+-      $(this).html(marked($(this).html()));
++      $(this).html(purifyHtml(marked($(this).html())));
+     });
+ 
+     $('.propDesc', '.model-signature .description').each(function () {
+-      $(this).html(marked($(this).html())).addClass('markdown');
++      $(this).html(purifyHtml(marked($(this).html()))).addClass('markdown');
+     });
+   }
+ 
+diff --git a/src/main/javascript/helpers/handlebars.js b/src/main/javascript/helpers/handlebars.js
+index 386dfaa..e7dca43 100644
+--- a/src/main/javascript/helpers/handlebars.js
++++ b/src/main/javascript/helpers/handlebars.js
+@@ -1,30 +1,66 @@
+ 'use strict';
+ /*jslint eqeq: true*/
+ 
+-var _sanitize = function(html) {
+-    // Strip the script tags from the html and inline evenhandlers
+-    html = html.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
+-    html = html.replace(/(on\w+="[^"]*")*(on\w+='[^']*')*(on\w+=\w*\(\w*\))*/gi, '');
++// 【修正】HTML のサニタイズには DOMPurify（lib/purify.min.js）を使う。
++// 元の _sanitize は、正規表現で <script>…</script> と一部の書き方の on〜 属性を消すだけのブラックリストだった。
++// 引用符なしで括弧の中に . がある on〜 属性（<svg/onload=alert(document.domain)> など）、
++// = の前後に空白がある on〜 属性、href="javascript:…" などは素通りしていた。
++// DOMPurify が読み込まれていない（または使えないブラウザの）ときは、HTML として出さずに全体をエスケープする。
++// サニタイズせずに HTML のまま出すことはない。
++var purify = function (html, config) {
++    if (typeof DOMPurify === 'undefined' || !DOMPurify.isSupported) {
++        return Handlebars.Utils.escapeExpression(String(html));
++    }
++    return DOMPurify.sanitize(String(html), config || {});
++};
+ 
+-    return html;
++// 【修正】オブジェクト・配列は、中の文字列を 1 つずつ DOMPurify にかける。
++// 元のコードは JSON.stringify した文字列に正規表現をかけてから JSON.parse していた。
++var purifyDeep = function (value) {
++    if (_.isArray(value)) {
++        return _.map(value, purifyDeep);
++    }
++    if (_.isPlainObject(value)) {
++        return _.mapValues(value, purifyDeep);
++    }
++    if (_.isUndefined(value) || _.isNull(value) || _.isNumber(value) || _.isBoolean(value)) {
++        return value;
++    }
++    return purify(value);
++};
++
++// 【修正】値をプレーンテキストの文字列にする（undefined と null は空文字列）。
++var toText = function (value) {
++    return (_.isUndefined(value) || _.isNull(value)) ? '' : String(value);
+ };
+ 
+ var sanitize =function (html) {
+-    var _html;
+     if( _.isUndefined(html) || _.isNull(html) || _.isNumber(html))  {
+         return new Handlebars.SafeString(html);
+     }
+ 
+-    if (_.isObject(html)){
+-        _html = JSON.stringify(html);
+-        return new Handlebars.SafeString(JSON.parse(_sanitize(_html)));
+-    }
+-
+-    return new Handlebars.SafeString(_sanitize(html));
++    // 【修正】正規表現の _sanitize をやめ、DOMPurify でサニタイズする。
++    // このヘルパーの出力は、HTML の本文として出す場所でだけ使う。
++    // 属性値・textarea の中・select の中には {{{escape …}}} を使う（テンプレートも合わせて直した）。
++    // DOMPurify の出力は、引用符で囲んだ属性値の中に入れると安全ではないため。
++    return new Handlebars.SafeString(purifyDeep(html));
+ };
+ 
+ Handlebars.registerHelper('sanitize', sanitize);
+ 
++// 【修正】renderTextParam が組み立てた HTML を DOMPurify にかけるときの設定。
++// 組み立てるのは <input> か <textarea> の 1 要素だけなので、そのほかの要素と、使っていない属性はすべて落とす。
++// data-* 属性（X-data- の拡張から作る属性）は ALLOW_DATA_ATTR で残す。
++// SANITIZE_DOM は false にする。true（既定値）のままだと、DOMPurify の DOM clobbering 対策で、
++// name や id の値が document やフォームのプロパティ名と同じとき（パラメータ名が name、body、action など）に
++// その属性が消される。そうなると Try it out でその値が送られなくなる。
++var TEXT_PARAM_PURIFY_CONFIG = {
++    ALLOWED_TAGS: ['input', 'textarea'],
++    ALLOWED_ATTR: ['class', 'minlength', 'name', 'placeholder', 'id', 'type', 'value'],
++    ALLOW_DATA_ATTR: true,
++    SANITIZE_DOM: false
++};
++
+ Handlebars.registerHelper('renderTextParam', function(param) {
+     var result, type = 'text', idAtt = '';
+     var paramType = param.type || param.schema && param.schema.type || '';
+@@ -36,10 +72,14 @@ Handlebars.registerHelper('renderTextParam', function(param) {
+ 
+     var dataVendorExtensions = Object.keys(param).filter(function(property) {
+         // filter X-data- properties
+-        return property.match(/^X-data-/i) !== null;
++        // 【修正】属性名に使える文字（英数字、_、.、-）だけでできたキーに限る。
++        // 元のコードは /^X-data-/i に合えば、空白や = を含むキーもそのまま属性名にしていた。
++        // そのため、キーから on〜 属性を足せた。
++        return (/^X-data-[A-Za-z0-9_\.\-]+$/i).test(property);
+     }).reduce(function(result, property) {
+         // remove X- from property name, so it results in html attributes like data-foo='bar'
+-        return result += ' ' + property.substring(2, property.length) + '=\'' + param[property] + '\'';
++        // 【修正】値を属性値としてエスケープする（元のコードはそのまま連結していたので、' で属性から抜け出せた）
++        return result += ' ' + property.substring(2, property.length) + '=\'' + Handlebars.Utils.escapeExpression(toText(param[property])) + '\'';
+     }, '');
+ 
+     if(param.format && param.format === 'password') {
+@@ -50,7 +90,12 @@ Handlebars.registerHelper('renderTextParam', function(param) {
+         idAtt = ' id=\'' + valueId + '\'';
+     }
+ 
+-    defaultValue = sanitize(defaultValue);
++    // 【修正】default 値はプレーンテキストとして扱い、属性値・textarea の中身としてエスケープする。
++    // 元のコードは sanitize（正規表現）を通しただけだった。' でシングルクォートの value 属性から抜け出せ、
++    // </textarea> で textarea から抜け出せた。
++    // 値の中の ' や < もエスケープするので、入力欄にはそのままの値が表示される。
++    // （元のコードでは it's のような値が ' のところで切れていた）
++    defaultValue = Handlebars.Utils.escapeExpression(toText(defaultValue));
+ 
+     if(isArray) {
+         result = '<textarea class=\'body-textarea' + (param.required ? ' required' : '') + '\' name=\'' + name + '\'' + idAtt + dataVendorExtensions;
+@@ -65,7 +110,10 @@ Handlebars.registerHelper('renderTextParam', function(param) {
+         result += ' name=\'' + name +'\' placeholder=\'' + (param.required ? '(required)' : '') + '\'' + idAtt + dataVendorExtensions;
+         result += ' type=\'' + type + '\' value=\'' + defaultValue + '\'/>';
+     }
+-    return new Handlebars.SafeString(result);
++    // 【修正】組み立てた HTML を DOMPurify でサニタイズしてから返す。
++    // 元のコードはここで result をそのまま SafeString にしていたので、エスケープされずにページに入っていた。
++    // 値は上でエスケープ済みだが、エスケープ漏れがあっても <input>・<textarea> と許可した属性以外は残らない。
++    return new Handlebars.SafeString(purify(result, TEXT_PARAM_PURIFY_CONFIG));
+ });
+ 
+ Handlebars.registerHelper('ifCond', function (v1, operator, v2, options) {
+diff --git a/src/main/template/content_type.handlebars b/src/main/template/content_type.handlebars
+index 0daad42..f6810bb 100644
+--- a/src/main/template/content_type.handlebars
++++ b/src/main/template/content_type.handlebars
+@@ -2,7 +2,7 @@
+ <select name="contentType" id="{{{escape contentTypeId}}}">
+ {{#if produces}}
+   {{#each produces}}
+-	<option value="{{{sanitize this}}}">{{{sanitize this}}}</option>
++	<option value="{{{escape this}}}">{{{escape this}}}</option>
+ 	{{/each}}
+ {{else}}
+   <option value="application/json">application/json</option>
+diff --git a/src/main/template/operation.handlebars b/src/main/template/operation.handlebars
+index 1dc29cf..ac0c4d1 100644
+--- a/src/main/template/operation.handlebars
++++ b/src/main/template/operation.handlebars
+@@ -3,19 +3,19 @@
+       <div class='heading'>
+         <h3>
+           <span class='http_method'>
+-          <a href='#!/{{sanitize encodedParentId}}/{{sanitize nickname}}' class="toggleOperation">{{{escape method}}}</a>
++          <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation">{{{escape method}}}</a>
+           </span>
+           <span class='path'>
+-          <a href='#!/{{sanitize encodedParentId}}/{{sanitize nickname}}' class="toggleOperation {{#if deprecated}}deprecated{{/if}}">{{{escape path}}}</a>
++          <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation {{#if deprecated}}deprecated{{/if}}">{{{escape path}}}</a>
+           </span>
+         </h3>
+         <ul class='options'>
+           <li>
+-          <a href='#!/{{sanitize encodedParentId}}/{{sanitize nickname}}' class="toggleOperation">{{{escape summary}}}</a>
++          <a href='#!/{{{escape encodedParentId}}}/{{{escape nickname}}}' class="toggleOperation">{{{escape summary}}}</a>
+           </li>
+         </ul>
+       </div>
+-      <div class='content' id='{{sanitize encodedParentId}}_{{sanitize nickname}}_content' style='display:none'>
++      <div class='content' id='{{{escape encodedParentId}}}_{{{escape nickname}}}_content' style='display:none'>
+         {{#if deprecated}}
+             <h4><span data-sw-translate>Warning: Deprecated</span></h4>
+         {{/if}}
+diff --git a/src/main/template/param_list.handlebars b/src/main/template/param_list.handlebars
+index d81dca3..082fb79 100644
+--- a/src/main/template/param_list.handlebars
++++ b/src/main/template/param_list.handlebars
+@@ -1,6 +1,6 @@
+ <td class='code{{#if required}} required{{/if}}'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ <td>
+-  <select {{#isArray this}} multiple="multiple"{{/isArray}} class="parameter {{#if required}} required {{/if}}" name="{{{sanitize name}}}" id="{{{escape valueId}}}">
++  <select {{#isArray this}} multiple="multiple"{{/isArray}} class="parameter {{#if required}} required {{/if}}" name="{{{escape name}}}" id="{{{escape valueId}}}">
+ 
+     {{#unless required}}
+       <option {{#unless hasDefault}}  selected="" {{/unless}} value=''></option>
+@@ -8,12 +8,12 @@
+ 
+     {{#each allowableValues.descriptiveValues}}
+ 
+-      <option {{#if isDefault}} selected=""  {{/if}}  value='{{{sanitize value}}}'> {{{sanitize value}}} {{#if isDefault}} (default) {{/if}} </option>
++      <option {{#if isDefault}} selected=""  {{/if}}  value='{{{escape value}}}'> {{{escape value}}} {{#if isDefault}} (default) {{/if}} </option>
+ 
+     {{/each}}
+ 
+   </select>
+ </td>
+-<td class="markdown">{{#if required}}<strong>{{/if}}{{{description}}}{{#if required}}</strong>{{/if}}</td>
++<td class="markdown">{{#if required}}<strong>{{/if}}{{{sanitize description}}}{{#if required}}</strong>{{/if}}</td>
+ <td>{{{escape paramType}}}</td>
+ <td><span class="model-signature"></span></td>
+diff --git a/src/main/template/param_readonly.handlebars b/src/main/template/param_readonly.handlebars
+index 02b0068..672b1fa 100644
+--- a/src/main/template/param_readonly.handlebars
++++ b/src/main/template/param_readonly.handlebars
+@@ -1,7 +1,7 @@
+ <td class='code'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ <td>
+     {{#if isBody}}
+-        <textarea class='body-textarea' readonly='readonly' name='{{{sanitize name}}}' id='{{{escape valueId}}}'>{{{sanitize default}}}</textarea>
++        <textarea class='body-textarea' readonly='readonly' name='{{{escape name}}}' id='{{{escape valueId}}}'>{{{escape default}}}</textarea>
+         <div class="parameter-content-type" />
+     {{else}}
+         {{#if default}}
+diff --git a/src/main/template/param_readonly_required.handlebars b/src/main/template/param_readonly_required.handlebars
+index 570cba2..96b4a4b 100644
+--- a/src/main/template/param_readonly_required.handlebars
++++ b/src/main/template/param_readonly_required.handlebars
+@@ -1,7 +1,7 @@
+ <td class='code required'><label for='{{{escape valueId}}}'>{{{sanitize name}}}</label></td>
+ <td>
+     {{#if isBody}}
+-        <textarea class='body-textarea' readonly='readonly' placeholder='(required)' name='{{{sanitize name}}}' id='{{{escape valueId}}}'>{{{sanitize default}}}</textarea>
++        <textarea class='body-textarea' readonly='readonly' placeholder='(required)' name='{{{escape name}}}' id='{{{escape valueId}}}'>{{{escape default}}}</textarea>
+     {{else}}
+         {{#if default}}
+             {{{sanitize default}}}
+diff --git a/src/main/template/param_required.handlebars b/src/main/template/param_required.handlebars
+index 7dd6db5..a248dbe 100644
+--- a/src/main/template/param_required.handlebars
++++ b/src/main/template/param_required.handlebars
+@@ -6,11 +6,11 @@
+ 		{{else}}
+ 			{{#if default}}
+ 				<div class="editor_holder"></div>
+-				<textarea class='body-textarea required' placeholder='(required)' name='{{{sanitize name}}}' id="{{{escape valueId}}}">{{{sanitize default}}}</textarea>
++				<textarea class='body-textarea required' placeholder='(required)' name='{{{escape name}}}' id="{{{escape valueId}}}">{{{escape default}}}</textarea>
+         <br />
+         <div class="parameter-content-type" />
+ 			{{else}}
+-				<textarea class='body-textarea required' placeholder='(required)' name='{{{sanitize name}}}' id='{{{escape valueId}}}'></textarea>
++				<textarea class='body-textarea required' placeholder='(required)' name='{{{escape name}}}' id='{{{escape valueId}}}'></textarea>
+ 				<div class="editor_holder"></div>
+ 				<br />
+ 				<div class="parameter-content-type" />
+@@ -18,7 +18,7 @@
+ 		{{/if}}
+ 	{{else}}
+ 		{{#if isFile}}
+-			<input class='parameter' class='required' type='file' name='{{{sanitize name}}}' id='{{{escape valueId}}}'/>
++			<input class='parameter' class='required' type='file' name='{{{escape name}}}' id='{{{escape valueId}}}'/>
+ 		{{else}}
+ 			{{#renderTextParam this}}
+ 			{{/renderTextParam}}
+diff --git a/src/main/template/parameter_content_type.handlebars b/src/main/template/parameter_content_type.handlebars
+index d341da1..8f5967c 100644
+--- a/src/main/template/parameter_content_type.handlebars
++++ b/src/main/template/parameter_content_type.handlebars
+@@ -1,8 +1,8 @@
+ <label for="{{parameterContentTypeId}}" data-sw-translate>Parameter content type:</label>
+-<select name="parameterContentType" id="{{{sanitize parameterContentTypeId}}}">
++<select name="parameterContentType" id="{{{escape parameterContentTypeId}}}">
+ {{#if consumes}}
+   {{#each consumes}}
+-  <option value="{{{sanitize this}}}">{{{sanitize this}}}</option>
++  <option value="{{{escape this}}}">{{{escape this}}}</option>
+   {{/each}}
+ {{else}}
+   <option value="application/json">application/json</option>
+diff --git a/src/main/template/resource.handlebars b/src/main/template/resource.handlebars
+index 8cd6802..f05aa63 100644
+--- a/src/main/template/resource.handlebars
++++ b/src/main/template/resource.handlebars
+@@ -1,28 +1,28 @@
+ <div class='heading'>
+   <h2>
+-    <a href='#!/{{{sanitize id}}}' class="toggleEndpointList" data-id="{{{sanitize id}}}">{{{sanitize name}}}</a> {{#summary}} : {{/summary}}{{{sanitize summary}}}
++    <a href='#!/{{{escape id}}}' class="toggleEndpointList" data-id="{{{escape id}}}">{{{sanitize name}}}</a> {{#summary}} : {{/summary}}{{{sanitize summary}}}
+   </h2>
+   <ul class='options'>
+     <li>
+-      <a href='#!/{{{sanitize id}}}' id='endpointListTogger_{{{sanitize id}}}' class="toggleEndpointList" data-id="{{{sanitize id}}}" data-sw-translate>Show/Hide</a>
++      <a href='#!/{{{escape id}}}' id='endpointListTogger_{{{escape id}}}' class="toggleEndpointList" data-id="{{{escape id}}}" data-sw-translate>Show/Hide</a>
+     </li>
+     <li>
+-      <a href='#' class="collapseResource" data-id="{{{sanitize id}}}" data-sw-translate>
++      <a href='#' class="collapseResource" data-id="{{{escape id}}}" data-sw-translate>
+         List Operations
+       </a>
+     </li>
+     <li>
+-      <a href='#' class="expandResource" data-id="{{{sanitize id}}}" data-sw-translate>
++      <a href='#' class="expandResource" data-id="{{{escape id}}}" data-sw-translate>
+         Expand Operations
+       </a>
+     </li>
+     {{#if url}}
+     <li>
+-      <a href='{{{sanitize url}}}' data-sw-translate>Raw</a>
++      <a href='{{{escape url}}}' data-sw-translate>Raw</a>
+     </li>
+     {{/if}}
+   </ul>
+ </div>
+-<ul class='endpoints' id='{{{sanitize id}}}_endpoint_list' style='display:none'>
++<ul class='endpoints' id='{{{escape id}}}_endpoint_list' style='display:none'>
+ 
+ </ul>
+diff --git a/src/main/template/response_content_type.handlebars b/src/main/template/response_content_type.handlebars
+index 44963fa..f2d8c96 100644
+--- a/src/main/template/response_content_type.handlebars
++++ b/src/main/template/response_content_type.handlebars
+@@ -2,7 +2,7 @@
+ <select name="responseContentType" id="{{responseContentTypeId}}">
+ {{#if produces}}
+   {{#each produces}}
+-  <option value="{{{sanitize this}}}">{{{sanitize this}}}</option>
++  <option value="{{{escape this}}}">{{{escape this}}}</option>
+   {{/each}}
+ {{else}}
+   <option value="application/json">application/json</option>
+```
