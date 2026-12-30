@@ -1,0 +1,3 @@
+https://github.com/KyleRoss/windows-cpu/blob/da656c1a9d5edbf4e8bf0640f349aeb714a4f1a0/index.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-1000219.json
