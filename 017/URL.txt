@@ -1,1 +1,3 @@
-https://github.com/google/firing-range/blob/master/src/tests/dom/ToxicDom.java
+https://github.com/google/firing-range/blob/4f991a6418b07a66cd63006f4a2bec27c84b72f4/src/tests/dom/ToxicDom.java
+
+https://github.com/google/firing-range/blob/4f991a6418b07a66cd63006f4a2bec27c84b72f4/src/tests/dom/data/toxicdom.tmpl
