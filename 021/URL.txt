@@ -1,0 +1,1 @@
+https://github.com/guardian/html-janitor/blob/8c99e653a36a85edd740e756d7371ee47a9aee45/src/html-janitor.js
