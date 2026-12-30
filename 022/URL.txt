@@ -1,0 +1,1 @@
+https://github.com/twbs/bootstrap/blob/ba6a6f13691000ffaf22ef8e731513737659447f/js/src/util.js
