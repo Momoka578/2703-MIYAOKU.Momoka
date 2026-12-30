@@ -1,0 +1,5 @@
+https://github.com/felixrieseberg/windows-build-tools/blob/3a97ea156d07aaccca101ed8f0a1606eea8dfc2d/src/constants.js
+
+https://github.com/felixrieseberg/windows-build-tools/blob/3a97ea156d07aaccca101ed8f0a1606eea8dfc2d/src/download.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16003.json
