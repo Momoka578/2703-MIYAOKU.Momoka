@@ -1,1 +1,3 @@
 https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2016-1000229.json
+
+https://github.com/swagger-api/swagger-ui/blob/14fad2b4c76efe249db515c98432eb609aa77691/src/main/javascript/helpers/handlebars.js
