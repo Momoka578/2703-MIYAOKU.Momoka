@@ -1,0 +1,5 @@
+https://github.com/GoogleChrome/rendertron/blob/16ade3208c80c3de8f8e36a05ad8242af1eeb7f4/src/main.js
+
+https://github.com/GoogleChrome/rendertron/blob/16ade3208c80c3de8f8e36a05ad8242af1eeb7f4/src/renderer.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-18355.json
