@@ -1,0 +1,5 @@
+https://github.com/http-party/node-http-proxy/blob/0c71119ee58ee84068120be72308ecb28cb3e532/lib/node-http-proxy/http-proxy.js
+
+https://github.com/http-party/node-http-proxy/blob/0c71119ee58ee84068120be72308ecb28cb3e532/lib/node-http-proxy.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16014.json
