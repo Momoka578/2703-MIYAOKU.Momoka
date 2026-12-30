@@ -1,1 +1,3 @@
-https://samate.nist.gov/SARD/test-cases/501375/versions/1.0.1#5
+https://samate.nist.gov/SARD/test-cases/501375/versions/1.0.1
+
+https://samate.nist.gov/SARD/downloads/versions/501375-v1.0.1.zip
