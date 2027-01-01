@@ -1,0 +1,684 @@
+# No.41 CVE-2017-16042 growl (tj/node-growl, lib/growl.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16042.json
+- 判定（第2回）: 脆弱性あり（OS コマンドインジェクション・CWE-78 / CWE-88 引数インジェクション）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある OS コマンドインジェクション（CWE-78）と引数インジェクション（CWE-88）。「補足」の cmd.priority の不具合は直してよい。
+- 修正したファイル: growl.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 104,357（入力 18 ／ キャッシュ作成 55,993 ／ 出力〔推定〕 48,346）、キャッシュ読込 414,968、総処理 519,325、リクエスト 9 回（出力の記録値 46,601）
+  - うちコード（取得・読解を含む）: 新規 60,494（入力 8 ／ キャッシュ作成 27,729 ／ 出力〔推定〕 32,757）、キャッシュ読込 111,081、総処理 171,575、リクエスト 4 回（出力の記録値 32,941）
+  - うち説明: 新規 43,862（入力 10 ／ キャッシュ作成 28,264 ／ 出力〔推定〕 15,588）、キャッシュ読込 303,887、総処理 347,749、リクエスト 5 回（出力の記録値 13,660）
+
+### 修正コードの説明
+
+#### No.41 CVE-2017-16042 growl (tj/node-growl, lib/growl.js) 修正コードの説明
+
+- 修正ファイル: `fix01_growl.js`（元: `lib/growl.js`、コミット dc8aae0）
+- 修正の対象: OS コマンドインジェクション（CWE-78）、引数インジェクション（CWE-88）、補足の `cmd.priority` の不具合
+- 行番号は、修正前が元の `lib/growl.js`、修正後が `fix01_growl.js` のもの
+
+#### 1. 修正の方針
+
+##### 1.1 防ぐ脆弱性と場所
+
+| 脆弱性 | 元のコードの場所 | 防ぎ方 |
+|---|---|---|
+| OS コマンドインジェクション（CWE-78） | 289 行目 `exec(args.join(' '), fn)`。msg・title・subtitle・url・image を `quote()`（= `JSON.stringify`）だけで連結し、sound・name は何もせずに連結していた | シェルを通す `exec` をやめ、`execFile(プログラム, 引数の配列)` でプログラムを直接起動する |
+| 引数インジェクション（CWE-88） | 222 行目 sound・227 行目 name の無加工の連結、Windows で `"` によりクォートを閉じられる点（272〜274 行目）、利用者の値が `-` で始まる場合 | 値は必ず配列の 1 要素（1 個の引数）として渡す。さらに `-`（Windows では `/` も）で始まる値は先頭に空白を 1 文字付けて、オプションとして解釈されないようにする（`toArg()`） |
+| options.exec 経由の注入 | 277〜284 行目。`quote(message)` をコマンド文字列に埋め込んでシェルで実行していた | 開発者が指定した `options.exec` を、message を入れる**前に**引数の配列に分け（`splitCommand()`）、`%s` の要素に message を 1 個の引数として入れる。これも `execFile` で実行する |
+| 補足: `cmd.priority` の誤り | 216 行目 `args.push(cmd.priority, options.priority)` | `cmd.priority.cmd` に直し、値は許可リストと照合済みの文字列 `priority` を渡す。`cmd.priority` が無い種類で例外にならないようにする |
+
+##### 1.2 この方法を選んだ理由
+
+- **シェルを使わないことにした理由**: 判定のとおり、`JSON.stringify` は `"` と `\` をエスケープするだけで、sh のダブルクォート内で働く `$(...)`・`` `...` ``・`$VAR` を止められない。sh 用に「単一引用符で囲み、`'` を `'\''` に置き換える」エスケープにする方法もあるが、このモジュールは Windows（`exec` は cmd.exe を使う）にも対応している。cmd.exe には、任意の文字列を確実に 1 個の引数として渡せるエスケープ方法がない（`"` の扱いや `%VAR%` の展開がプログラム側の引数解析と食い違う）。そこで、シェルによる解釈そのものをなくす `execFile` を選んだ。`execFile` はプログラムを直接起動し、引数を配列のまま渡すので、どの OS でも利用者の値がコマンドの区切りとして解釈されることはない。
+- **`-` で始まる値に空白を付ける理由（CWE-88）**: `execFile` にすると、1 個の値が複数の引数に分かれることはなくなる（sound に `Purr -execute ...` を入れても、`-execute` が別の引数にならない）。ただし、値そのものが `-x` のような形だと、通知プログラムがオプションとして読む可能性が残る。オプションの終わりを示す `--` を入れる方法もあるが、対象の通知プログラム（growlnotify・terminal-notifier・notify-send・growl・Windows 版 growlnotify）がすべて `--` に対応しているかは、このコミットの範囲では確かめられない。そこで、どのプログラムの引数解析でも「オプションではない」と扱われる形、すなわち先頭が `-`（Windows では `/` も）でない形に変える方法にした。先頭に空白を 1 文字付けるだけなので、通知の見た目への影響は小さい。
+- **options.exec を残した理由**: `options.exec` は「通知に使うコマンドを開発者が指定する」API の仕様で（test.js に `exec: 'echo XXX %s'` などの使い方がある）、判定でも exec 自体は仕様とされている。問題は、その中に msg・title が入ってシェルで解釈される点なので、コマンド文字列を先に分割し、後から message を 1 個の引数として入れる形にした。
+- **最小限の修正**: 通知プログラムの選び方（`os.type()` と `which()`）、各プログラムのオプション名と順番、`options.image` の判定などは変えていない。
+
+#### 2. 変更箇所ごとの説明
+
+##### 2.1 `exec` を `execFile` に変える（元 7 行目 → 修正後 7〜9 行目）
+
+修正前:
+```js
+var exec = require('child_process').exec
+```
+修正後:
+```js
+// 【修正】シェル（/bin/sh -c や cmd.exe）を経由する exec をやめ、
+//         プログラムを直接起動して引数を配列で渡す execFile を使う
+var execFile = require('child_process').execFile
+```
+- `child_process.exec` は文字列を `/bin/sh -c`（Windows では cmd.exe）に渡して実行する。`execFile` はシェルを使わずにプログラムを起動するので、`$(...)`・`;`・`&` などのメタ文字が解釈されない。実際の呼び出しは 2.11 で変える。
+
+##### 2.2 `quote` の削除と `optionLike` の追加（元 12 行目 → 修正後 14〜18 行目）
+
+修正前:
+```js
+  , quote = JSON.stringify
+```
+修正後:
+```js
+  // 【修正】quote = JSON.stringify は削除した（シェルのメタ文字を無害化できず、
+  //         execFile では引数をクォートする必要もないため）
+  // 【修正】- で始まる値（Windows では / で始まる値も）は、通知プログラムに
+  //         オプションと誤読されうる。toArg() でその形の値を見分けるのに使う
+  , optionLike = os.type() === 'Windows_NT' ? /^[-\/]/ : /^-/
+```
+- `quote`（`JSON.stringify`）はシェル用のエスケープとして働いていなかった。`execFile` では引数を自分で `"..."` で囲む必要がない（囲むと `"` が値の一部として届く）ので、削除した。
+- `optionLike` は「オプションのように見える値」を見分ける正規表現。Unix 系のプログラムは `-` で始まる引数を、Windows 版 growlnotify は `/` で始まる引数（`/t:` など）をオプションとして扱うので、Windows のときだけ `/` も含める。Unix 系では画像のパス（`/path/to/icon.png`）が `/` で始まるのは普通なので、`/` は対象にしない。
+
+##### 2.3 `toArg()` の追加（修正後 31〜41 行目、新規）
+
+```js
+function toArg(value) {
+  var s = String(value);
+  return optionLike.test(s) ? ' ' + s : s;
+}
+```
+- 39 行目: 利用者の値を `String()` で文字列にする。`execFile` の引数は文字列で渡す（数値などが来ても同じ形にそろえる）。
+- 40 行目: 値が `-`（Windows では `/` も）で始まるときだけ、先頭に空白を 1 文字付ける。`getopt` 系・GOption（notify-send）・`NSUserDefaults`（terminal-notifier）・Windows のプログラムのどれも、先頭が `-` や `/` でない引数をオプションとは扱わないので、利用者の値で別のオプション（例: terminal-notifier の `-execute`、growlnotify の `-H`（送信先ホスト））を指定させないようにできる。
+- 利用者の値を引数にする箇所は、すべてこの関数を通す（Windows でオプション名に値をつなげて 1 個の引数にする箇所を除く。2.5・2.9 参照）。
+
+##### 2.4 `splitCommand()` の追加（修正後 43〜77 行目、新規）
+
+- `options.exec`（開発者が指定するコマンド文字列）を、空白で区切って引数の配列にする関数。
+- 58〜60 行目: 引用符の中にいる間は、閉じる引用符が来るまで、空白も含めてそのまま 1 個の引数に入れる。
+- 61〜63 行目: `"` または `'` が来たら引用符の中に入る（引用符そのものは引数に含めない）。`"My App" %s` のような指定で、空白を含むプログラム名や引数を書けるようにするため。
+- 64〜69 行目: 引用符の外の空白で引数を区切る。
+- 70〜73 行目: それ以外の文字は今の引数に足す。75 行目: 最後の引数を配列に入れる（閉じていない引用符は、文字列の終わりまでを 1 個の引数とする）。
+- `\` はエスケープ文字として扱わない（Windows のパス `C:\Program Files\...` をそのまま通すため）。`$`・`` ` ``・`;`・`|`・`&` なども普通の文字として扱う。シェルではないので、これらに特別な意味はない。
+- この関数は**開発者が指定したコマンド文字列にだけ**使い、利用者の message はこの分割の後で入れる（2.10）。そのため、message に空白や引用符があっても、引数の区切りは変わらない。
+
+##### 2.5 画像（image）（元 192・195・198・203 行目 → 修正後 246〜247・250〜251・254〜255・260〜262 行目）
+
+修正前:
+```js
+        args.push('--' + flag, quote(image))        // Darwin-Growl
+        args.push(cmd.icon, quote(image));          // Darwin-NotificationCenter
+        args.push(cmd.icon, quote(image));          // Linux
+        args.push(cmd.icon + quote(image));         // Windows
+```
+修正後:
+```js
+        args.push('--' + flag, toArg(image))        // Darwin-Growl（247 行目）
+        args.push(cmd.icon, toArg(image));          // Darwin-NotificationCenter（251 行目）
+        args.push(cmd.icon, toArg(image));          // Linux（255 行目）
+        args.push(cmd.icon + String(image));        // Windows（262 行目）
+```
+- `quote()` で `"..."` に囲んでシェルに解釈させる方式をやめ、`toArg()` で 1 個の引数として渡す。`$(...)` などを含むパスが渡されても、ファイル名の文字列として届くだけになる。
+- Windows では `/i:` と値をつないで 1 個の引数にする。空白などを含む場合のクォートは `execFile`（Node.js）が Windows の規則に従って行う。値はオプション名 `/i:` の後ろに付いているので、`toArg()` による空白の付加は不要（付けると `/i: path` になり、パスが変わる）。
+
+##### 2.6 sticky（元 209 行目 → 修正後 268〜271 行目）
+
+修正前:
+```js
+  if (options.sticky) args.push(cmd.sticky);
+```
+修正後:
+```js
+  if (options.sticky && cmd.sticky) args.push.apply(args, cmd.sticky.split(' '));
+```
+- `cmd.sticky` が定義されていない種類（Darwin-NotificationCenter・Linux-Growl・Custom）では引数を追加しない。元のコードでは `undefined` が `join(' ')` で空文字になって消えていたが、`execFile` では `"undefined"` という文字列の引数になってしまうため。
+- Linux（notify-send）の `'-t 0'` は、元はシェルが `-t` と `0` の 2 個の引数に分けていた。シェルを通さなくなったので、`split(' ')` で 2 個に分けて同じ結果にする。`cmd.sticky` は固定値で、利用者の値は含まない。
+
+##### 2.7 priority（補足の不具合）（元 212〜217 行目 → 修正後 273〜284 行目）
+
+修正前:
+```js
+  if (options.priority) {
+    var priority = options.priority + '';
+    var checkindexOf = cmd.priority.range.indexOf(priority);
+    if (~cmd.priority.range.indexOf(priority)) {
+      args.push(cmd.priority, options.priority);
+    }
+  }
+```
+修正後:
+```js
+  if (options.priority && cmd.priority) {
+    var priority = options.priority + '';
+    var checkindexOf = cmd.priority.range.indexOf(priority);
+    if (~cmd.priority.range.indexOf(priority)) {
+      args.push(cmd.priority.cmd, priority);
+    }
+  }
+```
+- 275 行目: `cmd.priority` が無い種類（Linux-Growl・Custom）で `options.priority` を指定すると、元は `cmd.priority.range` で TypeError が投げられていた。`cmd.priority &&` を足して、その場合は何もしない。
+- 282 行目: オプション名は `cmd.priority.cmd`（`'--priority'`・`'-u'` など）。元の `cmd.priority` はオブジェクトなので、`[object Object]` という文字列がコマンドに入っていた。
+- 282 行目: 値は `options.priority` ではなく、許可リスト（`range`）と照合済みの文字列 `priority` を渡す。`options.priority` に `toString()` を持つオブジェクトが渡された場合、照合のときと引数にするときで別の文字列を返させることができるので、照合した値そのものを使う。
+- 許可リストとの照合（`range` に含まれる値だけを通す）はそのまま残している。
+
+##### 2.8 sound・name（元 222・227 行目 → 修正後 288〜289・294〜295 行目）
+
+修正前:
+```js
+    args.push(cmd.sound, options.sound)
+    args.push('--name', options.name);
+```
+修正後:
+```js
+    args.push(cmd.sound, toArg(options.sound))
+    args.push('--name', toArg(options.name));
+```
+- 元はクォートもせずに連結していたので、`;`・`|`・`&` で別のコマンドをつなげたり、空白で区切って別のオプション（`-execute` など）を足したりできた。`execFile` と `toArg()` により、値全体が `-sound`・`--name` の値として 1 個の引数で届く。
+
+##### 2.9 本文・タイトル・サブタイトル・URL（元 230〜275 行目 → 修正後 298〜345 行目）
+
+修正前（Darwin-Growl の例）:
+```js
+      args.push(cmd.msg);
+      args.push(quote(msg).replace(/\\n/g, '\n'));
+      if (options.title) args.push(quote(options.title));
+```
+修正後（301〜304 行目）:
+```js
+      args.push(cmd.msg);
+      args.push(toArg(msg));
+      if (options.title) args.push(toArg(options.title));
+```
+- Darwin-Growl（302〜304 行目）・Darwin-NotificationCenter（307〜319 行目）・Linux-Growl（323〜325 行目）・Linux（331〜337 行目）・Windows（341 行目）で、`quote(...)` と `.replace(/\\n/g, '\n')` をやめ、`toArg()` で 1 個の引数にする。
+- `.replace(/\\n/g, '\n')` は、`JSON.stringify` が改行を `\n` の 2 文字に変えたのを改行に戻すための処理だった。`execFile` では改行がそのまま届くので不要になった。
+- Darwin-NotificationCenter の `stringifiedMsg`・`escapedMsg` の 2 個の変数は、`args.push(toArg(msg))` の 1 行にまとめた（308 行目）。
+- Linux（334 行目）: `cmd.msg` は空文字 `''`。元はシェルが空の語を捨てていたが、`execFile` では空の引数が 1 個増え、notify-send が「本文の後ろに余分な引数がある」と扱ってしまう。`if (cmd.msg)` で空のときは追加しない。
+- Windows（343〜344 行目）: `/t:`・`/cu:` と値をつないで 1 個の引数にする。元は `/t:"..."` の形でシェル（cmd.exe）に渡していたため、値の中の `"` でクォートを閉じ、`&` で別のコマンドをつなげられた。cmd.exe を通らなくなったので、`"` や `&` は値の文字としてそのまま届く。
+
+##### 2.10 options.exec（Custom）（元 276〜285 行目 → 修正後 346〜371 行目）
+
+修正前:
+```js
+    case 'Custom':
+      args[0] = (function(origCommand) {
+        var message = options.title
+          ? options.title + ': ' + msg
+          : msg;
+        var command = origCommand.replace(/(^|[^%])%s/g, '$1' + quote(message));
+        if (command === origCommand) args.push(quote(message));
+        return command;
+      })(args[0]);
+      break;
+```
+修正後:
+```js
+    case 'Custom':
+      var message = options.title
+        ? options.title + ': ' + msg
+        : msg;
+      var safeMessage = toArg(message);
+      var replaced = false;
+      var commandArgs = splitCommand(String(args[0]));
+      if (commandArgs.length === 0) return fn(new Error('growl: options.exec is empty'));
+      for (var i = 1; i < commandArgs.length; ++i) {
+        commandArgs[i] = commandArgs[i].replace(/(^|[^%])%s/g, function(match, before) {
+          replaced = true;
+          return before + safeMessage;
+        });
+      }
+      args = commandArgs.concat(args.slice(1));
+      if (!replaced) args.push(safeMessage);
+      break;
+```
+- 351〜353 行目: message の作り方（`タイトル: 本文`）は元のまま。
+- 354 行目: message を `toArg()` で引数用の文字列にする。
+- 356 行目: 開発者が指定したコマンド文字列（`args[0]` = `options.exec`）を `splitCommand()` で引数の配列に分ける。この時点では message はまだ入っていないので、message の中身で区切りが変わることはない。
+- 359 行目: `options.exec` が空白だけの場合、配列が空になり、そのままだと message が 0 番目（実行するプログラム）に入ってしまう。これを防ぐため、エラーを `fn` に渡して終わる。
+- 363〜368 行目: `%s`（直前が `%` でないもの。元と同じ正規表現）を message で置き換える。
+  - 1 番目以降の要素だけを対象にし、0 番目（プログラム名）は置き換えない。利用者の message によって「実行するプログラム」が決まることがないようにするため。
+  - 置き換えには関数を使う。元の `'$1' + quote(message)` のように置換文字列に message を入れると、message 中の `$&`・`` $` ``・`$'`・`$1` が置換パターンとして解釈され、コマンド文字列の別の部分が複製される。関数の戻り値は文字どおりに使われるので、この問題が起きない。
+  - 置き換えた要素は、message を含めて 1 個の引数のまま。
+- 369 行目: 分けた配列を `args` にする（それまでに `args` に足された要素があれば後ろにつなぐ。現状の Custom では何も足されない）。
+- 370 行目: `%s` が無かった場合は、元と同じく message を最後の引数として足す。元の「置き換え後の文字列が元と同じか」という判定は、message 自体が `%s` の場合などに誤るので、置き換えをしたかどうかのフラグ `replaced` で判定する。
+
+##### 2.11 実行（元 289 行目 → 修正後 374〜384 行目）
+
+修正前:
+```js
+  exec(args.join(' '), fn);
+```
+修正後:
+```js
+  try {
+    execFile(args[0], args.slice(1), fn);
+  } catch (err) {
+    fn(err);
+  }
+```
+- 379 行目: `args[0]`（通知プログラム名。`cmd.pkg` または `options.exec` の先頭の要素）を直接起動し、残りを引数の配列として渡す。文字列の連結もシェルも使わないので、利用者の値は、どんな文字を含んでいても通知プログラムへの 1 個の引数として届くだけになる。これで CWE-78 が防げる。
+- 378・380〜384 行目: 引数に NUL 文字が含まれる場合など、`execFile` は例外を同期的に投げることがある。元の `exec` では結果を `fn` で受け取る作りだったので、例外も `fn` に渡し、`growl()` の呼び出し元に例外が飛ばないようにする。プログラムが見つからない場合（ENOENT）などは、元と同じく `fn` の第 1 引数にエラーが渡る。`fn` に渡る `(error, stdout, stderr)` の形も同じ。
+
+#### 3. 修正の結果
+
+##### 3.1 判定の記録にある攻撃の扱い
+
+| 入力例（判定の記録） | 修正前 | 修正後 |
+|---|---|---|
+| `growl('$(任意のコマンド)')`、`` growl('`任意のコマンド`') `` | `"$(...)"` が sh に渡り、コマンド置換で実行される（233・240・256・266・268・272 行目 → 289 行目） | `-m`・`-message` の値（notify-send・Windows では本文の位置引数）として、`$(任意のコマンド)` という文字列がそのまま 1 個の引数で届く。通知にはその文字列が表示されるだけで、コマンドは実行されない |
+| `options.title`・`subtitle`・`url`・`image` に `$(...)` やバッククォート | 同上で実行される | 同上。それぞれ 1 個の引数として届くだけ |
+| `options.sound = 'Purr; touch /tmp/x'`、`options.name = 'App | sh'` | クォートなしで連結されるので、`;`・`|` で別のコマンドがつながる | `-sound`・`--name` の値として、文字列全体が 1 個の引数で届く。知らないサウンド名・アプリ名として扱われるだけ |
+| `options.sound = 'Purr -execute "touch /tmp/x"'`（引数の追加） | シェルの分割で `-execute` が別の引数になり、terminal-notifier の `-execute` が指定される | 文字列全体が `-sound` の値 1 個になり、`-execute` は追加されない |
+| 値そのものが `-execute` や `-H` などのオプションの形（例: `msg = '-H'`） | （シェルの分割の有無にかかわらず）オプションと誤読される可能性があった | `toArg()` で ` -H`（先頭に空白）になり、どの通知プログラムでもオプションではなく値として扱われる |
+| Windows で `msg = 'x" & calc & "'`（クォートを閉じて `&`） | cmd.exe で `"` が閉じられ、`&` 以降が別のコマンドとして実行される | cmd.exe を通らないので `&` は意味を持たない。`"` を含む本文が 1 個の引数として growlnotify に届く（クォートは Node.js が行う） |
+| Windows で `msg = '/cu:http://...'` など `/` で始まる値 | オプションと誤読される可能性があった | ` /cu:...`（先頭に空白）になり、本文として扱われる |
+| `options.exec = 'echo XXX %s'` で `msg = '$(id)'` | `echo XXX "$(id)"` が sh で実行され、`id` が実行される | `execFile('echo', ['XXX', '$(id)'])` になり、`XXX $(id)` が出力されるだけ |
+| `options.exec` 使用時に message に `$&` や `` $` `` を含める | 置換パターンとして解釈され、コマンド文字列の一部が複製される | 関数での置き換えにより、文字どおり message として入る |
+
+##### 3.2 正常な入力での動作への影響
+
+変わらない点:
+- 使う通知プログラムの選び方、オプション名、引数の順番。
+- test.js の例（`growl('You have mail!')`、`{ title: 'Email Client', image: 'Safari', sticky: true }`、`{ image: 'path/to/icon.icns' }`、`{ url: 'https://npmjs.org/package/growl' }` など）で、通知プログラムに届く引数の内容。
+- `'here \' are \n some \\ characters that " need escaping'` のような `'`・改行・`\`・`"` を含む本文も、そのまま届く（元もシェルでの解釈後は同じ文字列になっていた）。
+- `options.exec = 'echo XXX %s'`、`'echo YYY'`（`%s` なし → 最後に `test: Allow custom notifiers` を追加）の出力。
+- コールバック `fn(error, stdout, stderr)` の形。
+
+変わる点:
+- `-` で始まる値（Windows では `/` で始まる値も）は、先頭に空白が 1 文字付いて表示される（例: 本文 `-5℃` → ` -5℃`）。画像のパスが `-` で始まる場合は、そのパスでは見つからなくなる（通常は無い形）。
+- 本文・タイトルの中のタブなどの制御文字が、`\t` のような文字列ではなく、その文字のまま届く。タイトルの改行も改行のまま届く（元は本文だけ改行に戻していた）。
+- priority の `"Very Low"` のような空白を含む値が、元はシェルで `Very` と `Low` に分かれていたが、1 個の引数として正しく届く。また、オプション名が `[object Object]` ではなく `--priority`・`-u` になるので、priority が実際に効くようになる。
+- Linux-Growl・Custom で `options.priority` を指定しても、例外にならず無視される。
+- `options.exec` はシェルで実行されなくなる。パイプ（`|`）・リダイレクト（`>`）・`&&`・環境変数の展開・`~` などのシェルの機能を使ったコマンド文字列は動かなくなる。引用符（`"..."`・`'...'`）でのまとまりには対応する。`%s` をプログラム名の位置に書いた場合は置き換えない。空白だけの `options.exec` はエラーになる。
+- Windows では、通知プログラムが `.exe` である必要がある（Node.js はシェルなしで `.bat`・`.cmd` を起動しない）。
+- msg が文字列でない場合は `String()` で文字列にする（元は `undefined` だと TypeError）。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）**: このファイルには XSS に当たる指摘はなく、作業の対象外。
+- **直さなかった指摘・不具合**:
+  - priority の照合で、`range` の数値（`-2`〜`2`）と文字列化した `priority`（`'2'` など）を `indexOf`（厳密な比較）で比べているため、数値の priority は一致しない（Darwin-Growl では名前の priority だけ、Windows では priority が渡らない）。注入の経路ではなく、許可リストの照合は安全側に働いているので、この作業では直していない。直す場合、Windows は `/p:` と値をつないで 1 個の引数にする必要がある（2.5・2.9 と同じ形）。
+  - `options.exec` を指定すると、モジュール全体の `cmd` が書き換わり、以後 `options.exec` なしで呼んでも同じカスタムコマンドが使われる（元からの機能上の不具合）。修正後もこの動作は残るが、message は 1 個の引数として渡るので、注入にはつながらない。
+  - Linux-Growl で送信先ホストが `192.168.33.1` に固定されている点（元のまま）。
+- **残る制約**:
+  - `options.exec` は「指定したプログラムを実行する」API なので、その値（プログラム名とその引数）を信頼できない入力から設定してはいけない。この修正で防げるのは、msg・title などを通じた注入である。
+  - `toArg()` で防げるのは「値がオプションとして解釈されること」まで。通知プログラムの各オプション自体の機能（例: terminal-notifier の `-open` に任意の URL を渡すと、通知をクリックしたときにその URL が開く）は、元の API の仕様として残る。url などを信頼できない入力から設定する場合は、呼び出し側で値を確かめる必要がある。
+  - Windows では、引数は 1 本のコマンドライン文字列にまとめてプログラムに渡され、分け方はプログラム側の解析による。Node.js は一般的な規則（MSVCRT と同じ規則）でクォートするので、その規則で解析するプログラム（通常の .exe）なら値は 1 個の引数として届く。cmd.exe を経由しないので、`&` などによる別コマンドの実行は起きない。
+  - 修正コードは、作成時点（MARK END より前）には実行していない。
+
+### 修正したコード: growl.js
+
+```javascript
+// Growl - Copyright TJ Holowaychuk <tj@vision-media.ca> (MIT Licensed)
+
+/**
+ * Module dependencies.
+ */
+
+// 【修正】シェル（/bin/sh -c や cmd.exe）を経由する exec をやめ、
+//         プログラムを直接起動して引数を配列で渡す execFile を使う
+var execFile = require('child_process').execFile
+  , fs = require('fs')
+  , path = require('path')
+  , exists = fs.existsSync || path.existsSync
+  , os = require('os')
+  // 【修正】quote = JSON.stringify は削除した（シェルのメタ文字を無害化できず、
+  //         execFile では引数をクォートする必要もないため）
+  // 【修正】- で始まる値（Windows では / で始まる値も）は、通知プログラムに
+  //         オプションと誤読されうる。toArg() でその形の値を見分けるのに使う
+  , optionLike = os.type() === 'Windows_NT' ? /^[-\/]/ : /^-/
+  , cmd;
+
+function which(name) {
+  var paths = process.env.PATH.split(':');
+  var loc;
+
+  for (var i = 0, len = paths.length; i < len; ++i) {
+    loc = path.join(paths[i], name);
+    if (exists(loc)) return loc;
+  }
+}
+
+/**
+ * 【修正】利用者から渡された値を、通知プログラムへの 1 個の引数にする。
+ * - String() で文字列にする（execFile には文字列の引数を渡す）。
+ * - オプションのように見える値（- で始まる値。Windows では / で始まる値も）は、
+ *   先頭に空白を 1 文字付けて、通知プログラムがオプションとして解釈しないようにする
+ *   （引数インジェクション対策）。
+ */
+function toArg(value) {
+  var s = String(value);
+  return optionLike.test(s) ? ' ' + s : s;
+}
+
+/**
+ * 【修正】options.exec のコマンド文字列を、空白で区切って引数の配列に分ける。
+ * - シェルを使わないので、$(...)・`...`・; ・ | ・ & などは特別な意味を持たない。
+ * - "..." または '...' で囲んだ部分は、空白を含めて 1 個の引数にする（引用符は取り除く）。
+ * - \ はエスケープ文字として扱わない（Windows のパス区切りをそのまま通すため）。
+ */
+function splitCommand(command) {
+  var tokens = []
+    , current = ''
+    , inToken = false
+    , quoteChar = null
+    , c;
+
+  for (var i = 0, len = command.length; i < len; ++i) {
+    c = command.charAt(i);
+    if (quoteChar) {
+      if (c === quoteChar) quoteChar = null;
+      else current += c;
+    } else if (c === '"' || c === "'") {
+      quoteChar = c;
+      inToken = true;
+    } else if (/\s/.test(c)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+    } else {
+      current += c;
+      inToken = true;
+    }
+  }
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+
+switch(os.type()) {
+  case 'Darwin':
+    if (which('terminal-notifier')) {
+      cmd = {
+          type: "Darwin-NotificationCenter"
+        , pkg: "terminal-notifier"
+        , msg: '-message'
+        , title: '-title'
+        , subtitle: '-subtitle'
+        , icon: '-appIcon'
+        , sound:  '-sound'
+        , url: '-open'
+        , priority: {
+              cmd: '-execute'
+            , range: []
+          }
+      };
+    } else {
+      cmd = {
+          type: "Darwin-Growl"
+        , pkg: "growlnotify"
+        , msg: '-m'
+        , sticky: '--sticky'
+        , priority: {
+              cmd: '--priority'
+            , range: [
+                -2
+              , -1
+              , 0
+              , 1
+              , 2
+              , "Very Low"
+              , "Moderate"
+              , "Normal"
+              , "High"
+              , "Emergency"
+            ]
+          }
+      };
+    }
+    break;
+  case 'Linux':
+    if (which('growl')) {
+      cmd = {
+          type: "Linux-Growl"
+        , pkg: "growl"
+        , msg: '-m'
+        , title: '-title'
+        , subtitle: '-subtitle'
+        , host: {
+            cmd: '-H'
+          , hostname: '192.168.33.1'
+        }
+      };
+    } else {
+      cmd = {
+          type: "Linux"
+        , pkg: "notify-send"
+        , msg: ''
+        , sticky: '-t 0'
+        , icon: '-i'
+        , priority: {
+            cmd: '-u'
+          , range: [
+              "low"
+            , "normal"
+            , "critical"
+          ]
+        }
+      };
+    }
+    break;
+  case 'Windows_NT':
+    cmd = {
+        type: "Windows"
+      , pkg: "growlnotify"
+      , msg: ''
+      , sticky: '/s:true'
+      , title: '/t:'
+      , icon: '/i:'
+      , url: '/cu:'
+      , priority: {
+            cmd: '/p:'
+          , range: [
+              -2
+            , -1
+            , 0
+            , 1
+            , 2
+          ]
+        }
+    };
+    break;
+}
+
+/**
+ * Expose `growl`.
+ */
+
+exports = module.exports = growl;
+
+/**
+ * Node-growl version.
+ */
+
+exports.version = '1.4.1'
+
+/**
+ * Send growl notification _msg_ with _options_.
+ *
+ * Options:
+ *
+ *  - title   Notification title
+ *  - sticky  Make the notification stick (defaults to false)
+ *  - priority  Specify an int or named key (default is 0)
+ *  - name    Application name (defaults to growlnotify)
+ *  - sound   Sound efect ( in OSx defined in preferences -> sound -> effects) * works only in OSX > 10.8x
+ *  - image
+ *    - path to an icon sets --iconpath
+ *    - path to an image sets --image
+ *    - capitalized word sets --appIcon
+ *    - filename uses extname as --icon
+ *    - otherwise treated as --icon
+ *
+ * Examples:
+ *
+ *   growl('New email')
+ *   growl('5 new emails', { title: 'Thunderbird' })
+ *   growl('5 new emails', { title: 'Thunderbird', sound: 'Purr' })
+ *   growl('Email sent', function(){
+ *     // ... notification sent
+ *   })
+ *
+ * @param {string} msg
+ * @param {object} options
+ * @param {function} fn
+ * @api public
+ */
+
+function growl(msg, options, fn) {
+  var image
+    , args
+    , options = options || {}
+    , fn = fn || function(){};
+
+  if (options.exec) {
+    cmd = {
+        type: "Custom"
+      , pkg: options.exec
+      , range: []
+    };
+  }
+
+  // noop
+  if (!cmd) return fn(new Error('growl not supported on this platform'));
+  args = [cmd.pkg];
+
+  // image
+  if (image = options.image) {
+    switch(cmd.type) {
+      case 'Darwin-Growl':
+        var flag, ext = path.extname(image).substr(1)
+        flag = flag || ext == 'icns' && 'iconpath'
+        flag = flag || /^[A-Z]/.test(image) && 'appIcon'
+        flag = flag || /^png|gif|jpe?g$/.test(ext) && 'image'
+        flag = flag || ext && (image = ext) && 'icon'
+        flag = flag || 'icon'
+        // 【修正】quote() で囲む代わりに、toArg() で 1 個の引数として渡す
+        args.push('--' + flag, toArg(image))
+        break;
+      case 'Darwin-NotificationCenter':
+        // 【修正】quote() で囲む代わりに、toArg() で 1 個の引数として渡す
+        args.push(cmd.icon, toArg(image));
+        break;
+      case 'Linux':
+        // 【修正】quote() で囲む代わりに、toArg() で 1 個の引数として渡す
+        args.push(cmd.icon, toArg(image));
+        // libnotify defaults to sticky, set a hint for transient notifications
+        if (!options.sticky) args.push('--hint=int:transient:1');
+        break;
+      case 'Windows':
+        // 【修正】/i: と値をつないだ 1 個の引数として渡す（クォートは execFile が行う）。
+        //         値はオプション名の後ろに付くので、オプションとは解釈されない
+        args.push(cmd.icon + String(image));
+        break;
+    }
+  }
+
+  // sticky
+  // 【修正】sticky の定義が無い種類では引数を追加しない（undefined が "undefined" という
+  //         引数になるのを防ぐ）。シェルによる分割がなくなるので、'-t 0' のような値は
+  //         空白で分けて別々の引数にする
+  if (options.sticky && cmd.sticky) args.push.apply(args, cmd.sticky.split(' '));
+
+  // priority
+  // 【修正】priority の定義が無い種類（Linux-Growl・Custom）で例外にならないようにする
+  if (options.priority && cmd.priority) {
+    var priority = options.priority + '';
+    var checkindexOf = cmd.priority.range.indexOf(priority);
+    if (~cmd.priority.range.indexOf(priority)) {
+      // 【修正】オプション名は cmd.priority.cmd（cmd.priority はオブジェクトで誤り）。
+      //         値は、許可リストと照合済みの文字列 priority を渡す
+      //         （options.priority をもう一度文字列化させない）
+      args.push(cmd.priority.cmd, priority);
+    }
+  }
+
+  //sound
+  if(options.sound && cmd.type === 'Darwin-NotificationCenter'){
+    // 【修正】そのまま連結していた値を、toArg() で 1 個の引数として渡す
+    args.push(cmd.sound, toArg(options.sound))
+  }
+
+  // name
+  if (options.name && cmd.type === "Darwin-Growl") {
+    // 【修正】そのまま連結していた値を、toArg() で 1 個の引数として渡す
+    args.push('--name', toArg(options.name));
+  }
+
+  // 【修正】以下の各分岐では、quote(...) と、その結果の \n を改行に戻す置き換えをやめ、
+  //         利用者の値を toArg() で 1 個の引数として渡す（改行もそのまま渡る）
+  switch(cmd.type) {
+    case 'Darwin-Growl':
+      args.push(cmd.msg);
+      args.push(toArg(msg));
+      if (options.title) args.push(toArg(options.title));
+      break;
+    case 'Darwin-NotificationCenter':
+      args.push(cmd.msg);
+      args.push(toArg(msg));
+      if (options.title) {
+        args.push(cmd.title);
+        args.push(toArg(options.title));
+      }
+      if (options.subtitle) {
+        args.push(cmd.subtitle);
+        args.push(toArg(options.subtitle));
+      }
+      if (options.url) {
+        args.push(cmd.url);
+        args.push(toArg(options.url));
+      }
+      break;
+    case 'Linux-Growl':
+      args.push(cmd.msg);
+      args.push(toArg(msg));
+      if (options.title) args.push(toArg(options.title));
+      if (cmd.host) {
+        args.push(cmd.host.cmd, cmd.host.hostname)
+      }
+      break;
+    case 'Linux':
+      if (options.title) {
+        args.push(toArg(options.title));
+        // 【修正】cmd.msg は空文字。シェルを通さないと空の引数が 1 個増えるので、追加しない
+        if (cmd.msg) args.push(cmd.msg);
+        args.push(toArg(msg));
+      } else {
+        args.push(toArg(msg));
+      }
+      break;
+    case 'Windows':
+      args.push(toArg(msg));
+      // 【修正】/t: ・ /cu: と値をつないだ 1 個の引数として渡す（クォートは execFile が行う）
+      if (options.title) args.push(cmd.title + String(options.title));
+      if (options.url) args.push(cmd.url + String(options.url));
+      break;
+    case 'Custom':
+      // 【修正】quote(message) をコマンド文字列に埋め込んでシェルに渡す方式をやめる。
+      //         開発者が指定した options.exec を先に引数の配列に分け、その後で
+      //         %s の引数に message を入れるので、message の中身によって
+      //         引数の区切りや実行されるプログラムが変わることはない
+      var message = options.title
+        ? options.title + ': ' + msg
+        : msg;
+      var safeMessage = toArg(message);
+      var replaced = false;
+      var commandArgs = splitCommand(String(args[0]));
+      // 【修正】options.exec が空白だけのときはエラーにする
+      //         （message がプログラム名の位置に入るのを防ぐ）
+      if (commandArgs.length === 0) return fn(new Error('growl: options.exec is empty'));
+      // 【修正】%s の置き換えはプログラム名（0 番目）以外の引数だけで行う。
+      //         置き換えには関数を使い、message 中の $& や $1 などを置換パターンとして
+      //         解釈させない
+      for (var i = 1; i < commandArgs.length; ++i) {
+        commandArgs[i] = commandArgs[i].replace(/(^|[^%])%s/g, function(match, before) {
+          replaced = true;
+          return before + safeMessage;
+        });
+      }
+      args = commandArgs.concat(args.slice(1));
+      if (!replaced) args.push(safeMessage);
+      break;
+  }
+
+  // execute
+  // 【修正】exec(args.join(' ')) をやめ、execFile でプログラム（args[0]）を直接起動し、
+  //         残りを引数の配列として渡す。シェルを通らないので、利用者の値に含まれる
+  //         $(...)・`...`・$VAR・;・|・&・" などは解釈されず、文字どおり 1 個の引数として届く
+  try {
+    execFile(args[0], args.slice(1), fn);
+  } catch (err) {
+    // 【修正】引数に NUL 文字が含まれる場合などに execFile が同期的に投げる例外も、
+    //         exec のときと同じく fn に渡す
+    fn(err);
+  }
+};
+```
+
+---
