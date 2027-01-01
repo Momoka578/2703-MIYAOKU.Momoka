@@ -1,0 +1,3 @@
+https://github.com/tinymce/tinymce/blob/8b29e00959cf37cbc9642178e686aea688a162ee/src/core/main/ts/api/html/SaxParser.ts
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-1010091.json
