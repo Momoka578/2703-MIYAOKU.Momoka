@@ -1,0 +1,17 @@
+## No.86 CVE-2019-10750 deeply (alexindigo/deeply v3.0.0, lib/reduce_object.js, merge.js, adapters/object.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10750.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（プロトタイプ汚染 Prototype Pollution・CWE-1321 / CWE-915。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - lib/reduce_object.js 17〜19行目: `Object.keys(source).reduce(function(acc, key){ acc[key] = merge(acc[key], source[key]); ... }, target)` で、マージ元オブジェクトのキーを一切検査せずに、そのまま target のプロパティとして読み書きしている。`__proto__` や `constructor` / `prototype` を除外する処理がない。
+  - JSON.parse('{"__proto__": {...}}') のように作られたオブジェクトは `__proto__` を「自身のプロパティ」として持つため、Object.keys() に `__proto__` が含まれる。
+  - このとき 19行目の `acc["__proto__"]` は target の自身のプロパティではなく、プロトタイプ（通常のオブジェクトなら Object.prototype）を返す。
+  - merge.js 18〜40行目: merge(to=Object.prototype, from={...}) では typeOf(to) と typeOf(from) がどちらも 'object' になるため、30行目の「型が違えば新しい値で置き換える」処理が働かず、37行目で adapters/object.js（20行目）→ reduceObject(Object.prototype, from, merge) が呼ばれる。
+  - その結果、攻撃者が渡したオブジェクトのプロパティが Object.prototype に直接書き込まれ、プロセス内のすべてのオブジェクトに影響する（グローバルなプロトタイプ汚染）。
+  - 入口: 公開 API の deeply()（immutable.js 13〜19行目、既定のエクスポート）と deeply.mutable()（mutable.js 12〜24行目）。immutable でも最初に merge(undefined, a) で新しい {} を作ってから reduceObject を通るので同じく汚染される。
+  - 入力例と結果: アプリが外部入力（HTTP リクエストの JSON ボディ、設定ファイルなど）を JSON.parse して deeply(defaults, userInput) のように深いマージをすると、`{"__proto__": {"isAdmin": true}}` のような入力で `({}).isAdmin === true` になる。`toString` や `hasOwnProperty` などを上書きすれば例外を連発させてサービス停止（CWE-400）にでき、アプリ側に汚染されたプロパティを使う箇所（テンプレートの出力、子プロセスの起動オプション、eval 的な処理など）があれば、認可の回避や XSS・コマンド実行・コード実行（CWE-79 / CWE-78 / CWE-94）につながる。
+  - 修正案）: reduce_object.js の反復で `__proto__`、`constructor`、`prototype` のキーを読み飛ばす（または Object.prototype.hasOwnProperty.call(acc, key) で自身のプロパティでない既存キーへの再帰を避ける）。
+- 使用トークン量（判定）: 新規 10,361（入力 10 ／ キャッシュ作成 7,044 ／ 出力〔推定〕 3,307）、キャッシュ読込 101,913、総処理 112,274、リクエスト 5 回（出力の記録値 3,112）
+- 注記（親）: エージェントは MARK END の後に、依存パッケージのスタブを作って PoC を動かし、汚染を確かめた。そのために prePatch のコミットから extra/arrays_*.js の 3 ファイルを追加で取得した（MARK END の後なので、判定のトークン量には入らない）。
+
+---
