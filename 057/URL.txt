@@ -1,0 +1,3 @@
+https://github.com/zeit/next.js/blob/ae56c7847f32173c0c6954a124fdaa749d44b5dc/server/document.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-18282.json
