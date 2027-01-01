@@ -1,0 +1,3 @@
+https://github.com/jonschlinkert/assign-deep/blob/edab79f1fe37bb8f78f4d7a4fe205c66885acee3/index.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10745.json
