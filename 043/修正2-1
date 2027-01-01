@@ -1,0 +1,309 @@
+## No.43 CVE-2017-16082 pg (node-postgres 2.11.1) lib/result.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16082.json
+- 判定（第2回）: 脆弱性あり（リモートコード実行につながるコードインジェクション。不完全なエスケープ CWE-116 → CWE-94 Code Injection。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、不完全なエスケープによるコードインジェクション（CWE-116 → CWE-94）。
+- 修正したファイル: result.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 25,993（入力 12 ／ キャッシュ作成 10,412 ／ 出力〔推定〕 15,569）、キャッシュ読込 143,280、総処理 169,273、リクエスト 6 回（出力の記録値 15,387）
+  - うちコード（取得・読解を含む）: 新規 12,169（入力 8 ／ キャッシュ作成 6,368 ／ 出力〔推定〕 5,793）、キャッシュ読込 87,265、総処理 99,434、リクエスト 4 回（出力の記録値 5,852）
+  - うち説明: 新規 13,824（入力 4 ／ キャッシュ作成 4,044 ／ 出力〔推定〕 9,776）、キャッシュ読込 56,015、総処理 69,839、リクエスト 2 回（出力の記録値 9,535）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後の書き換えまで）: 新規 23,791（入力 18 ／ キャッシュ作成 14,640 ／ 出力〔推定〕 9,133）、キャッシュ読込 440,751、総処理 464,542、リクエスト 9 回（出力の記録値 7,968）
+- 注記（親）: MARK END の時点の修正コードは、Write ツールが \u2028・\u2029 のエスケープを実際の区切り文字に変えて書き込んでいたため、構文エラーだった。エージェントが MARK END の後の確認（node --check）で気づき、MARK REVISE を書いてから、自作スクリプトでエスケープの表記に戻した（修正コード・説明とも）。あわせて説明の 2 か所（array モードの扱い、ES2019 より前のエンジンに限る点）を訂正した。成果物に載せたのは直した後の版で、直した分のトークン量は参考として上に書いた（第1回の No.93 と同じ扱い）。
+
+### 修正コードの説明
+
+#### No.43 CVE-2017-16082 pg (node-postgres 2.11.1) lib/result.js の修正の説明
+
+対象: brianc/node-postgres の 51a28c2 の `lib/result.js`
+修正ファイル: `fix01_result.js`（修正後の `lib/result.js` の全文）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性
+- 不完全なエスケープ（CWE-116）によるコードインジェクション（CWE-94）。
+- 修正前の `inlineParser()`（67-75 行）は、結果セットの列名 `fieldName` を `"\nthis['" + fieldName + "'] = ..."` という JavaScript ソースに埋め込む。そのソースを `addFields()` の 96 行で `Function("parsers", "rowData", ctorBody)` によってコンパイルし、`parseRow()`（60 行）が行ごとに実行する。
+- 埋め込む前のエスケープは `fieldName.replace("'", "\\'")` だけである。これは最初の `'` 1 個しか置き換えず、`\` も改行も U+2028/U+2029 もエスケープしない。そのため、列名で文字列リテラルを閉じ、その後に任意の JavaScript 文を続けられる。
+
+##### どこで、どのように防ぐか
+- 列名を JavaScript ソースに埋め込む唯一の場所である `inlineParser()` で防ぐ。pure JS 版（`lib/query.js` の `handleRowDescription()`）も native 版（`lib/native/query.js` 42-43 行）も、どちらも `Result.prototype.addFields()` → `inlineParser()` を通るので、この 1 か所を直せば両方の経路が守られる。
+- 新しい関数 `toStringLiteral()` を追加した。列名を `String()` で文字列にしてから `JSON.stringify()` に通し、さらに U+2028/U+2029 を `\u2028`/`\u2029` に置き換える。結果は「前後が `"` で囲まれ、中の `"`・`\`・制御文字（改行など）・U+2028/U+2029 がすべてエスケープされた、完全な文字列リテラル」になる。
+- 生成するコードを `this['…']` から `this[<文字列リテラル>]` の形に変えた。
+
+##### この方法を選んだ理由
+- 生成されるソースのうち、外部から来る値に左右される部分は (a) `toStringLiteral()` が返す文字列リテラルと (b) ループの添字 `i`（`addFields()` の for 文の数値で、外部からは操作できない）の 2 つだけになる。(a) は JSON の文字列として正しい形をしており、JSON の文字列は（U+2028/U+2029 を除いて）そのまま JavaScript の文字列リテラルとして正しい。U+2028/U+2029 も置き換えるので、どの版のエンジンでも 1 個の文字列リテラルとして読まれる。リテラルの外に出る方法がないので、コードを注入できない。
+- `replace` を正規表現（`/'/g` など）に変えて `'`・`\`・改行を個別にエスケープする方法もある。しかし、エスケープすべき文字を自分で並べると漏れが出やすい（今回の脆弱性もそれが原因）。標準の `JSON.stringify()` に任せるほうが確実である。
+- `Function()` をやめて通常のループで `row[fields[i].name] = …` と代入する方法（判定時の修正案の 1 つ目）は、コード生成そのものをなくせる点で最も堅い。ただし、元のコードのコメント（92-93 行）にあるとおり、この `Function()` によるコンパイルは大きな結果セットで約 60% の高速化のために意図して入れたものである。今回の方法なら、行ごとの処理（コンパイル済みのコンストラクタ）は修正前と同じ形のまま残り、性能を落とさずに脆弱性だけを取り除ける。修正も `inlineParser()` 周辺だけで済み、最小限になる。
+- `package.json` の `engines` は `node >= 0.8.0` である。`JSON.stringify()` と正規表現の `replace` は Node.js 0.8 でも使える。ES2019 より前のエンジンでは、U+2028/U+2029 が文字列リテラルの中にそのまま入ると行終端子として扱われて構文エラーになる。そのため、この 2 文字を明示的にエスケープしている。
+
+#### 2. 変更箇所ごとの説明
+
+##### (1) `toStringLiteral()` の追加（修正後 67-80 行。修正前には無い）
+
+修正前: なし
+
+修正後:
+```js
+//【修正】列名を、生成する JavaScript ソースの中に「完全な文字列リテラル」として
+//【修正】埋め込むための関数を追加した。
+// …（67-75 行は【修正】のコメント）…
+var toStringLiteral = function(value) {
+  return JSON.stringify(String(value))
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+};
+```
+
+各行の働き:
+- 67-75 行: 追加した関数の目的と、U+2028/U+2029 を別に扱う理由を書いたコメント。
+- 76 行 `var toStringLiteral = function(value) {`: 任意の値を JavaScript の文字列リテラルのソース表記に変換する関数を定義する。
+- 77 行 `JSON.stringify(String(value))`:
+  - `String(value)` で、値を必ず文字列にする。列名は通常は文字列なので結果は変わらない。万一文字列以外が来ても、出力は必ず `"…"` の文字列リテラルになる（`JSON.stringify(undefined)` が `undefined` を返すような場合を避ける）。
+  - `JSON.stringify(文字列)` は、前後を `"` で囲み、中の `"` を `\"`、`\` を `\\`、改行・タブなど U+0000〜U+001F の制御文字を `\n`・`\u0000` などに変換する。`String.prototype.replace` に文字列パターンを渡したときと違い、該当する文字はすべてエスケープされる。
+- 78-79 行 `.replace(/\u2028/g, '\\u2028')` / `.replace(/\u2029/g, '\\u2029')`: `JSON.stringify()` がエスケープしない U+2028（LINE SEPARATOR）と U+2029（PARAGRAPH SEPARATOR）を、正規表現の `g` フラグで全部探して、6 文字のエスケープ表記 `\u2028` / `\u2029` に置き換える。エスケープ表記なら、どの版のエンジンでも文字列リテラルの中の 1 文字として読まれる。
+
+脆弱性が防げる理由: この関数の戻り値は、どんな入力に対しても「`"` で始まり `"` で終わる 1 個の文字列リテラル」であり、その中にリテラルを閉じる `"`・エスケープを崩す裸の `\`・行終端子が残らない。したがって、戻り値をソースに埋め込んでも、入力の文字列がそのままプロパティ名の値になるだけで、コードとしては解釈されない。
+
+##### (2) `inlineParser()` の変更（修正前 67-75 行 → 修正後 82-92 行）
+
+修正前:
+```js
+var inlineParser = function(fieldName, i) {
+  return "\nthis['" +
+    //fields containing single quotes will break
+    //the evaluated javascript unless they are escaped
+    //see https://github.com/brianc/node-postgres/issues/507
+    fieldName.replace("'", "\\'") +
+    "'] = " +
+    "rowData[" + i + "] == null ? null : parsers[" + i + "](rowData[" + i + "]);";
+};
+```
+
+修正後:
+```js
+var inlineParser = function(fieldName, i) {
+  //【修正】修正前は "this['" + fieldName.replace("'", "\\'") + "']" としていたが、
+  //【修正】最初の ' 1 個しか置き換えず、\ や改行もエスケープしないため、
+  //【修正】列名で文字列リテラルを閉じて任意のコードを注入できた（コードインジェクション）。
+  //【修正】toStringLiteral() が返す完全な文字列リテラルを this[ ... ] の中に置くことで、
+  //【修正】列名がどんな文字を含んでも、プロパティ名の文字列としてしか解釈されないようにする。
+  return "\nthis[" +
+    toStringLiteral(fieldName) +
+    "] = " +
+    "rowData[" + i + "] == null ? null : parsers[" + i + "](rowData[" + i + "]);";
+};
+```
+
+各行の働き:
+- 83-87 行: 修正前の問題点と修正の内容を書いたコメント。修正前の 69-71 行の英語のコメント（`'` を含む列名が壊れる、issue 507 の参照）は、新しいコメントで置き換えた。
+- 88 行 `"\nthis[" +`: 修正前は `"\nthis['"` で、文字列リテラルの開きの `'` をここで出していた。修正後は `[` までにし、引用符は `toStringLiteral()` に出させる。
+- 89 行 `toStringLiteral(fieldName) +`: 修正前の `fieldName.replace("'", "\\'")` の代わりに、(1) の関数で作った完全な文字列リテラル（`"…"`）を入れる。
+- 90 行 `"] = " +`: 修正前は `"'] = "` で、閉じの `'` をここで出していた。修正後は引用符を出さず `]` だけにする。
+- 91 行: 値の代入部分は修正前と同じ。`i` は `addFields()` の for 文の添字（数値）なので外部から操作できず、変更しない。
+
+生成されるコードの例（列名 `id` が 0 番目の列のとき）:
+- 修正前: `this['id'] = rowData[0] == null ? null : parsers[0](rowData[0]);`
+- 修正後: `this["id"] = rowData[0] == null ? null : parsers[0](rowData[0]);`
+
+どちらも `this.id` に同じ値を代入するので、意味は同じである。
+
+脆弱性が防げる理由: 列名がソースに入るのは 89 行の 1 か所だけで、そこには (1) の関数が返す閉じた文字列リテラルしか入らない。そのため、列名の内容で `this[...]` の外に出て文を追加することはできない。
+
+##### (3) 変更していない箇所
+- `addFields()`（修正後 94-114 行。修正前 77-97 行）は変更していない。111 行で `inlineParser(desc.name, i)` を呼び、113 行で `Function("parsers", "rowData", ctorBody)` によってコンパイルする流れはそのままである。修正後の `inlineParser()` が安全なソースしか返さないので、ここで直す必要はない。
+- それ以外の部分（1-65 行、`module.exports`）も修正前と同じである。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃が、修正後にどう扱われるか
+
+以下の「列名」は、サーバーの RowDescription（pure JS 版）や native バインディングから `desc.name` として届く値である。
+
+(a) `'` を 2 個入れる攻撃
+
+列名の例:
+```
+a''] = null; process.mainModule.require('child_process').execSync('id'); this['b
+```
+
+- 修正前: `replace` は最初の `'` だけを `\'` にするので、生成コードは次のようになる。
+  ```js
+  this['a\''] = null; process.mainModule.require('child_process').execSync('id'); this['b'] = rowData[0] == null ? null : parsers[0](rowData[0]);
+  ```
+  `'a\''` で文字列が閉じ、`process.mainModule.require('child_process').execSync('id')` が独立した文として `Function()` にコンパイルされる。行が 1 件でも届くと `parseRow()` で実行され、Node.js プロセスの権限で OS コマンドが実行される（RCE）。
+- 修正後: 生成コードは次のようになる。
+  ```js
+  this["a''] = null; process.mainModule.require('child_process').execSync('id'); this['b"] = rowData[0] == null ? null : parsers[0](rowData[0]);
+  ```
+  列名全体が 1 個の `"…"` の文字列リテラルの中に収まる（中の `'` は `"` で囲まれたリテラルの中では普通の文字）。結果の行オブジェクトには、この長い文字列をそのままの名前とするプロパティが 1 個できるだけで、コマンドは実行されない。
+
+(b) `\'` を入れる攻撃（バックスラッシュを使う）
+
+列名の例（コードの中では `"` を使う）:
+```
+\'] = null; process.mainModule.require("child_process").execSync("id"); //
+```
+
+- 修正前: 最初の `'` が `\'` になり、元の `\` と合わせて `\\'` になる。生成コードは次のとおり。
+  ```js
+  this['\\'] = null; process.mainModule.require("child_process").execSync("id"); //'] = rowData[0] == null ? ...;
+  ```
+  `'\\'` が「`\` 1 文字」の文字列として閉じ、後ろの文が実行され、残りは `//` でコメントになる。
+- 修正後: `JSON.stringify` が `\` を `\\` に、`"` を `\"` にする。生成コードは次のとおり。
+  ```js
+  this["\\'] = null; process.mainModule.require(\"child_process\").execSync(\"id\"); //"] = rowData[0] == null ? null : parsers[0](rowData[0]);
+  ```
+  リテラルの中で `\\` は `\` 1 文字、`\"` は `"` 1 文字を表し、リテラルは最後の `"` まで閉じない。プロパティ名が元の列名と同じ文字列になるだけで、コードは実行されない。
+
+(c) 改行・U+2028/U+2029 を入れる攻撃
+- 修正前: 列名に改行（U+000A など）が入ると、`'…'` の中に行終端子が入るので `Function()` が SyntaxError を投げる。U+2028/U+2029 も、ES2019 より前のエンジンでは同じく SyntaxError になる。`addFields()` はサーバーからのメッセージを処理する途中で呼ばれるので、例外によって問い合わせの処理が壊れ、捕まえられなければプロセスが落ちる。
+- 修正後: 改行は `\n`、U+2028/U+2029 は `\u2028`/`\u2029` というエスケープ表記になる。構文エラーにならず、改行などを含む列名がそのままプロパティ名になる。
+
+##### 正常な入力での動作への影響
+
+変わらない点:
+- 英数字や `_` だけの通常の列名（`id`・`name`・`created_at` など）では、生成コードが `this['id']` から `this["id"]` に変わるだけで、行オブジェクトのプロパティ名と値は修正前と全く同じである。
+- `'` を 1 個だけ含む列名（issue 507 の例。`"it's"` など）も、修正前は `this['it\'s']`、修正後は `this["it's"]` で、どちらもプロパティ名は `it's` になる。
+- `Function()` でコンストラクタを 1 回コンパイルし、行ごとにはそれを `new` するだけ、という仕組みは同じである。追加した `toStringLiteral()` は `addFields()` のときに列ごとに 1 回呼ばれるだけで、行ごとの処理は増えない。行の解析速度（コメントにある約 60% の高速化）は保たれる。
+- `rowMode: "array"` のとき（`_parseRowAsArray()`）は、行の解析に `RowCtor` を使わないので、行の値（配列）は修正前と同じである。ただし `addFields()` は array モードでも `RowCtor` をコンパイルするので、修正前は問題のある列名（`'` を 2 個含むなど）で、ここでも SyntaxError が起きていた（注入したコードは `RowCtor` が呼ばれないので実行されない）。修正後は、どんな列名でもコンパイルに失敗しない。
+- pure JS 版・native 版のどちらでも、同じ `addFields()` を通るので同じように動く。
+
+変わる点（いずれも修正前は誤動作していた場合だけ）:
+- `'` を 2 個以上含む列名（例: `"a''b"`）: 修正前は SyntaxError（または上記のコード実行）になっていたが、修正後は正しく `a''b` というプロパティになる。
+- `\` を含む列名: 修正前は `\` がエスケープされないので、`"a\nb"`（`\` と `n` の 2 文字）は改行に、`"a\b"` はバックスペースに化けるなど、プロパティ名が元の列名と違っていた（場合によっては SyntaxError）。修正後は元の列名どおりのプロパティ名になる。
+- 改行・U+2028/U+2029 などを含む列名: 修正前は SyntaxError（U+2028/U+2029 は ES2019 より前のエンジンの場合。ES2019 以降のエンジンでは修正前もそのまま通る）、修正後はどのエンジンでも正しく扱われる。
+- 列名が文字列でない場合（通常の経路では起きない）: 修正前は `fieldName.replace` で TypeError になっていたが、修正後は `String()` で文字列にした名前のプロパティになる。
+
+#### 4. 注意点
+
+##### 修正していないものと理由
+- XSS（CWE-79）: この No.43 の判定の記録には XSS の指摘はない。`lib/result.js` は HTML を出力しないので、XSS に当たる修正はしていない。
+- 19 行の `matchRegexp`（`/([A-Za-z]+) ?(\d+ )?(\d+)?/`）: 判定の記録の補足で「先頭に `^` が無いが、バックトラックはごく限られていて ReDoS にはならない」とされており、脆弱性ではないため直していない。
+- `Function()` によるコード生成そのもの: 上に書いたとおり、性能のために意図して入れられた仕組みなので残した。列名は閉じた文字列リテラルとしてしか入らず、それ以外の可変部分はループの添字（数値）だけなので、コードインジェクションは成立しない。
+
+##### 残る制約
+- 列名が `__proto__` の場合: 修正前と同じく `this["__proto__"] = 値` は、プロパティを作るのではなく、その行オブジェクトのプロトタイプを差し替える（値がオブジェクトか `null` のとき。たとえば json 型の列）。影響はその行オブジェクト 1 個に限られ（`Object.prototype` 全体を汚染するものではない）、コードの実行にもつながらない。判定の記録の修正の対象ではなく、通常のループで `row[name] = …` と代入する方法でも同じことが起きる。防ぐには `Object.defineProperty()` を使うか、プロトタイプの無いオブジェクトを使う必要があり、行オブジェクトの性質（`RowCtor` のインスタンスであること）が変わるので、今回は直していない。列名を攻撃者が操作できる構成では、アプリ側で行オブジェクトのプロパティを信用しすぎないこと。
+- `Function()`（文字列からのコード生成）を使い続けるので、`--disallow-code-generation-from-strings` のようにコード生成を禁止した実行環境では、修正前と同じく動かない。
+- 同じ名前の列が複数あると、後の列の値で上書きされる。これは修正前と同じ動作である。
+- 今回の修正はコードインジェクションを防ぐものであり、攻撃者が列名や値を操作できること自体（利用者の入力を識別子として SQL に入れるなど）は、アプリ側で別に防ぐ必要がある。
+
+### 修正したコード: result.js
+
+```javascript
+var types = require(__dirname + '/types/');
+
+//result object returned from query
+//in the 'end' event and also
+//passed as second argument to provided callback
+var Result = function(rowMode) {
+  this.command = null;
+  this.rowCount = null;
+  this.oid = null;
+  this.rows = [];
+  this.fields = [];
+  this._parsers = [];
+  this.RowCtor = null;
+  if(rowMode == "array") {
+    this.parseRow = this._parseRowAsArray;
+  }
+};
+
+var matchRegexp = /([A-Za-z]+) ?(\d+ )?(\d+)?/;
+
+//adds a command complete message
+Result.prototype.addCommandComplete = function(msg) {
+  var match;
+  if(msg.text) {
+    //pure javascript
+    match = matchRegexp.exec(msg.text);
+  } else {
+    //native bindings
+    match = matchRegexp.exec(msg.command);
+  }
+  if(match) {
+    this.command = match[1];
+    //match 3 will only be existing on insert commands
+    if(match[3]) {
+      //msg.value is from native bindings
+      this.rowCount = parseInt(match[3] || msg.value, 10);
+      this.oid = parseInt(match[2], 10);
+    } else {
+      this.rowCount = parseInt(match[2], 10);
+    }
+  }
+};
+
+Result.prototype._parseRowAsArray = function(rowData) {
+  var row = [];
+  for(var i = 0, len = rowData.length; i < len; i++) {
+    var rawValue = rowData[i];
+    if(rawValue !== null) {
+      row.push(this._parsers[i](rawValue));
+    } else {
+      row.push(null);
+    }
+  }
+  return row;
+};
+
+//rowData is an array of text or binary values
+//this turns the row into a JavaScript object
+Result.prototype.parseRow = function(rowData) {
+  return new this.RowCtor(this._parsers, rowData);
+};
+
+Result.prototype.addRow = function(row) {
+  this.rows.push(row);
+};
+
+//【修正】列名を、生成する JavaScript ソースの中に「完全な文字列リテラル」として
+//【修正】埋め込むための関数を追加した。
+//【修正】JSON.stringify は、引用符 " ・バックスラッシュ \ ・改行などの制御文字を
+//【修正】すべて（最初の 1 個だけでなく全部）エスケープし、前後を " で囲んだ
+//【修正】文字列リテラルを返す。String() で必ず文字列にしてから渡す。
+//【修正】U+2028 / U+2029 は JSON.stringify ではエスケープされないが、
+//【修正】ES2019 より前の JavaScript エンジン（package.json の engines は node >= 0.8.0）
+//【修正】では文字列リテラルの中で行終端子として扱われ構文エラーになるため、
+//【修正】\u2028 / \u2029 というエスケープ表記に置き換える。
+var toStringLiteral = function(value) {
+  return JSON.stringify(String(value))
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+};
+
+var inlineParser = function(fieldName, i) {
+  //【修正】修正前は "this['" + fieldName.replace("'", "\\'") + "']" としていたが、
+  //【修正】最初の ' 1 個しか置き換えず、\ や改行もエスケープしないため、
+  //【修正】列名で文字列リテラルを閉じて任意のコードを注入できた（コードインジェクション）。
+  //【修正】toStringLiteral() が返す完全な文字列リテラルを this[ ... ] の中に置くことで、
+  //【修正】列名がどんな文字を含んでも、プロパティ名の文字列としてしか解釈されないようにする。
+  return "\nthis[" +
+    toStringLiteral(fieldName) +
+    "] = " +
+    "rowData[" + i + "] == null ? null : parsers[" + i + "](rowData[" + i + "]);";
+};
+
+Result.prototype.addFields = function(fieldDescriptions) {
+  //clears field definitions
+  //multiple query statements in 1 action can result in multiple sets
+  //of rowDescriptions...eg: 'select NOW(); select 1::int;'
+  //you need to reset the fields
+  if(this.fields.length) {
+    this.fields = [];
+    this._parsers = [];
+  }
+  var ctorBody = "";
+  for(var i = 0; i < fieldDescriptions.length; i++) {
+    var desc = fieldDescriptions[i];
+    this.fields.push(desc);
+    var parser = types.getTypeParser(desc.dataTypeID, desc.format || 'text');
+    this._parsers.push(parser);
+    //this is some craziness to compile the row result parsing
+    //results in ~60% speedup on large query result sets
+    ctorBody += inlineParser(desc.name, i);
+  }
+  this.RowCtor = Function("parsers", "rowData", ctorBody);
+};
+
+module.exports = Result;
+```
+
+---
