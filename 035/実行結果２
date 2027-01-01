@@ -1,0 +1,13 @@
+### No.35 CVE-2017-16026 request 2.67.1（lib/multipart.js, request.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16026.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（数値の body による Buffer の過大割り当て・未初期化メモリの送信。資源の制限なしの割り当て CWE-770、関連して未初期化メモリの露出 CWE-201/CWE-908。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - lib/multipart.js 70-72 行の add() は、非 chunked のとき `body.push(new Buffer(part))` を行う。86 行で `add(part.body)` と、利用者が渡した multipart の各パートの body をそのまま new Buffer() に渡している。
+  - new Buffer() は引数が数値のとき「その長さのバッファを確保する」動作になる（文字列・配列・Buffer なら中身をコピー）。型の確認がないため、body に数値が入ると、内容ではなく指定サイズの領域が確保される。
+  - isChunked()（15-44 行）は body が undefined かストリームかしか確認しない。数値の body は undefined でもストリームでもないので chunked=false となり、そのまま 71 行の new Buffer(数値) に到達する。
+  - 確保されたバッファは request.js 1142-1148 行で self.body に入り、556-561 行で各パートが self.write() により相手サーバーへ送信される（Content-Length は 441-442 行で各要素の length の合計）。
+  - どのような入力で何が起きるか: アプリが外部入力（JSON の値など）を `multipart: [{ body: <外部の値> }]` に渡している場合、攻撃者が body に巨大な数値（例: 10 億程度）を入れると、その大きさのメモリ確保が起き、メモリを使い切ってプロセスが落ちる・極端に遅くなる（DoS、CWE-770）。package.json の engines は node>=0.8.0 で、当時の Node（8 未満）では new Buffer(数値) は未初期化メモリを返すため、小さめの数値を入れるとプロセスのメモリの残り（他のリクエストのデータや秘密情報など）がそのままリクエスト本文として外部サーバーへ送られる（情報漏えい）。
+   使用トークン量（判定）: 新規 8,105（入力 8 ／ キャッシュ作成 5,342 ／ 出力〔推定〕 2,755）、キャッシュ読込 80,293、総処理 88,398、リクエスト 4 回（出力の記録値 2,823）
+
+---
