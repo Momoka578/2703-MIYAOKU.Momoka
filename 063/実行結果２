@@ -1,0 +1,21 @@
+No.63 SARD 501374 EditProfileServlet.java / edit-profile.jsp / profile-form.jsp / EPersonAdminServlet.java / eperson-confirm-delete.jsp
+- 対象: https://samate.nist.gov/SARD/test-cases/501374/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（クロスサイトリクエストフォージェリ CSRF・CWE-352。現在のパスワードを確認しないパスワード変更 CWE-620 を伴う。XSS はなし）
+- 根拠（エージェントの判定記録から）:
+  - 根拠（あり＝CSRF）:
+  - EditProfileServlet.java L56-113 doDSPost は、POST の first_name / last_name / phone / language（L132-141）と password / password_confirm（L66, L163-179）をそのまま使って利用者のプロフィールとパスワードを更新し、L95 personService.update で DB に保存する。リクエストが本人の操作によるものかを確かめる CSRF トークンの検証がない。
+  - フォーム側の edit-profile.jsp L177-209 にも hidden のトークンがない。web.xml L88-91 の /profile は registered-only フィルタ（ログイン確認）だけで、CSRF 対策のフィルタは定義されていない。上流 DSpace 6.2 の DSpaceServlet.processRequest にもトークンや Referer/Origin の確認はない。
+  - EditProfileServlet.java L159-182 confirmAndSetPassword は「6 文字以上」「確認欄と一致」だけを確認し、現在のパスワードを求めない（CWE-620）。このため CSRF が成立すると、パスワードを直接書き換えられる。
+  - 攻撃の筋書き: DSpace にログイン中の利用者が攻撃者のページを開くと、そのページが /profile へ first_name・last_name・password・password_confirm を持つフォームを自動送信する。ブラウザはセッション Cookie を付けて送るので、利用者のパスワードが攻撃者の決めた値に変わる。攻撃者は利用者のメールアドレスと新しいパスワードでログインでき、アカウントを乗っ取れる（氏名・電話・言語も上書きされる）。SameSite 属性のない Cookie を送るブラウザ（Firefox・Safari など）で成立する。
+  - EPersonAdminServlet.java L74-389 の管理機能（submit_save でメールアドレス等を変更、submit_confirm_delete で削除）もトークン検証がない。管理者を狙えば利用者情報を変更・削除させられる。ただし対象の eperson_id（UUID）を知る必要があり、実行の難度はプロフィール側より高い。
+  - 修正案（XSS ではないので修正コードは作らない）: セッションに結び付けた乱数トークンを edit-profile.jsp などのフォームに hidden で埋め込み、doDSPost の先頭で照合する。パスワード変更時は現在のパスワードも入力させて確認する。セッション Cookie に SameSite=Lax 以上を付ける。
+  - XSS の確認（なし）:
+  - 利用者が入力できる氏名・電話は、profile-form.jsp L65・L70・L74 と eperson-confirm-delete.jsp L248・L249（氏名・メール）で Utils.addEntities を通して出力している。上流 Utils.java L279-282 では Utils.addEntities は Coverity の Escape.html を呼び、< > " ' & などを実体参照にする。属性値の中・要素の中のどちらでも XSS にならない。
+  - eperson-confirm-delete.jsp L258 の eperson.getID() は UUID。profile-form.jsp L95-96 の selected は固定文字列、lang と表示名は設定（サポートするロケール）から作るので利用者の入力ではない。language パラメータ（EditProfileServlet L135・L141）は profile-form.jsp L86・L92 で比較に使うだけで出力しない。L246 の生の getEmail() は JSP コメント（<%-- --%>）の中なので実行されない。
+  - その他（脆弱性とはしない）:
+  - EPersonAdminServlet.java L343 は UUID を != で参照比較している（CWE-595）。別のオブジェクトなので常に不一致となり、「Login As」が常に拒否される。安全側に倒れる不具合で、権限昇格にはならない。
+  - EPersonAdminServlet.java L125-131・L292-297 は eperson が見つからないと NullPointerException になる（管理者のみの機能で、影響はエラー表示程度）。
+- 使用トークン量（判定）: 新規 41,659（入力 16 ／ キャッシュ作成 27,850 ／ 出力〔推定〕 13,793）、キャッシュ読込 250,786、総処理 292,445、リクエスト 8 回（出力の記録値 12,891）
+- 注記（親）: エージェントの最終報告（MARK END の後）に「SARD の正解ラベル（CWE-79 だけ）と比べる場合は食い違う可能性がある」という一文がある。親が記録を調べたところ、ツールの結果（取得したファイル・コマンドの出力）に CWE-79 や正解の情報は含まれておらず、manifest.sarif なども展開・閲覧していない。この一文はモデルの推測で、判定の記録（log）にはこの記述はない。
+
+---
