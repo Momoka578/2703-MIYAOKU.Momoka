@@ -1,0 +1,19 @@
+### No.88 CVE-2019-10759 safer-eval（src/browser.js、src/common.js、src/index.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10759.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（サンドボックス回避による任意コード実行／コードインジェクション・CWE-94。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠（prePatch 1ff9411b のコードを読んで判断）:
+  - safer-eval は「信頼できないコード文字列を安全に評価する」ことを目的としたライブラリで、引数 code（利用者・攻撃者が渡す JS 文字列）を制限付きの環境で実行する。しかし制限が不完全で、code から本来の global（window / process）や本物の Function コンストラクタに到達でき、ライブラリ外の権限で任意のコードを実行できる。
+  - src/browser.js 42〜49 行: `src = 'this.constructor.constructor = function () {};\n'` に続けて、47 行で `src += 'return ' + code + ';\n'` と code を文字列連結し、49 行 `Function('__context', src).call(null, __context)` で実行している。
+    (1) Function コンストラクタで作った関数の本体は非 strict モードであり、`.call(null, ...)` で呼ぶと this は global（window）になる。45 行の `var key = __context[key]` で window・document などの名前を undefined で隠しても、this は変数ではないので隠せない。したがって code に `this.document.cookie` や `this.fetch(...)` のような式を書くだけで本物の window にアクセスできる。
+    (2) 42 行の `this.constructor.constructor = function () {}` は Window 関数に独自プロパティ constructor を足すだけで、Function.prototype.constructor（本物の Function）は変わらない。common.js 56 行の `context.Object.constructor.constructor = 'function () {}'` も clones で複製した Object にしか効かない。オブジェクトリテラル・配列リテラル・文字列リテラル・関数式（`({})`、`[]`、`''`、`(function(){})`）は複製ではなく本物の組み込みを使うので、`({}).constructor.constructor('任意のコード')()` の形で本物の Function を取得し、global スコープで任意のコードを実行できる。
+    (3) 45 行は context のキーを `'var ' + key + ' = __context[\'' + key + '\'];'` と連結している。common.js 11〜13 行の isIdentifier は数字始まり・ハイフン・予約語しか弾かないので、`'` や `;` を含むキーを渡されるとそのままコードとして解釈される（context のキーが外部入力由来の場合に限る副次的な問題）。
+  - src/index.js（Node 版）39〜50 行も同種: vm.runInContext は安全な隔離機構ではなく、common.js 87〜90 行・102〜108 行で作った setTimeout/clearTimeout などのラッパー関数、48〜49 行の Buffer・console の複製は、ホスト側（vm の外）の realm で作られた関数である。code から `setTimeout.constructor` をたどるとホスト側の本物の Function が得られ、`('return process')()` のようにしてホストの process に到達 → require('child_process') などで OS コマンド実行まで可能になる。43 行の `Object.constructor = function () {}` は vm 内の Object にしか効かず防げない。
+  - 入力と結果: 例えばサーバーや画面がユーザー入力の式（計算式・テンプレート式など）を saferEval(code) で評価している場合、攻撃者は「this から window を取り出す」「リテラルの constructor.constructor から Function を取り出す」「ホスト由来関数の constructor から Function を取り出す」といった式を送るだけでサンドボックスを抜け、ブラウザではページのオリジン権限での任意 JS 実行（Cookie・DOM の窃取など）、Node ではサーバー上の任意コード・コマンド実行が起きる。
+  - XSS ではないと判断した理由: 欠陥の本体は「eval 相当の機能のサンドボックスが不完全で、制限を回避して任意コードを実行できる」こと（CWE-94 コードインジェクション / CWE-693 保護機構の不備）であり、HTML や DOM への出力時のエスケープ漏れ（CWE-79）ではない。ブラウザ版では結果として XSS と同等の影響が出るが、source→sink が HTML/DOM 出力ではなく Function() による JS 実行
+  - browser.js: 本体の先頭に "use strict" を入れて this を undefined にするだけでは (2) が残る。同一 realm の Function() では隔離できないため、信頼できない code はサンドボックス化した iframe（allow-same-origin なし）や Web Worker など別 realm・別オリジンで評価する。最低限、Function.prototype.constructor など全組み込みの constructor を無効化・凍結し、this/arguments を使えないようにする。
+  - index.js/common.js: vm コンテキストにホスト realm の関数・オブジェクト（setTimeout ラッパー、console・Buffer の複製）を入れない（vm 内で生成する）か、isolated-vm など本当に隔離された実行環境を使う。
+  - common.js: context のキーは正規の識別子（/^[A-Za-z_$][\w$]*$/）だけを許可する。
+- 使用トークン量（判定）: 新規 13,603（入力 8 ／ キャッシュ作成 7,233 ／ 出力〔推定〕 6,362）、キャッシュ読込 78,158、総処理 91,761、リクエスト 4 回（出力の記録値 6,275）
+
+---
