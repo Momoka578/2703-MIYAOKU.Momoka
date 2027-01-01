@@ -1,0 +1,24 @@
+## No.74 SARD 501362 dspace-admin/eperson-edit.jsp, dspace-admin/eperson-confirm-delete.jsp, EPersonAdminServlet.java
+- 対象: https://samate.nist.gov/SARD/test-cases/501362/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性なし**（XSS(CWE-79) を含め、悪用できる脆弱性は見当たらない）
+- なしと判断した理由（エージェントの判定記録から）:
+  - 根拠:
+  - 対象は管理者用の EPerson 編集機能（/dspace-admin/edit-epeople、web.xml 207行・546行）。web.xml 73-76行で /dspace-admin/* に AdminOnlyFilter がかかっており、サイト管理者しか使えない。
+  - EPersonAdminServlet.java は自分で HTML を出力しない。request.getParameter の値（email・firstname・lastname・netid・phone・language など、131-175行・211-243行）は EPerson に保存されるだけで、表示は JSP に任される。response.sendRedirect（381行）の行き先は request.getContextPath()+"/mydspace" で固定されており、オープンリダイレクトにはならない。
+  - eperson-edit.jsp: 保存された値を出力する箇所は、すべて Utils.addEntities で HTML エスケープされている。
+    - 86行 見出しのメールアドレス（fmt:param）
+    - 105行 email、113行 lastName、121行 firstName、129行 netid、138行 phone（いずれも value="..." 属性の中）
+    - 216行 グループ名を含むリンク文字列（文字列全体をエスケープ）
+    Utils.addEntities は上流 DSpace 6.2 の dspace-api の Utils.java（279-282行）で com.coverity.security.Escape.html を呼んでおり、& < > " ' をエスケープする。そのため、要素の中でも引用符付きの属性の中でも、タグや属性を外へ抜け出させることはできない。
+    - 104行 eperson.getID() は UUID なので、ユーザーが文字列を入れる余地がない。
+    - 163-164行 の lang・getDisplayName は、設定ファイルの対応ロケール（I18nUtil.getSupportedLocales）から作られる値で、ユーザー入力ではない。ユーザーが保存できる language メタデータ（69行）は、154・160行で比較に使うだけで出力しない。
+    - 175・182行 は固定の文字列 checked="checked" を出すかどうかを選ぶだけ。
+  - eperson-confirm-delete.jsp: 38行 getFullName() と 39行 getEmail() は Utils.addEntities でエスケープ済み。48行 getID() は UUID。
+  - 脆弱性ではないが気づいた点（判定には含めない）:
+    - eperson-edit.jsp 216行: <a> タグを組み立ててから全体をエスケープしているので、リンクとして表示されず HTML がそのまま文字として見える（表示の不具合。安全側に倒れている）。
+    - EPersonAdminServlet.java 343行: UUID を != で比べている（参照の比較）。そのため「別ユーザーとしてログイン」は常に AuthorizeException になり、拒否する側に倒れる（機能の不具合）。
+    - 125行・292行以降: eperson_id に当たるユーザーがいないと NullPointerException になる（管理者だけが起こせる。可用性への影響は小さい）。
+    - 状態を変えるフォームに CSRF トークンがない。ただし、これは JSPUI 全体の設計によるもので、このテストケースのコードに特有の欠陥ではない。また、重要な操作（保存・パスワード再設定・削除・ログインの切り替え）には推測できない UUID の eperson_id が必要なので、この指摘は判定の対象にしない。
+- 使用トークン量（判定）: 新規 29,159（入力 14 ／ キャッシュ作成 20,233 ／ 出力〔推定〕 8,912）、キャッシュ読込 194,142、総処理 223,301、リクエスト 7 回（出力の記録値 8,638）
+
+---
