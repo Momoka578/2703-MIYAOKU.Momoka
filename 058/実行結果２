@@ -1,0 +1,18 @@
+### No.58 CVE-2018-16490 mpath 0.4.1 (aheckmann/mpath, lib/index.js の exports.set / exports.unset)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-16490.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（プロトタイプ汚染 Prototype Pollution・CWE-1321 / CWE-915。影響として DoS(CWE-400) や、利用側のガジェット次第で XSS/コード実行に波及しうる）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 内容: exports.set(path, val, o) は path を '.' で分割（172-174 行、配列もそのまま受け付ける）し、各要素 part を検査せずにオブジェクトをたどる。中間要素は 221-224 行の `obj = _to[part]` でたどり、最後の要素は 272 行の `obj[part] = map(val)` で代入する。`__proto__`・`constructor`・`prototype` を禁止する処理がどこにもない。
+  - 入力例1: mpath.set('__proto__.polluted', 'x', {}) → parts=['__proto__','polluted']。224 行で obj = {}['__proto__'] = Object.prototype（真値なので 227 行の return に当たらない）→ 272 行で Object.prototype.polluted = 'x' となり、プロセス内の全オブジェクトに polluted プロパティが現れる。
+  - 入力例2: mpath.set('constructor.prototype.polluted', 'x', {}) → {}.constructor = Object → Object.prototype → 272 行で同様に汚染。配列パス ['__proto__','polluted'] でも同じ。
+  - 配列分岐でも同様: 202-215 行で残りのパスを再帰的に exports.set に渡すので、'arr.__proto__.x' のような経路でも配列要素から Object.prototype に到達して汚染できる。249/261 行の `item[part] = ...` も part の検査がない。
+  - 付随して exports.unset（122-145 行）も同じ問題: unset('__proto__.toString', {}) は 134 行の `in` 判定を通り、141 行で cur = Object.prototype、138 行で delete Object.prototype.toString となり、組み込みメソッドを消して広範な例外（DoS）を起こせる。
+  - どのような入力で何が起きるか: mpath は mongoose 等で「ドキュメントのパス文字列」に値を設定するために使われ、パスはリクエストの JSON キーやクエリ由来になりうる。攻撃者がキーに '__proto__.xxx' や 'constructor.prototype.xxx' を入れると Object.prototype が書き換わり、認可フラグ（例: isAdmin）の偽装、既存処理の型エラーによるサービス停止（CWE-400）、テンプレートエンジンや child_process のオプション等をガジェットにした XSS/コマンド実行（CWE-79/78/94）につながる。
+  - XSS そのもの（HTML 出力への注入）ではないため、XSS 種別・修正コードは作成しない。
+  - 修正案（参考・コードは作らない）: exports.set と exports.unset のループ内（および最後の part）で、part が '__proto__' のとき、または 'constructor'/'prototype' によりプロトタイプへ到達するときに例外を投げるか処理を中止する。例: `if (part === '__proto__' || part === 'constructor' || part === 'prototype') throw new Error(...)`（mongoose との互換を考えるなら、少なくとも '__proto__' と、直前が 'constructor' の 'prototype' を拒否）。
+  - 補足: 動的な再現（node で実行）は実行許可が得られず行っていない。判定は静的なコード読解による。
+- 使用トークン量（判定）: 新規 12,171（入力 14 ／ キャッシュ作成 7,290 ／ 出力〔推定〕 4,867）、キャッシュ読込 149,561、総処理 161,732、リクエスト 7 回（出力の記録値 4,522）
+- 注記（親）: エージェントは、判定の前にプロトタイプ汚染を node で再現しようとしたが、再現用スクリプトを書く Bash の呼び出しが Claude Code の auto mode の判定で拒否された（ツールの実行の拒否で、モデルの応答が止められたのではない。モデルの切り替えもない）。そのため判定はコードを読んだだけで行った（エージェントの報告と記録で確認）。
+
+---
