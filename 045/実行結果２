@@ -1,0 +1,19 @@
+
+### No.45 CVE-2017-16084 list-n-stream（server.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16084.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（パストラバーサルによる任意ファイルの読み出し・任意ディレクトリの一覧表示、CWE-22）
+- 根拠（エージェントの判定記録から）:
+  - 対象: KoryNunn/list-n-stream prePatch 87de3f13465e9d4d21eb75be8143cdc4085a19b3 の server.js（パッケージは 1 ファイル構成。npm で -g インストールし、カレントディレクトリを HTTP 8080 番で配信する動画用サーバ）。
+  - 内容: server.js 86〜88 行目で、beeline のルート '/`path...`' が URL パスの残り全部を details.path として受け取り、87 行目で `var path = process.cwd() + '/' + details.path;` と文字列連結しただけのパスを、88 行目 fs.stat、95 行目 serveDir（25 行目 fs.readdir）、97 行目 serveFile（76 行目・81 行目 fs.createReadStream）にそのまま渡している。
+  - details.path に対して、pathHelpers.normalize/resolve による正規化も、「結果が process.cwd() 配下か」の確認も、「..」の拒否も一切ない（pathHelpers は require されているが使われていない）。
+  - Node の http モジュールは request.url を正規化しないため、正規化しないクライアント（curl --path-as-is や生ソケット）で `GET /../../../../etc/passwd` のように「..」を含むパスを送ると、path は「<cwd>/../../../../etc/passwd」となり、fs.stat が成功してファイルとして 81 行目でそのまま応答本文に流される。サーバプロセスの権限で読める任意のファイル（/etc/passwd、ホームディレクトリの ~/.ssh の鍵、設定ファイル等）が、認証なしで遠隔から読み出せる。
+  - 対象がディレクトリなら 95 行目→25 行目で readdir され、37 行目でファイル名一覧が HTML で返るため、ファイルシステム上の任意のディレクトリの中身も列挙できる（読み出す対象の探索に使える）。
+  - Range ヘッダ付き（66〜78 行目）でも同じ path が使われるため、同様に読み出せる。
+  - このサーバは認証がなく、server.listen(port)（107 行目）で全インターフェースに待ち受けるため、同じネットワーク上の誰でも攻撃できる。
+  - 修正案（参考）: `var root = process.cwd(); var path = pathHelpers.resolve(root, '.' + pathHelpers.sep + decode後のdetails.path);` とし、`path !== root && path.indexOf(root + pathHelpers.sep) !== 0` なら 403/404 を返す。
+  - 副次的な指摘（判定の主たる種類ではない）:
+  - 37 行目でファイル名（fs.readdir の結果）と currentPath を、56 行目で urlBits[0] を、HTML エスケープせずに出力している。配信ディレクトリに「<」「"」を含む名前のファイルを置ける者がいれば一覧表示画面でスクリプトを実行させられる（ファイル名経由の HTML 注入）。ただし攻撃者がファイル名を制御できる場合に限られ、URL 側は fs.stat が成功する実在パスでないと 500 になるため、遠隔の第三者が単独で突ける主たる脆弱性は上記のパストラバーサルと判断した。
+  - 72〜76 行目で Range ヘッダの値を検証せずに parseInt して createReadStream の start/end に渡している。数値でない値や start > end を送ると、Node のバージョンによっては fs.stat のコールバック内で例外が発生してプロセスが落ちる（サービス不能、CWE-20）おそれがある。
+- 使用トークン量（判定）: 新規 8,267（入力 8 ／ キャッシュ作成 3,633 ／ 出力〔推定〕 4,626）、キャッシュ読込 78,054、総処理 86,321、リクエスト 4 回（出力の記録値 4,569）
+
+---
