@@ -1,0 +1,4 @@
+https://samate.nist.gov/SARD/test-cases/501365/versions/1.0.1
+
+https://samate.nist.gov/SARD/downloads/versions/501365-v1.0.1.zip
+  - zip の中のファイル: dspace-jspui/src/main/java/org/dspace/app/webui/servlet/PasswordServlet.jav
