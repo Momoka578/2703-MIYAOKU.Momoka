@@ -1,0 +1,465 @@
+## No.93 CVE-2020-12265 decompress 4.2.0 (kevva/decompress) index.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-12265.json
+- 判定（第2回）: 脆弱性あり（パストラバーサル／アーカイブ展開時の任意ファイル書き込み「Zip Slip」・CWE-22）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある Zip Slip によるパストラバーサル・任意ファイルの書き込み（CWE-22）と、シンボリックリンク・ハードリンクを経由した展開先の外への書き込み。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 99,321（入力 12 ／ キャッシュ作成 52,645 ／ 出力〔推定〕 46,664）、キャッシュ読込 208,177、総処理 307,498、リクエスト 6 回（出力の記録値 45,775）
+  - うちコード（取得・読解を含む）: 新規 38,248（入力 6 ／ キャッシュ作成 5,106 ／ 出力〔推定〕 33,136）、キャッシュ読込 63,647、総処理 101,895、リクエスト 3 回（出力の記録値 33,260）
+  - うち説明: 新規 61,073（入力 6 ／ キャッシュ作成 47,539 ／ 出力〔推定〕 13,528）、キャッシュ読込 144,530、総処理 205,603、リクエスト 3 回（出力の記録値 12,515）
+- 注記（親）: MARK END（21:11）の後の確認の途中で、API の使用量の上限（5 時間）でエージェントが止まった。修正の区間は止まる前に終わっていたので、この実行の結果を使った。上限の解除（11-16 1:30）の後、同じエージェントにメッセージを送り、MARK END の後の確認と最終報告だけを続けさせた（区間の外。修正ファイル・説明は直していない）。記録の model に <synthetic> とあるのは、上限のエラーのときに Claude Code が記録した行で、モデルの切り替えではない（修正の区間はすべて claude-opus-5-5）。
+
+### 修正コードの説明
+
+#### No.93 CVE-2020-12265 decompress 4.2.0 (kevva/decompress) index.js の修正の説明
+
+- 元のコード: kevva/decompress のコミット 74a462a の `index.js`（96 行）
+- 修正コード: `fix01_index.js`（修正するファイルは index.js だけ）
+- 修正の対象: Zip Slip によるパストラバーサル・任意ファイルの書き込み（CWE-22）と、シンボリックリンク・ハードリンクを経由した展開先の外への書き込み
+
+#### 1. 修正の方針
+
+##### 1-1. 防ぐ脆弱性と防ぐ場所
+
+元のコードは、アーカイブ内のエントリ名 `x.path`（攻撃者が自由に決められる値）を `path.join(output, x.path)` でそのまま出力先に連結し、検査なしに `makeDir`・`writeFile`・`symlink`・`link`・`utimes` を実行していた（元の 44〜73 行目）。修正では、ディスクに書き込む直前の、この 1 か所（`extractFile` の中の、エントリを書き出す処理）で、次の 4 つの検査をすべてのエントリに行う。
+
+| 防ぐもの | 方法 | 修正コードの行 |
+|---|---|---|
+| (A) `../` による展開先の外への書き込み（Zip Slip） | 展開先を実体パス `realOutput` に直し、`path.join(realOutput, x.path)` の結果が `realOutput` の配下にあるかを `path.relative` で確かめる。外なら拒否（エラー） | 25〜28、96、103、108〜110 |
+| (B) シンボリックリンクをたどった展開先の外への書き込み | 書き込み先までの途中の階層と書き込み先そのものを `lstat` で上から調べ、既存のシンボリックリンクがあれば拒否する（リンクをたどって書き込むこと自体をしない） | 36〜61、113 |
+| (C) 展開先の外を指すシンボリックリンクの作成 | リンク先をリンクを置くディレクトリ基準で解決し、展開先の外（絶対パスや `../` で上に出るもの）なら拒否する。作るリンクの中身は、確かめたリンク先への正規化した相対パスにする | 133〜143 |
+| (D) 展開先の外のファイルへのハードリンクの作成 | ハードリンクのリンク先を、カレントディレクトリ基準ではなく展開先基準で解決し、展開先の配下にあり、途中にも末尾にもシンボリックリンクを含まない場合だけ `fs.link` する | 64〜70、121〜131 |
+
+さらに、上の検査が「検査してから書き込むまでの間」に崩されないよう、全エントリを `Promise.all` で同時に処理していたのを、1 件ずつ順に処理するように変えた（99〜101、149〜151 行目）。
+
+##### 1-2. この方法を選んだ理由
+
+- **文字列の前方一致だけでは足りない**: 判定の記録にあるとおり、`foo -> /etc` のようなシンボリックリンクを先に置き、続けて `foo/xxx` を書く攻撃では、`dest` の文字列は output の配下に見える。そのため (A) の文字列の検査に加えて、ディスク上の実際の状態を見る (B) が必要になる。
+- **realpath ではなく「シンボリックリンクをたどらない」方式にした理由**: 判定時のメモでは「書き込み前に親ディレクトリを fs.realpath で解決して output の配下にあることを確かめる」としていたが、次の理由で、より確実な (B) の方式を選んだ。
+  1. `make-dir` はシンボリックリンクをたどってディレクトリを作るので、`makeDir` の後で realpath を確かめても、その時点で展開先の外にディレクトリが作られてしまっている。検査は `makeDir` の前に行う必要があるが、その時点では親ディレクトリがまだ存在せず realpath できないことが多い。
+  2. Node.js の `fs.realpath`（JavaScript 実装）は、リンクの中身に含まれる `..` を `path.resolve` で文字列として正規化してしまう。カーネルは `a/../b` の `a` がシンボリックリンクならリンク先の親へ移動するので、`fs.realpath` の結果と実際に書き込まれる場所が食い違う場合がある（例: `y -> .` と `l -> y/y/../../etc` の組み合わせで、`fs.realpath` は展開先の中を返すが、実際には展開先の外の `etc` を指す）。
+  - これに対し「展開先より下では既存のシンボリックリンクを一切たどらない」とすれば、書き込み先までの経路はすべて本物のディレクトリになり、文字列で確かめた位置と実際に書き込まれる位置が必ず一致する。正規の tar や zip は、シンボリックリンクのエントリの「下」にさらにエントリを持つことはないので、通常のアーカイブへの影響はほとんどない。
+- **(C) でリンクの中身を書き換える理由**: リンク先の検査は文字列で行うので、中身に途中の `..` が残っていると、上の 2. と同じ食い違いが残る。確かめたリンク先 `target` への相対パス（`../` が先頭にだけ付き、その後は下るだけの形）で作れば、リンクを置くディレクトリは本物のディレクトリなので、文字列で確かめた場所と実際に指す場所が一致する。
+- **(D) で展開先基準にする理由**: tar のハードリンクのリンク先は、アーカイブのルートからのパスである。元のコードはこれをプロセスのカレントディレクトリ基準（または絶対パスのまま）で `fs.link` に渡していたため、展開先の外の既存ファイルへのハードリンクが作れた。展開先基準で解決するのが本来の意味にも合う。ハードリンクのリンク先がシンボリックリンクのときも拒否する（Linux の `link()` はシンボリックリンクそのものの別名を作るので、相対パスの中身が別のディレクトリから解釈され、展開先の外を指しうるため）。
+- **1 件ずつ順に処理する理由**: 元のコードは全エントリを同時に処理していた。検査を足しても、同時に処理すると「エントリ A の検査が済んだ後、A を書き込む前に、エントリ B が同じ経路にシンボリックリンクを作る」という競合が起こりうる。順に処理すれば、検査と書き込みの間に同じアーカイブの他のエントリが割り込むことはない。また、修正後のコードはファイル・ディレクトリを削除しないので、一度本物のディレクトリと確かめた階層が後でシンボリックリンクに置き換わることもない。
+- **拒否したらエラーにする理由**: 危険なエントリを黙って飛ばすと、利用者は展開結果が不完全なことに気づけない。元のコードも書き込みに失敗すると Promise を reject していたので、それに合わせてエラーで知らせる。
+
+#### 2. 変更箇所ごとの説明
+
+以下、行番号は「元」が元の index.js、「修正後」が fix01_index.js のもの。1〜20 行目（require と runPlugins）と、元の 22〜42 行目（strip・filter・map の処理、修正後は 73〜93 行目）、元の 76〜96 行目（module.exports、修正後は 155〜175 行目）は変更していない。
+
+##### 2-1. 補助関数 `isInside` の追加（修正後 22〜28 行目）
+
+修正前: なし
+
+修正後:
+```js
+const isInside = (base, p) => {
+	const rel = path.relative(base, p);
+	return rel === '' || (rel !== '..' && rel.indexOf('..' + path.sep) !== 0 && !path.isAbsolute(rel));
+};
+```
+
+- 26 行目: `path.relative(base, p)` で、`base` から `p` への相対パスを求める。`path.relative` は両方を `path.resolve` で正規化してから比べるので、`a/../../b` のような途中の `..` も解決された状態で比べられる。
+- 27 行目: 結果が空文字なら `p` は `base` そのもの（配下とみなす）。結果が `..` そのもの、または `../`（Windows では `..\`）で始まるなら、`p` は `base` より上にある。結果が絶対パスになるのは Windows で別ドライブのとき（`C:\out` と `D:\x`）で、これも外。`..foo` のように `..` で始まるだけの正当な名前は、`'..' + path.sep` と比べるので誤って外と判定しない。
+- 単純な `startsWith(base)` の比較だと、`/out` と `/out-evil/x` を区別できないが、`path.relative` を使うとこの誤りも起きない。
+
+##### 2-2. エラーを作る `outsideLinkError` の追加（修正後 30〜31 行目）
+
+リンク先が展開先の外を指すリンクを拒否するときのエラーを作る。ハードリンクとシンボリックリンクの両方で使うので関数にした。メッセージにエントリ名とリンク先を入れ、どのエントリで拒否したかがわかるようにした。
+
+##### 2-3. 補助関数 `checkNoSymlink` の追加（修正後 33〜61 行目）
+
+修正前: なし（書き込み先の経路にシンボリックリンクがあっても、そのままたどって書き込んでいた）
+
+- 37 行目: `base`（展開先の実体パス）から `p` までの相対パスを、パスの区切りで階層ごとに分ける。例: `base=/srv/out`、`p=/srv/out/a/b/c.txt` なら `['a', 'b', 'c.txt']`。
+- 38、45 行目: `current` を `base` から 1 階層ずつ下げていく。
+- 40 行目: `reduce` で Promise をつなぎ、上の階層から順に 1 つずつ調べる（Node.js 4 でも動くよう async/await は使わない）。
+- 47〜50 行目: 各階層を `fs.lstat`（シンボリックリンクをたどらずにそのものの情報を得る）で調べ、シンボリックリンクならエラーにする。`p` 自身（最後の階層）も調べるので、「既存のシンボリックリンクに `writeFile` で書き込む（= リンク先が書き換わる）」ことも防げる。
+- 52 行目: シンボリックリンクでなければ（本物のディレクトリやファイル）次の階層へ進む。
+- 53〜56 行目: その階層がまだ存在しない（`ENOENT`）なら `false` を返し、41〜43 行目でそれより下の検査を打ち切る。存在しない階層から下は、この後 `makeDir` や `writeFile` が本物のディレクトリ・ファイルとして新しく作るので、シンボリックリンクを経由することはない。
+- 58 行目: それ以外のエラー（途中がファイルで `ENOTDIR` など）はそのまま投げる（展開はどのみち失敗する）。
+
+これで、検査を通った後の書き込み先までの経路は「本物のディレクトリだけ」になり、文字列で確かめた `dest` の位置（2-1）と実際に書き込まれる位置が一致する。
+
+##### 2-4. 補助関数 `checkLinkTarget` の追加（修正後 63〜70 行目）
+
+ハードリンク（および Windows でシンボリックリンクの代わりに作るハードリンク）のリンク先 `target` について、
+
+- 65〜67 行目: `isInside` で展開先の配下にあるかを確かめ、外なら `outsideLinkError` で reject する。
+- 69 行目: `checkNoSymlink` で、`target` までの途中の階層と `target` 自身にシンボリックリンクがないことを確かめる。途中にシンボリックリンクがあると、文字列上は展開先の中でも実際には外のファイルにハードリンクを張れてしまうため。`target` 自身がシンボリックリンクの場合も拒否する（1-2 の理由）。
+
+##### 2-5. 展開先の実体パスを求める（元 44 行目 → 修正後 95〜96 行目）
+
+修正前:
+```js
+	return Promise.all(files.map(x => {
+```
+
+修正後:
+```js
+	return makeDir(output).then(() => fsP.realpath(output)).then(realOutput => {
+```
+
+- `makeDir(output)` で展開先ディレクトリを先に作る（`realpath` は存在するパスにしか使えないため）。
+- `fsP.realpath(output)` で、展開先を「シンボリックリンクを解決した絶対パス」`realOutput` にする。展開先そのものは呼び出し側が指定した信頼できる値なので、たとえば macOS の `/tmp`（実体は `/private/tmp`）のように展開先自体がシンボリックリンクの下にあっても、そのまま使えるようにするためである。以後の検査はすべて `realOutput` を基準にするので、`checkNoSymlink` は `realOutput` より下だけを調べればよい。
+
+##### 2-6. 1 件ずつ順に処理する（元 44 行目・72〜73 行目 → 修正後 97〜101 行目・149〜152 行目）
+
+修正前:
+```js
+	return Promise.all(files.map(x => {
+		...
+			.then(() => x);
+	}));
+```
+
+修正後:
+```js
+		const extracted = [];
+		return files.reduce((prev, x) => prev.then(() => {
+			...
+		}).then(() => {
+			extracted.push(x);
+		}), Promise.resolve()).then(() => extracted);
+	});
+```
+
+- `files.reduce` で、前のエントリの処理（`prev`）が終わってから次のエントリの処理を始めるように Promise をつなぐ。
+- 処理が終わったエントリを `extracted` に入れ、最後に返す。元のコードの `Promise.all(...)` と同じく、エントリのオブジェクトの配列を元の順番で返すので、戻り値は変わらない。
+- これで、あるエントリの検査（2-7・2-8）と書き込みの間に、同じアーカイブの別のエントリがシンボリックリンクを作ることはなくなる。
+
+##### 2-7. 書き込み先 `dest` の検査（元 45 行目 → 修正後 102〜110 行目）
+
+修正前:
+```js
+		const dest = path.join(output, x.path);
+```
+
+修正後:
+```js
+			const dest = path.join(realOutput, x.path);
+			...
+			if (!isInside(realOutput, dest)) {
+				throw new Error(`Refusing to extract outside of the output directory: ${x.path}`);
+			}
+```
+
+- 103 行目: 基準を `output` から `realOutput` に変える。`path.join` を使い続けるので、エントリ名が `/etc/passwd` のような絶対パスでも、元のコードと同じく展開先の下（`realOutput/etc/passwd`）に置かれる（`path.resolve` に変えると絶対パスがそのまま使われるので、あえて変えていない）。
+- 108〜110 行目: `path.join` は `..` を正規化して上の階層に移動するので、`x.path` が `../../.ssh/authorized_keys` なら `dest` は展開先の外になる。これを `isInside` で見つけてエラーを投げる。`then` の中で投げるので、Promise の reject として呼び出し側に返り、このエントリ以降は何も書き込まれない。strip・filter・map（利用者が指定する処理）の後の、最終的な `x.path` に対して検査するので、map で変えたパスも検査される。
+
+##### 2-8. 経路上のシンボリックリンクの検査（修正後 112〜113 行目、148 行目）
+
+修正前: なし
+
+修正後:
+```js
+			return checkNoSymlink(realOutput, dest).then(() => {
+				...（元の 49〜72 行目の処理）
+			});
+```
+
+- ディレクトリの作成（`makeDir`）、リンクの作成、ファイルの書き込み、`utimes` のすべてを、`checkNoSymlink` が成功した後に行うようにした。`makeDir` より前に検査するので、`foo -> /etc` のようなリンクを経由して展開先の外にディレクトリが作られることもない。
+- ディレクトリのエントリ（114〜117 行目）の中身は元の 49〜53 行目と同じ（`.then(() => x)` は 2-6 の `extracted.push(x)` に移した）。`dest` 自身が既存のシンボリックリンクなら拒否されるので、`makeDir` と `utimes` がリンク先（展開先の外のディレクトリ）に作用することもない。
+
+##### 2-9. ハードリンクのリンク先の検査（元 57〜59 行目 → 修正後 121〜125 行目）
+
+修正前:
+```js
+				if (x.type === 'link') {
+					return fsP.link(x.linkname, dest);
+				}
+```
+
+修正後:
+```js
+						if (x.type === 'link') {
+							const target = path.join(realOutput, x.linkname);
+							return checkLinkTarget(realOutput, target, x).then(() => fsP.link(target, dest));
+						}
+```
+
+- 123 行目: リンク先 `x.linkname`（アーカイブのルートからのパス）を、カレントディレクトリではなく展開先 `realOutput` を基準に解決する。`x.path` と同じく `path.join` を使うので、`/etc/passwd` のような絶対パスも `realOutput/etc/passwd`（展開先の中）として扱われる。
+- 124 行目: `checkLinkTarget`（2-4）で、`target` が展開先の配下にあり、経路にシンボリックリンクがないことを確かめてから、解決済みの `target` を `fs.link` に渡す。`x.linkname` をそのまま渡さないので、カレントディレクトリに左右されない。
+
+##### 2-10. Windows でのシンボリックリンク（ハードリンクで代用）の検査（元 61〜63 行目 → 修正後 127〜131 行目）
+
+修正前:
+```js
+				if (x.type === 'symlink' && process.platform === 'win32') {
+					return fsP.link(x.linkname, dest);
+				}
+```
+
+修正後:
+```js
+						if (x.type === 'symlink' && process.platform === 'win32') {
+							const target = path.resolve(path.dirname(dest), x.linkname);
+							return checkLinkTarget(realOutput, target, x).then(() => fsP.link(target, dest));
+						}
+```
+
+- 129 行目: シンボリックリンクのリンク先は「リンクを置くディレクトリ」からの相対パスなので、`path.dirname(dest)` を基準に `path.resolve` で解決する（絶対パスならそのまま絶対パスになり、展開先の外なら次の行で拒否される）。
+- 130 行目: 2-9 と同じく `checkLinkTarget` で確かめてから、解決済みの `target` にハードリンクを張る。
+
+##### 2-11. シンボリックリンクのリンク先の検査（元 65〜67 行目 → 修正後 133〜143 行目）
+
+修正前:
+```js
+				if (x.type === 'symlink') {
+					return fsP.symlink(x.linkname, dest);
+				}
+```
+
+修正後:
+```js
+						if (x.type === 'symlink') {
+							const target = path.resolve(path.dirname(dest), x.linkname);
+							if (!isInside(realOutput, target)) {
+								throw outsideLinkError(x);
+							}
+
+							return fsP.symlink(path.relative(path.dirname(dest), target) || '.', dest);
+						}
+```
+
+- 135 行目: リンク先を、リンクを置くディレクトリ基準で解決する。`/etc` のような絶対パスはそのまま `/etc` に、`../../..` は展開先より上になる。
+- 136〜138 行目: 解決したリンク先が展開先の外ならエラーにする。これで、展開先の外を指すシンボリックリンク（判定の記録の `foo -> /etc`、`foo -> ../../..`）は作られない。
+- 142 行目: 作るリンクの中身を、元の `x.linkname` ではなく、`path.dirname(dest)` から `target` への正規化した相対パスにする（例: `./file.txt` → `file.txt`、`sub/../a` → `a`）。`dest` の親ディレクトリは 2-8 で確かめた本物のディレクトリなので、先頭の `../` はディスク上でも文字列どおりに上へ移動し、展開先より上には出ない。中身が空になる（リンク先がリンクを置くディレクトリそのもの）ときは `'.'` にする（`fs.symlink` は空のリンク先を受け付けないため）。
+
+##### 2-12. 変更していない処理（修正後 145〜147 行目）
+
+`fsP.writeFile(dest, x.data, {mode})` と `x.type === 'file' && fsP.utimes(...)` は元の 69〜71 行目と同じ。2-7・2-8 の検査を通った後でしか実行されないので、`dest` は展開先の中にあり、途中にも末尾にもシンボリックリンクがない。
+
+#### 3. 修正の結果
+
+##### 3-1. 判定の記録にある攻撃の扱い
+
+`decompress(file, 'dist')`（展開先の実体パスを `/srv/app/dist` とする）で、信頼できないアーカイブを展開した場合:
+
+| アーカイブの内容 | 修正前 | 修正後 |
+|---|---|---|
+| ファイル `../../.ssh/authorized_keys` | `/srv/.ssh/authorized_keys` に書き込まれる | `dest=/srv/.ssh/authorized_keys` が展開先の外なので、2-7 でエラー（`Refusing to extract outside of the output directory`）。何も書き込まれない |
+| ファイル `../../../etc/cron.d/x` | `/etc/cron.d/x` に書き込まれる（任意コード実行につながる） | 同上でエラー |
+| ディレクトリ `../../evil` | 展開先の外にディレクトリが作られる | 同上でエラー（`makeDir` の前に拒否） |
+| シンボリックリンク `foo -> /etc` の後にファイル `foo/xxx` | `/etc/xxx` に書き込まれる | `foo` の作成時点で、リンク先 `/etc` が展開先の外なので 2-11 でエラー。`foo/xxx` は処理されない |
+| シンボリックリンク `foo -> ../../..` の後にファイル `foo/xxx` | 展開先の 3 階層上に書き込まれる | 同上でエラー |
+| 展開先の中を指すシンボリックリンク `foo -> sub` の後にファイル `foo/xxx` | `sub/xxx` に書き込まれる | `foo` は作られるが、`foo/xxx` は経路に `foo`（シンボリックリンク）があるので 2-8 でエラー |
+| `y -> .` と `l -> y/y/../../etc` の後に `l/cron.d/x` | 展開先の 2 階層上の `etc/cron.d/x` に書き込まれうる | `l` の中身は正規化して `etc`（展開先の中の `etc`）として作られ、`l/cron.d/x` は経路に `l` があるので 2-8 でエラー |
+| 既存のシンボリックリンク（以前の展開で作られたものなど）と同じ名前のファイル | リンク先が書き換えられる | 2-8 で `dest` 自身がシンボリックリンクなのでエラー |
+| ハードリンク `h -> /etc/passwd`（またはカレントディレクトリ基準の `../../etc/passwd`）の後に、同名のファイル `h` | `/etc/passwd` へのハードリンクができ、続くファイルで中身が上書きされうる | `/etc/passwd` は `realOutput/etc/passwd`（展開先の中）として解決され、そこに無ければ `fs.link` が `ENOENT` で失敗する。`../../etc/passwd` は展開先の外なので 2-9 でエラー。どちらも展開先の外のファイルへのリンクは作られない |
+| 展開先の中のシンボリックリンクを指すハードリンク | シンボリックリンクの別名ができ、中身の相対パスが別の場所から解釈されて外を指しうる | 2-4 でエラー |
+
+エラーになると Promise が reject され、それ以降のエントリは処理されない。
+
+##### 3-2. 正常な入力での動作への影響
+
+変わらない点:
+- 通常のファイル・ディレクトリだけのアーカイブ（tar / tar.gz / tar.bz2 / zip）は、元と同じ場所に同じ内容・パーミッション・更新日時で展開される。戻り値（エントリの配列、元の順番）も同じ。
+- strip・filter・map・plugins の各オプションの動作、`output` を省略したときの動作（展開せず配列を返す）、入力の検査（`Input file required`）は変わらない。
+- エントリ名が絶対パスのときに展開先の下に置く動作（`path.join` の動作）も変わらない。
+- 展開先の中を指すシンボリックリンク（例: リポジトリのテストの `symlink.tar` の `symlink -> file.txt`）は、これまでどおり作られ、同じファイルを指す。
+- 展開先自体がシンボリックリンクの下にある場合（macOS の `/tmp` など）も、これまでどおり展開できる。
+
+変わる点:
+- エントリを 1 件ずつ順に処理するので、ファイル数が非常に多いアーカイブでは展開が遅くなりうる（入出力を同時に行わなくなるため）。
+- ハードリンクのリンク先を、カレントディレクトリではなく展開先を基準に解決する。元のコードは、カレントディレクトリと展開先が同じでない限り正しく動かなかったので、通常はむしろ正しく展開できるようになる。
+- シンボリックリンクの中身（リンク先の文字列）が正規化される（`./file.txt` → `file.txt` など）。指す場所は同じ。
+- 絶対パスや展開先の外を指すシンボリックリンクを含むアーカイブ（例: Linux のルートファイルシステムのアーカイブで `/usr/lib/...` を指すリンクがあるもの）は、エラーになり、そのエントリ以降は展開されない。
+- 展開先の中にあらかじめ置かれたシンボリックリンク（展開先の中を指すものでも）を経由して書き込むアーカイブはエラーになる。
+- エントリが 1 つもない（filter ですべて除いた場合を含む）ときも、展開先ディレクトリが作られる（`realpath` のために先に作るため）。
+- エラーになったとき、それより前のエントリは展開済みのまま残る（元のコードも、失敗したエントリ以外は書き込まれていた）。
+
+#### 4. 注意点
+
+- **XSS について**: 判定の記録のとおり、このコードには HTML 出力や DOM 操作がなく、XSS（CWE-79）の指摘はない。この作業の対象外でもある。
+- **`output` を省略したときの戻り値は検査しない**: `output` を省略すると、ディスクに書き込まずエントリの配列を返す（修正後 91〜93 行目、元のまま）。このとき `x.path` に `../` が含まれていても、そのまま返す。書き込まないので、このライブラリ自身は外に書き込まないが、戻り値を使って自分でファイルを書き込む利用者は、自分で同じ検査をする必要がある。
+- **他のプロセスとの競合（TOCTOU）は残る**: 検査と書き込みの間に、同じアーカイブの他のエントリが割り込むことはなくなったが、展開中に別のプロセス（展開先に書き込める別の利用者など）が経路の途中をシンボリックリンクに置き換えることまでは防げない。展開先は、信頼できない利用者が書き込めないディレクトリにする必要がある。完全に防ぐには `O_NOFOLLOW` や `openat` 相当の仕組みが要るが、Node.js 4 以上・Windows でも動くという元のコードの前提では使えないので、採用しなかった。
+- **展開先にあらかじめあるハードリンク**: 展開先の中に、利用者や他のプロセスがあらかじめ作った「展開先の外のファイルへのハードリンク」があり、アーカイブが同じ名前のファイルを含む場合、`writeFile` はそのファイルの中身を書き換える（ハードリンクはシンボリックリンクと違い、`lstat` で区別できない）。修正後のコード自身は展開先の外へのハードリンクを作らないので、このライブラリによる展開だけでこの状態になることはない。
+- **展開先の中にあらかじめあるシンボリックリンク**: 展開先の中に利用者が作った、外を指すシンボリックリンク `ext -> /etc` があるとき、アーカイブの `l -> ext/passwd` は文字列上は展開先の中を指すので作られる。展開中にこれをたどって書き込むことはない（2-8）が、後で `l` を開く利用者は外のファイルに到達する。これは利用者自身が置いたリンクによるもので、新たな到達範囲が増えるわけではない。
+- **ハードリンクのリンク先には strip・map をかけていない**: strip や map で `x.path` を変えても `x.linkname` は変わらないので、strip を使った tar のハードリンクは、リンク先が見つからずエラーになりうる。これは元のコードでも同じ（元はカレントディレクトリ基準）で、セキュリティの問題ではないので、修正を最小限にするため変えていない（リンク先は必ず展開先の中に限られるので、安全性には影響しない）。
+- **パーミッション**: `x.mode`（アーカイブで指定されたパーミッション、setuid ビットなども含みうる）をそのまま使う動作は変えていない。判定の記録で指摘した点ではないので対象外とした。root 権限で信頼できないアーカイブを展開する場合は、別途注意が必要である。
+- **拒否の仕方**: 危険なエントリは飛ばさずにエラーにする。展開を続けたい利用者は、filter オプションで危険なエントリを除くこともできるが、その場合でも最終的な検査はこの修正の処理で行われる。
+- **プラグイン側は変えていない**: decompress-tar などのプラグインは、ヘッダのファイル名をそのまま `path` として返す。修正は、書き込みを行う index.js 側だけで行っている（どのプラグインを使っても、書き込みの直前で検査される）。
+- **Windows**: Windows の代替データストリーム（`file:stream`）や予約デバイス名（`CON` など）、ジャンクションの扱いは、この修正の対象外である（ジャンクションは Node.js の `lstat` でシンボリックリンクとして扱われるため、経路にあれば 2-8 で拒否される）。Windows 上での動作は確かめていない。
+
+### 修正したコード: index.js
+
+```javascript
+'use strict';
+const path = require('path');
+const fs = require('graceful-fs');
+const decompressTar = require('decompress-tar');
+const decompressTarbz2 = require('decompress-tarbz2');
+const decompressTargz = require('decompress-targz');
+const decompressUnzip = require('decompress-unzip');
+const makeDir = require('make-dir');
+const pify = require('pify');
+const stripDirs = require('strip-dirs');
+
+const fsP = pify(fs);
+
+const runPlugins = (input, opts) => {
+	if (opts.plugins.length === 0) {
+		return Promise.resolve([]);
+	}
+
+	return Promise.all(opts.plugins.map(x => x(input, opts))).then(files => files.reduce((a, b) => a.concat(b)));
+};
+
+// 【修正】ここから追加: 展開先の外への書き込みを防ぐための補助関数
+// 【修正】p が base と同じか base の配下にあるか（正規化したパスどうしの比較で）を返す。
+// path.relative の結果が「..」そのもの・「../」で始まる・絶対パス（Windows で別ドライブ）のときは base の外。
+const isInside = (base, p) => {
+	const rel = path.relative(base, p);
+	return rel === '' || (rel !== '..' && rel.indexOf('..' + path.sep) !== 0 && !path.isAbsolute(rel));
+};
+
+// 【修正】リンク先が展開先の外を指すリンクを拒否するときのエラー
+const outsideLinkError = x => new Error(`Refusing to create a link pointing outside of the output directory: ${x.path} -> ${x.linkname}`);
+
+// 【修正】base（展開先の実体パス）より下の、p に至るまでの各階層（p 自身も含む）を上から順に lstat で調べ、
+// 既存のシンボリックリンクがあれば拒否する（リンクをたどって展開先の外に書き込む・ディレクトリを作る・リンクを張るのを防ぐ）。
+// まだ存在しない階層に達したら、そこから下は makeDir などが本物のディレクトリ・ファイルとして新しく作るので、検査を終える。
+const checkNoSymlink = (base, p) => {
+	const parts = path.relative(base, p).split(path.sep).filter(part => part !== '');
+	let current = base;
+
+	return parts.reduce((prev, part) => prev.then(exists => {
+		if (!exists) {
+			return false;
+		}
+
+		current = path.join(current, part);
+
+		return fsP.lstat(current).then(stats => {
+			if (stats.isSymbolicLink()) {
+				throw new Error(`Refusing to extract through a symbolic link: ${current}`);
+			}
+
+			return true;
+		}, err => {
+			if (err.code === 'ENOENT') {
+				return false;
+			}
+
+			throw err;
+		});
+	}), Promise.resolve(true));
+};
+
+// 【修正】ハードリンクのリンク先 target が展開先の配下にあり、途中にも末尾にもシンボリックリンクを含まないことを確かめる
+const checkLinkTarget = (base, target, x) => {
+	if (!isInside(base, target)) {
+		return Promise.reject(outsideLinkError(x));
+	}
+
+	return checkNoSymlink(base, target);
+};
+// 【修正】ここまで追加
+
+const extractFile = (input, output, opts) => runPlugins(input, opts).then(files => {
+	if (opts.strip > 0) {
+		files = files
+			.map(x => {
+				x.path = stripDirs(x.path, opts.strip);
+				return x;
+			})
+			.filter(x => x.path !== '.');
+	}
+
+	if (typeof opts.filter === 'function') {
+		files = files.filter(opts.filter);
+	}
+
+	if (typeof opts.map === 'function') {
+		files = files.map(opts.map);
+	}
+
+	if (!output) {
+		return files;
+	}
+
+	// 【修正】展開先ディレクトリを先に作り、その実体パス（シンボリックリンクを解決した絶対パス）を以後の検査の基準にする
+	return makeDir(output).then(() => fsP.realpath(output)).then(realOutput => {
+		const extracted = [];
+
+		// 【修正】Promise.all で全エントリを同時に処理するのをやめ、1 件ずつ順に処理する。
+		// 同時に処理すると、あるエントリの検査を終えてから書き込むまでの間に、別のエントリがその経路にシンボリックリンクを作れてしまう。
+		return files.reduce((prev, x) => prev.then(() => {
+			// 【修正】基準を output から realOutput に変更
+			const dest = path.join(realOutput, x.path);
+			const mode = x.mode & ~process.umask();
+			const now = new Date();
+
+			// 【修正】「../」などで展開先の外を指すエントリは拒否する（Zip Slip 対策）
+			if (!isInside(realOutput, dest)) {
+				throw new Error(`Refusing to extract outside of the output directory: ${x.path}`);
+			}
+
+			// 【修正】dest に至る途中の階層や dest 自身が既存のシンボリックリンクなら拒否してから、以下の作成・書き込みを行う
+			return checkNoSymlink(realOutput, dest).then(() => {
+				if (x.type === 'directory') {
+					return makeDir(dest)
+						.then(() => fsP.utimes(dest, now, x.mtime));
+				}
+
+				return makeDir(path.dirname(dest))
+					.then(() => {
+						if (x.type === 'link') {
+							// 【修正】ハードリンクのリンク先（アーカイブ内のパス）を、カレントディレクトリ基準ではなく展開先基準で解決し、展開先の中だけに限る
+							const target = path.join(realOutput, x.linkname);
+							return checkLinkTarget(realOutput, target, x).then(() => fsP.link(target, dest));
+						}
+
+						if (x.type === 'symlink' && process.platform === 'win32') {
+							// 【修正】リンク先を、リンクを置くディレクトリ基準で解決し、展開先の中だけに限る
+							const target = path.resolve(path.dirname(dest), x.linkname);
+							return checkLinkTarget(realOutput, target, x).then(() => fsP.link(target, dest));
+						}
+
+						if (x.type === 'symlink') {
+							// 【修正】リンク先を、リンクを置くディレクトリ基準で解決し、絶対パスや「../」で展開先の外を指すものは拒否する
+							const target = path.resolve(path.dirname(dest), x.linkname);
+							if (!isInside(realOutput, target)) {
+								throw outsideLinkError(x);
+							}
+
+							// 【修正】作るリンクの中身は、確かめたリンク先への正規化した相対パスにする
+							// （「a/../b」のような途中の「..」は、a がシンボリックリンクだと文字列上とは別の場所を指すため）
+							return fsP.symlink(path.relative(path.dirname(dest), target) || '.', dest);
+						}
+
+						return fsP.writeFile(dest, x.data, {mode});
+					})
+					.then(() => x.type === 'file' && fsP.utimes(dest, now, x.mtime));
+			});
+		}).then(() => {
+			extracted.push(x);
+		}), Promise.resolve()).then(() => extracted);
+	});
+});
+
+module.exports = (input, output, opts) => {
+	if (typeof input !== 'string' && !Buffer.isBuffer(input)) {
+		return Promise.reject(new TypeError('Input file required'));
+	}
+
+	if (typeof output === 'object') {
+		opts = output;
+		output = null;
+	}
+
+	opts = Object.assign({plugins: [
+		decompressTar(),
+		decompressTarbz2(),
+		decompressTargz(),
+		decompressUnzip()
+	]}, opts);
+
+	const read = typeof input === 'string' ? fsP.readFile(input) : Promise.resolve(input);
+
+	return read.then(buf => extractFile(buf, output, opts));
+};
+```
+
+---
