@@ -1,0 +1,673 @@
+# No.78 CVE-2019-1010091 tinymce（src/core/main/ts/api/html/SaxParser.ts の trimComments と CDATA 処理）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-1010091.json
+- XSS 種別: DOM-base（source・sink は "第2回xssの詳細"）
+- 修正したファイル: SaxParser.ts
+- 注記（親）: エージェントは MARK END の後の確認（元のコードとの差分、変更部分を抜き出した node --check、修正後の処理を再現して html5lib で解析）の後、MARK REVISE を記録して説明ファイルの 2 か所を直した（3 章の 2 つ目の例の修正後の出力の誤記、4 章の確認方法の記述を実際の手順に合わせた）。修正コード本体は直していない。ここに載せた説明は直した後のもの。
+- 注記（親）: 修正コードは TypeScript のため node --check では確認できない。親が @babel/parser（typescript プラグイン）で修正前と修正後のファイルを解析し、どちらも構文エラーがないことを確かめた。記録にある tiny.cloud の URL は元のファイルの先頭のコメントにあるもので、アクセスはしていない。
+
+### 修正コードの説明
+
+#### No.78 CVE-2019-1010091 tinymce SaxParser.ts の修正説明
+
+対象ファイル: `src/core/main/ts/api/html/SaxParser.ts`（prePatch コミット 8b29e00959cf37cbc9642178e686aea688a162ee）
+修正済みファイル: `fix01_SaxParser.ts`
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性（source → sink）
+- source: `SaxParser.parse(html)`（158 行）に渡される HTML の中の `<![CDATA[ ... ]]>` の中身（273 行の正規表現の `matches[2]`）。エディタの初期内容、`setContent` の引数、貼り付けた内容などがここに入る。
+- 伝播経路: 499-500 行 `cdata(trimComments(value))` → DomParser.ts 433-434 行で `#cdata` ノードになる → Serializer.ts 63-65 行 → Writer.ts 128-130 行で `'<![CDATA[' + text + ']]>'` とエスケープなしで文字列化される。
+- sink: SetContent.ts 90 行 `setEditorHtml(editor, args.content)` → 45-46 行 `editor.dom.setHTML(editor.getBody(), html)`（エディタ本体の innerHTML）。
+
+##### 問題点
+1. `trimComments`（59-61 行）は `<!--`・`-->`・`--!>` を **1 回だけ** 置換で取り除く。取り除いた結果として前後の文字がつながり、新しい `-->` や `<!--` ができても再チェックしない（不完全な複数文字サニタイズ、CWE-116）。例: `--<!---->>` は `<!--` と `-->` が消えて `-->` が残る。
+2. HTML 文書では、`<![CDATA[` は本物の CDATA セクションではなく「最初の `>` で閉じる bogus comment」として扱われる。CDATA の中身に `>` が 1 つでもあると、そこでコメントが終わり、後ろの文字列が本物の HTML 要素として解釈される。`trimComments` は `>` を扱わない。
+
+##### どこで、どう防ぐか
+- 場所: source 側の `SaxParser.ts` だけを直す。CDATA の中身が初めて取り出される場所であり、ここで無害化すれば DomParser・Serializer・Writer を通っても危険な文字が残らない。
+- 方法:
+  - `trimComments` を「置換しても変わらなくなるまで繰り返す」形にし、コメント区切り（`<!--`・`-->`・`--!>`）が 1 つも残らないようにする。
+  - CDATA の分岐で、`trimComments` の後に `>` を `&gt;` に置き換え、ブラウザがコメントを途中で閉じられないようにする。
+
+##### この方法を選んだ理由
+- 指摘箇所（60 行の 1 回だけの置換）の弱点を直接直すため、繰り返し置換にした。正規表現そのものは変えないので、取り除く対象は元と同じ。
+- ただし、繰り返し置換だけでは「`>` 単独でコメントが閉じる」問題が残る（`x><img ...>` のような入力は `<!--` も `-->` も含まない）。HTML 文書での `<![CDATA[` の解釈上、コメントを閉じられる文字は `>` だけなので、`>` を無害化すれば中身がどんな文字列でも要素として解釈されなくなる。
+- `>` を削除ではなく `&gt;` に置き換えたのは、内容の情報を失わないようにするため。CDATA（ブラウザ上ではコメント）の中では文字参照は展開されず、`&gt;` はただの文字列として残る。
+- Writer.ts（出力側）でエスケープする方法もあるが、Writer は XHTML 出力などすべての CDATA 出力に使われるため影響が広い。最小限の修正として、入力を解析する SaxParser 側に限定した。
+
+#### 2. 変更箇所ごとの説明
+
+##### 変更 1: `trimComments` を繰り返し置換にする（修正前 59-61 行 → 修正後 59-70 行）
+
+修正前:
+```ts
+const trimComments = function (text) {
+  return text.replace(/<!--|--!?>/g, '');
+};
+```
+
+修正後:
+```ts
+const trimComments = function (text) {
+  // 修正: 1 回だけの置換では、取り除いた結果として前後の文字がつながり、
+  // 新しい "<!--" や "-->" ができてしまう（例: "--<!---->>" → "-->"）。
+  // 置換しても文字列が変わらなくなるまで繰り返し、コメント区切りが一つも残らないようにする。
+  let previous;
+  let result = text;
+  do {
+    previous = result;
+    result = result.replace(/<!--|--!?>/g, '');
+  } while (result !== previous);
+  return result;
+};
+```
+
+各行の役割:
+- `let previous;` … 1 回前の置換結果を入れる変数。
+- `let result = text;` … 現在の文字列。最初は入力そのもの。
+- `do { ... } while (result !== previous);` … 置換の前後で文字列が変わった（＝何か取り除いた）間は繰り返す。変わらなくなった時点で、`<!--`・`-->`・`--!>` は 1 つも含まれていないことが保証される。
+- `previous = result;` … 置換前の文字列を覚える。
+- `result = result.replace(/<!--|--!?>/g, '');` … 元と同じ正規表現で取り除く。
+- `return result;` … 区切りが残っていない文字列を返す。
+
+XSS を防げる理由: 置換のたびに文字列は必ず短くなるので、ループは必ず終わる。終わったときには、取り除いた結果つながってできた区切りも含めて、コメント区切りが 1 つも残らない。そのため、`--<!---->>` のような入力で `-->` を作り直すことはできない。
+
+##### 変更 2: CDATA の中身の `>` を無害化する（修正前 499-500 行 → 修正後 508-512 行）
+
+修正前:
+```ts
+      } else if ((value = matches[2])) { // CDATA
+        cdata(trimComments(value));
+```
+
+修正後:
+```ts
+      } else if ((value = matches[2])) { // CDATA
+        // 修正: HTML 文書では "<![CDATA[" は「最初の ">" で閉じるコメント」として扱われる。
+        // 中身に ">" が残ると、そこでコメントが終わり、後ろの文字列が HTML 要素として解釈される。
+        // そのため、コメント区切りを取り除いた後に ">" を "&gt;" に置き換えて、コメントを途中で閉じられないようにする。
+        cdata(trimComments(value).replace(/>/g, '&gt;'));
+```
+
+各行の役割:
+- `trimComments(value)` … 変更 1 の関数で、コメント区切りを繰り返し取り除く。
+- `.replace(/>/g, '&gt;')` … 残った `>` をすべて `&gt;` に置き換える。
+- `cdata(...)` … 無害化した文字列を DomParser に渡す（以降の処理は元のまま）。
+
+XSS を防げる理由: Writer.ts の出力は `<![CDATA[` ＋ 中身 ＋ `]]>` になる。中身に `>` が 1 つもないため、ブラウザの HTML パーサは最後の `]]>` の `>` まで bogus comment として読み続ける。中身の `<img ...` などはすべてコメントの文字列になり、要素や属性として解釈されないので、イベントハンドラも実行されない。順番を「コメント区切りの除去 → `>` の置換」にしたのは、先に `>` を置き換えると `-->` が `--&gt;` になり、除去の対象から外れてしまうためである（どちらの順でも安全ではあるが、元の `trimComments` の動作をそのまま残すためにこの順にした）。
+
+#### 3. 修正の結果
+
+##### 攻撃例の入力の扱い
+- `<![CDATA[x><img src=x onerror=...>]]>` の場合
+  - 修正前: 出力 `<![CDATA[x><img src=x onerror=...>]]>` → ブラウザでは `[CDATA[x` というコメントの後ろに onerror 付きの img 要素ができ、スクリプトが実行される。
+  - 修正後: 出力 `<![CDATA[x&gt;<img src=x onerror=...&gt;]]>` → 全体が 1 つのコメント（`[CDATA[x&gt;<img src=x onerror=...&gt;]]`）になり、img 要素はできない。
+- `<![CDATA[--<!---->><img src=x onerror=...>]]>` の場合
+  - 修正前: `trimComments` が `<!--` と `-->` を 1 回だけ取り除き、`-->` が作り直される → `<![CDATA[--><img ...>]]>` となり、img 要素ができる。
+  - 修正後: 1 回目の除去で `-->` ＋ `<img ...` になり、2 回目の除去でその `-->` も取り除かれて `<img ...` だけが残る。さらに `>` が `&gt;` になる → 出力 `<![CDATA[<img src=x onerror=...&gt;]]>` は全体が 1 つのコメントになる。
+
+##### 正常な入力での動作への影響
+- 変わらない点
+  - CDATA を含まない HTML（通常の本文、要素、属性、コメント、script・style の中身）の解析結果は元と同じ。変更したのは CDATA の分岐と、その分岐だけで使われる `trimComments` だけである。
+  - script・style の中の `// <![CDATA[ ... // ]]>` は、454-478 行の特別な要素の処理で生のテキストとして扱われるため、この修正の影響を受けない。
+  - `>` も コメント区切りも含まない CDATA（例: `<![CDATA[safe text]]>`）は元と同じ出力になる。
+- 変わる点
+  - CDATA の中身にある `>` は `&gt;` という文字列になる。HTML 文書では CDATA はもともとコメントとして扱われ、画面に表示されないため、見た目の変化はない。ただし `getContent` で取り出した内容では `>` が `&gt;` に変わる。
+  - 区切りを組み合わせた中身（例: `--<!---->>`）は、元より多くの文字が取り除かれる。
+
+#### 4. 注意点
+- 直したのは SaxParser.ts の CDATA の処理だけで、Writer.ts の `cdata` は引き続き中身をエスケープせずに出力する。SaxParser を通らずに `#cdata` ノードができる経路は、この修正では守られない。例として、DomSerializerFilters.ts 139-149 行は、取得時（getContent）に `[CDATA[` で始まるコメントを `#cdata` ノードに変換しており、コメントの中身には `>` が入りうる。この経路はエディタ内での実行には直接つながらないが、取得した HTML をそのまま別のページに表示する場合は危険が残る可能性がある（未検証・未修正）。
+- SVG・MathML などの外部コンテンツ内では、`<![CDATA[` は本物の CDATA セクションとして扱われる。その場合は `&gt;` が展開されず、文字どおり「&gt;」と表示される（ただし、この版の標準スキーマでそのような要素が使われることは少ない）。
+- XSS 以外の問題（属性の URL 検査など）は、この修正の対象外である。
+- 修正の確認方法: 修正後の `trimComments`（59-70 行をそのまま抜き出したもの）と 512 行の置換、Writer.cdata の出力形式を Node.js で再現し、その出力を HTML5 パーサ（html5lib）で解析した。攻撃例を含む 5 つの入力すべてで、CDATA 全体が 1 つのコメントになり、要素は生成されなかった。TypeScript コンパイラが手元にないため、ファイル全体の型チェック、TinyMCE 本体のビルド、テストは実行していない（変更部分は JavaScript として構文エラーがないことだけ確認した）。
+
+### 修正したコード: SaxParser.ts
+
+```typescript
+/**
+ * Copyright (c) Tiny Technologies, Inc. All rights reserved.
+ * Licensed under the LGPL or a commercial license.
+ * For LGPL see License.txt in the project root for license information.
+ * For commercial licenses see https://www.tiny.cloud/
+ */
+
+import Tools from '../util/Tools';
+import Entities from './Entities';
+import Schema from './Schema';
+
+declare const unescape: any;
+
+/**
+ * This class parses HTML code using pure JavaScript and executes various events for each item it finds. It will
+ * always execute the events in the right order for tag soup code like <b><p></b></p>. It will also remove elements
+ * and attributes that doesn't fit the schema if the validate setting is enabled.
+ *
+ * @example
+ * var parser = new tinymce.html.SaxParser({
+ *     validate: true,
+ *
+ *     comment: function(text) {
+ *         console.log('Comment:', text);
+ *     },
+ *
+ *     cdata: function(text) {
+ *         console.log('CDATA:', text);
+ *     },
+ *
+ *     text: function(text, raw) {
+ *         console.log('Text:', text, 'Raw:', raw);
+ *     },
+ *
+ *     start: function(name, attrs, empty) {
+ *         console.log('Start:', name, attrs, empty);
+ *     },
+ *
+ *     end: function(name) {
+ *         console.log('End:', name);
+ *     },
+ *
+ *     pi: function(name, text) {
+ *         console.log('PI:', name, text);
+ *     },
+ *
+ *     doctype: function(text) {
+ *         console.log('DocType:', text);
+ *     }
+ * }, schema);
+ * @class tinymce.html.SaxParser
+ * @version 3.4
+ */
+
+const isValidPrefixAttrName = function (name) {
+  return name.indexOf('data-') === 0 || name.indexOf('aria-') === 0;
+};
+
+const trimComments = function (text) {
+  // 修正: 1 回だけの置換では、取り除いた結果として前後の文字がつながり、
+  // 新しい "<!--" や "-->" ができてしまう（例: "--<!---->>" → "-->"）。
+  // 置換しても文字列が変わらなくなるまで繰り返し、コメント区切りが一つも残らないようにする。
+  let previous;
+  let result = text;
+  do {
+    previous = result;
+    result = result.replace(/<!--|--!?>/g, '');
+  } while (result !== previous);
+  return result;
+};
+
+const isInvalidUri = (settings, uri: string) => {
+  if (settings.allow_html_data_urls) {
+    return false;
+  } else if (/^data:image\//i.test(uri)) {
+    return settings.allow_svg_data_urls === false && /^data:image\/svg\+xml/i.test(uri);
+  } else {
+    return /^data:/i.test(uri);
+  }
+};
+
+/**
+ * Returns the index of the end tag for a specific start tag. This can be
+ * used to skip all children of a parent element from being processed.
+ *
+ * @private
+ * @method findEndTag
+ * @param {tinymce.html.Schema} schema Schema instance to use to match short ended elements.
+ * @param {String} html HTML string to find the end tag in.
+ * @param {Number} startIndex Indext to start searching at should be after the start tag.
+ * @return {Number} Index of the end tag.
+ */
+const findEndTagIndex = function (schema, html, startIndex) {
+  let count = 1, index, matches, tokenRegExp, shortEndedElements;
+
+  shortEndedElements = schema.getShortEndedElements();
+  tokenRegExp = /<([!?\/])?([A-Za-z0-9\-_\:\.]+)((?:\s+[^"\'>]+(?:(?:"[^"]*")|(?:\'[^\']*\')|[^>]*))*|\/|\s+)>/g;
+  tokenRegExp.lastIndex = index = startIndex;
+
+  while ((matches = tokenRegExp.exec(html))) {
+    index = tokenRegExp.lastIndex;
+
+    if (matches[1] === '/') { // End element
+      count--;
+    } else if (!matches[1]) { // Start element
+      if (matches[2] in shortEndedElements) {
+        continue;
+      }
+
+      count++;
+    }
+
+    if (count === 0) {
+      break;
+    }
+  }
+
+  return index;
+};
+
+const checkBogusAttribute = (regExp: RegExp, attrString: string) => {
+  const matches = regExp.exec(attrString);
+
+  if (matches) {
+    const name = matches[1];
+    const value = matches[2];
+
+    return typeof name === 'string' && name.toLowerCase() === 'data-mce-bogus' ? value : null;
+  } else {
+    return null;
+  }
+};
+
+/**
+ * Constructs a new SaxParser instance.
+ *
+ * @constructor
+ * @method SaxParser
+ * @param {Object} settings Name/value collection of settings. comment, cdata, text, start and end are callbacks.
+ * @param {tinymce.html.Schema} schema HTML Schema class to use when parsing.
+ */
+export function SaxParser(settings, schema = Schema()) {
+  const noop = function () { };
+
+  settings = settings || {};
+
+  if (settings.fix_self_closing !== false) {
+    settings.fix_self_closing = true;
+  }
+
+  const comment = settings.comment ? settings.comment : noop;
+  const cdata = settings.cdata ? settings.cdata : noop;
+  const text = settings.text ? settings.text : noop;
+  const start = settings.start ? settings.start : noop;
+  const end = settings.end ? settings.end : noop;
+  const pi = settings.pi ? settings.pi : noop;
+  const doctype = settings.doctype ? settings.doctype : noop;
+
+  /**
+   * Parses the specified HTML string and executes the callbacks for each item it finds.
+   *
+   * @example
+   * SaxParser({...}).parse('<b>text</b>');
+   * @method parse
+   * @param {String} html Html string to sax parse.
+   */
+  const parse = (html: string) => {
+    let matches, index = 0, value, endRegExp;
+    const stack = [];
+    let attrList, i, textData, name;
+    let isInternalElement, removeInternalElements, shortEndedElements, fillAttrsMap, isShortEnded;
+    let validate, elementRule, isValidElement, attr, attribsValue, validAttributesMap, validAttributePatterns;
+    let attributesRequired, attributesDefault, attributesForced, processHtml;
+    let anyAttributesRequired, selfClosing, tokenRegExp, attrRegExp, specialElements, attrValue, idCount = 0;
+    const decode = Entities.decode;
+    let fixSelfClosing;
+    const filteredUrlAttrs = Tools.makeMap('src,href,data,background,formaction,poster,xlink:href');
+    const scriptUriRegExp = /((java|vb)script|mhtml):/i;
+
+    const processEndTag = function (name) {
+      let pos, i;
+
+      // Find position of parent of the same type
+      pos = stack.length;
+      while (pos--) {
+        if (stack[pos].name === name) {
+          break;
+        }
+      }
+
+      // Found parent
+      if (pos >= 0) {
+        // Close all the open elements
+        for (i = stack.length - 1; i >= pos; i--) {
+          name = stack[i];
+
+          if (name.valid) {
+            end(name.name);
+          }
+        }
+
+        // Remove the open elements from the stack
+        stack.length = pos;
+      }
+    };
+
+    const parseAttribute = function (match, name, value, val2, val3) {
+      let attrRule, i;
+      const trimRegExp = /[\s\u0000-\u001F]+/g;
+
+      name = name.toLowerCase();
+      value = name in fillAttrsMap ? name : decode(value || val2 || val3 || ''); // Handle boolean attribute than value attribute
+
+      // Validate name and value pass through all data- attributes
+      if (validate && !isInternalElement && isValidPrefixAttrName(name) === false) {
+        attrRule = validAttributesMap[name];
+
+        // Find rule by pattern matching
+        if (!attrRule && validAttributePatterns) {
+          i = validAttributePatterns.length;
+          while (i--) {
+            attrRule = validAttributePatterns[i];
+            if (attrRule.pattern.test(name)) {
+              break;
+            }
+          }
+
+          // No rule matched
+          if (i === -1) {
+            attrRule = null;
+          }
+        }
+
+        // No attribute rule found
+        if (!attrRule) {
+          return;
+        }
+
+        // Validate value
+        if (attrRule.validValues && !(value in attrRule.validValues)) {
+          return;
+        }
+      }
+
+      // Block any javascript: urls or non image data uris
+      if (filteredUrlAttrs[name] && !settings.allow_script_urls) {
+        let uri = value.replace(trimRegExp, '');
+
+        try {
+          // Might throw malformed URI sequence
+          uri = decodeURIComponent(uri);
+        } catch (ex) {
+          // Fallback to non UTF-8 decoder
+          uri = unescape(uri);
+        }
+
+        if (scriptUriRegExp.test(uri)) {
+          return;
+        }
+
+        if (isInvalidUri(settings, uri)) {
+          return;
+        }
+      }
+
+      // Block data or event attributes on elements marked as internal
+      if (isInternalElement && (name in filteredUrlAttrs || name.indexOf('on') === 0)) {
+        return;
+      }
+
+      // Add attribute to list and map
+      attrList.map[name] = value;
+      attrList.push({
+        name,
+        value
+      });
+    };
+
+    // Precompile RegExps and map objects
+    tokenRegExp = new RegExp('<(?:' +
+      '(?:!--([\\w\\W]*?)--!?>)|' + // Comment
+      '(?:!\\[CDATA\\[([\\w\\W]*?)\\]\\]>)|' + // CDATA
+      '(?:!DOCTYPE([\\w\\W]*?)>)|' + // DOCTYPE
+      '(?:\\?([^\\s\\/<>]+) ?([\\w\\W]*?)[?/]>)|' + // PI
+      '(?:\\/([A-Za-z][A-Za-z0-9\\-_\\:\\.]*)>)|' + // End element
+      '(?:([A-Za-z][A-Za-z0-9\\-_\\:\\.]*)((?:\\s+[^"\'>]+(?:(?:"[^"]*")|(?:\'[^\']*\')|[^>]*))*|\\/|\\s+)>)' + // Start element
+      ')', 'g');
+
+    attrRegExp = /([\w:\-]+)(?:\s*=\s*(?:(?:\"((?:[^\"])*)\")|(?:\'((?:[^\'])*)\')|([^>\s]+)))?/g;
+
+    // Setup lookup tables for empty elements and boolean attributes
+    shortEndedElements = schema.getShortEndedElements();
+    selfClosing = settings.self_closing_elements || schema.getSelfClosingElements();
+    fillAttrsMap = schema.getBoolAttrs();
+    validate = settings.validate;
+    removeInternalElements = settings.remove_internals;
+    fixSelfClosing = settings.fix_self_closing;
+    specialElements = schema.getSpecialElements();
+    processHtml = html + '>';
+
+    while ((matches = tokenRegExp.exec(processHtml))) { // Adds and extra '>' to keep regexps from doing catastrofic backtracking on malformed html
+      // Text
+      if (index < matches.index) {
+        text(decode(html.substr(index, matches.index - index)));
+      }
+
+      if ((value = matches[6])) { // End element
+        value = value.toLowerCase();
+
+        // IE will add a ":" in front of elements it doesn't understand like custom elements or HTML5 elements
+        if (value.charAt(0) === ':') {
+          value = value.substr(1);
+        }
+
+        processEndTag(value);
+      } else if ((value = matches[7])) { // Start element
+        // Did we consume the extra character then treat it as text
+        // This handles the case with html like this: "text a<b text"
+        if (matches.index + matches[0].length > html.length) {
+          text(decode(html.substr(matches.index)));
+          index = matches.index + matches[0].length;
+          continue;
+        }
+
+        value = value.toLowerCase();
+
+        // IE will add a ":" in front of elements it doesn't understand like custom elements or HTML5 elements
+        if (value.charAt(0) === ':') {
+          value = value.substr(1);
+        }
+
+        isShortEnded = value in shortEndedElements;
+
+        // Is self closing tag for example an <li> after an open <li>
+        if (fixSelfClosing && selfClosing[value] && stack.length > 0 && stack[stack.length - 1].name === value) {
+          processEndTag(value);
+        }
+
+        // Always invalidate element if it's marked as bogus
+        const bogusValue = checkBogusAttribute(attrRegExp, matches[8]);
+        if (bogusValue !== null) {
+          if (bogusValue === 'all') {
+            index = findEndTagIndex(schema, html, tokenRegExp.lastIndex);
+            tokenRegExp.lastIndex = index;
+            continue;
+          }
+
+          isValidElement = false;
+        }
+
+        // Validate element
+        if (!validate || (elementRule = schema.getElementRule(value))) {
+          isValidElement = true;
+
+          // Grab attributes map and patters when validation is enabled
+          if (validate) {
+            validAttributesMap = elementRule.attributes;
+            validAttributePatterns = elementRule.attributePatterns;
+          }
+
+          // Parse attributes
+          if ((attribsValue = matches[8])) {
+            isInternalElement = attribsValue.indexOf('data-mce-type') !== -1; // Check if the element is an internal element
+
+            // If the element has internal attributes then remove it if we are told to do so
+            if (isInternalElement && removeInternalElements) {
+              isValidElement = false;
+            }
+
+            attrList = [];
+            attrList.map = {};
+
+            attribsValue.replace(attrRegExp, parseAttribute);
+          } else {
+            attrList = [];
+            attrList.map = {};
+          }
+
+          // Process attributes if validation is enabled
+          if (validate && !isInternalElement) {
+            attributesRequired = elementRule.attributesRequired;
+            attributesDefault = elementRule.attributesDefault;
+            attributesForced = elementRule.attributesForced;
+            anyAttributesRequired = elementRule.removeEmptyAttrs;
+
+            // Check if any attribute exists
+            if (anyAttributesRequired && !attrList.length) {
+              isValidElement = false;
+            }
+
+            // Handle forced attributes
+            if (attributesForced) {
+              i = attributesForced.length;
+              while (i--) {
+                attr = attributesForced[i];
+                name = attr.name;
+                attrValue = attr.value;
+
+                if (attrValue === '{$uid}') {
+                  attrValue = 'mce_' + idCount++;
+                }
+
+                attrList.map[name] = attrValue;
+                attrList.push({ name, value: attrValue });
+              }
+            }
+
+            // Handle default attributes
+            if (attributesDefault) {
+              i = attributesDefault.length;
+              while (i--) {
+                attr = attributesDefault[i];
+                name = attr.name;
+
+                if (!(name in attrList.map)) {
+                  attrValue = attr.value;
+
+                  if (attrValue === '{$uid}') {
+                    attrValue = 'mce_' + idCount++;
+                  }
+
+                  attrList.map[name] = attrValue;
+                  attrList.push({ name, value: attrValue });
+                }
+              }
+            }
+
+            // Handle required attributes
+            if (attributesRequired) {
+              i = attributesRequired.length;
+              while (i--) {
+                if (attributesRequired[i] in attrList.map) {
+                  break;
+                }
+              }
+
+              // None of the required attributes where found
+              if (i === -1) {
+                isValidElement = false;
+              }
+            }
+
+            // Invalidate element if it's marked as bogus
+            if ((attr = attrList.map['data-mce-bogus'])) {
+              if (attr === 'all') {
+                index = findEndTagIndex(schema, html, tokenRegExp.lastIndex);
+                tokenRegExp.lastIndex = index;
+                continue;
+              }
+
+              isValidElement = false;
+            }
+          }
+
+          if (isValidElement) {
+            start(value, attrList, isShortEnded);
+          }
+        } else {
+          isValidElement = false;
+        }
+
+        // Treat script, noscript and style a bit different since they may include code that looks like elements
+        if ((endRegExp = specialElements[value])) {
+          endRegExp.lastIndex = index = matches.index + matches[0].length;
+
+          if ((matches = endRegExp.exec(html))) {
+            if (isValidElement) {
+              textData = html.substr(index, matches.index - index);
+            }
+
+            index = matches.index + matches[0].length;
+          } else {
+            textData = html.substr(index);
+            index = html.length;
+          }
+
+          if (isValidElement) {
+            if (textData.length > 0) {
+              text(textData, true);
+            }
+
+            end(value);
+          }
+
+          tokenRegExp.lastIndex = index;
+          continue;
+        }
+
+        // Push value on to stack
+        if (!isShortEnded) {
+          if (!attribsValue || attribsValue.indexOf('/') !== attribsValue.length - 1) {
+            stack.push({ name: value, valid: isValidElement });
+          } else if (isValidElement) {
+            end(value);
+          }
+        }
+      } else if ((value = matches[1])) { // Comment
+        // Padd comment value to avoid browsers from parsing invalid comments as HTML
+        if (value.charAt(0) === '>') {
+          value = ' ' + value;
+        }
+
+        if (!settings.allow_conditional_comments && value.substr(0, 3).toLowerCase() === '[if') {
+          value = ' ' + value;
+        }
+
+        comment(value);
+      } else if ((value = matches[2])) { // CDATA
+        // 修正: HTML 文書では "<![CDATA[" は「最初の ">" で閉じるコメント」として扱われる。
+        // 中身に ">" が残ると、そこでコメントが終わり、後ろの文字列が HTML 要素として解釈される。
+        // そのため、コメント区切りを取り除いた後に ">" を "&gt;" に置き換えて、コメントを途中で閉じられないようにする。
+        cdata(trimComments(value).replace(/>/g, '&gt;'));
+      } else if ((value = matches[3])) { // DOCTYPE
+        doctype(value);
+      } else if ((value = matches[4])) { // PI
+        pi(value, matches[5]);
+      }
+
+      index = matches.index + matches[0].length;
+    }
+
+    // Text
+    if (index < html.length) {
+      text(decode(html.substr(index)));
+    }
+
+    // Close any open elements
+    for (i = stack.length - 1; i >= 0; i--) {
+      value = stack[i];
+
+      if (value.valid) {
+        end(value.name);
+      }
+    }
+  };
+
+  return {
+    parse
+  };
+}
+
+export namespace SaxParser {
+  export const findEndTag = findEndTagIndex;
+}
+
+export default SaxParser;
+```
