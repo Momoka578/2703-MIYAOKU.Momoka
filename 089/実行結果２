@@ -1,0 +1,17 @@
+### No.89 CVE-2019-10765 ioBroker.admin（npm: iobroker.admin）lib/web.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10765.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（パストラバーサルによる任意ファイル読み出し・CWE-22 Path Traversal / CWE-73 External Control of File Name or Path）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 対象: ioBroker/ioBroker.admin prePatch 9872f452fce58031e8e623d37b7d396386baa9b7 の lib/web.js、ログファイル配信ルート GET /log/*（342〜376 行）。
+  - 343〜346 行: req.url を '/' で分割し、2 番目の要素を transport、それ以降を join('/') した文字列をそのまま filename にしている。req.url は Express/Node の http では「..」が正規化されないため、URL パス中の「..」セグメントが filename にそのまま入る。
+  - 350〜357 行: transport が設定 config.log.transport のキー（既定構成では "file1"、type: 'file'）と一致すれば、ログ設定のディレクトリと filename を path.join で連結するだけで、結果がログディレクトリの内側にあるかどうかの検査（startsWith 等による包含チェック）がない。path.join は「..」を解決するので、ログディレクトリより上の任意のパスになる。
+  - 359〜361 行: 相対パスの場合は path.normalize(__dirname + '/../../../') + filename と文字列連結するだけで、ここでも「..」は残る。
+  - 363 行 fs.existsSync(filename) → 364 行 fs.lstatSync → 368 行 decorateLogFile(filename)（104 行 fs.readFileSync）でファイル内容を HTML に埋め込んでレスポンスに返す（2MB 超は 366 行 res.sendFile）。
+  - 攻撃例: 「..」を正規化しない HTTP クライアント（例: curl --path-as-is）で GET /log/file1/../../../../../../etc/passwd のように送ると、ログディレクトリ外の /etc/passwd や ioBroker のデータディレクトリ（iobroker-data/objects.json などユーザーのパスワードハッシュや各アダプタの設定・認証情報を含むファイル）を読み出せる。2MB 以下のファイルは fs.readFileSync で読まれるため send モジュールの「..」拒否（403）も効かない。
+  - 認証: settings.auth が false の場合（admin の設定で認証を無効にしている場合）はこのルートの前に認証ミドルウェアが入らないため、ネットワークから到達できる誰でも認証なしでサーバー上の任意ファイルを読める。auth が true でも、ログ閲覧しか想定されていないログイン済みユーザーがログディレクトリ外のファイルを読める。
+  - XSS ではない（主たる脆弱性はファイルパスの外部制御）。補足: 375 行の 404 応答 'File ' + filename + ' not found' はパスを HTML として反射するが、filename は req.url 由来で percent-decode されず、ブラウザは URL パス中の < > " をエンコードして送るため、通常のブラウザからの反射型 XSS としての成立は難しいと判断し、判定の主対象にはしない。また decorateLogFile はログ本文をエスケープせずに HTML に埋め込む（105 行）ので、ログに攻撃者の文字列が記録されると表示時に HTML として解釈されうる点も付随的な問題として記す。
+  - 修正案: ログディレクトリ logDir を path.resolve で絶対化し、filename = path.resolve(logDir, 要求されたファイル名) としたうえで filename が logDir + path.sep で始まらない場合は 404/403 を返す。あわせて要求ファイル名に「..」やパス区切りを含めない（path.basename のみ許可）ことも有効。404 応答のファイル名は HTML エスケープするか text/plain で返す。
+- 使用トークン量（判定）: 新規 14,110（入力 8 ／ キャッシュ作成 9,739 ／ 出力〔推定〕 4,363）、キャッシュ読込 78,169、総処理 92,279、リクエスト 4 回（出力の記録値 4,255）
+
+---
