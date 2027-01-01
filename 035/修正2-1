@@ -1,0 +1,298 @@
+## No.35 CVE-2017-16026 request 2.67.1（lib/multipart.js, request.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16026.json
+- 判定（第2回）: 脆弱性あり（数値の body による Buffer の過大割り当て・未初期化メモリの送信。資源の制限なしの割り当て CWE-770、関連して未初期化メモリの露出 CWE-201/CWE-908。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、数値の body による Buffer の過大な割り当て・未初期化メモリの送信（CWE-770 / CWE-201 / CWE-908）。
+- 修正したファイル: multipart.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 53,659（入力 16 ／ キャッシュ作成 26,926 ／ 出力〔推定〕 26,717）、キャッシュ読込 220,825、総処理 274,484、リクエスト 8 回（出力の記録値 26,992）
+  - うちコード（取得・読解を含む）: 新規 34,981（入力 12 ／ キャッシュ作成 16,252 ／ 出力〔推定〕 18,717）、キャッシュ読込 139,055、総処理 174,036、リクエスト 6 回（出力の記録値 19,238）
+  - うち説明: 新規 18,678（入力 4 ／ キャッシュ作成 10,674 ／ 出力〔推定〕 8,000）、キャッシュ読込 81,770、総処理 100,448、リクエスト 2 回（出力の記録値 7,754）
+
+### 修正コードの説明
+
+#### No.35 CVE-2017-16026 request 2.67.1（lib/multipart.js）の修正の説明
+
+修正ファイル: `fix01_multipart.js`（元: `lib/multipart.js`、コミット 85f8235）。`request.js` は変更していない。
+
+#### 1. 修正の方針
+
+- 直す脆弱性: multipart の各パートの `body` に数値が入ると、`lib/multipart.js` の `add()`（元の 70-72 行）で `new Buffer(数値)` が呼ばれ、内容のコピーではなく「その長さの領域の確保」になる問題。
+  - 巨大な数値（例: 1000000000）では、その大きさのメモリが確保され、メモリを使い切る・極端に遅くなる（資源の制限なしの割り当て、CWE-770）。
+  - 古い Node（8 未満。package.json の engines は node>=0.8.0）では確保された領域が初期化されないため、プロセスのメモリの残り（他のリクエストのデータや秘密情報など）がそのままリクエスト本文として相手サーバーへ送られる（CWE-201 / CWE-908）。
+- 防ぐ場所: 値が `new Buffer()` に渡される唯一の場所である `build()` の中の `add()`。プリアンブル・境界文字列・各パートの body はすべて `add()` を通るので、ここで検査すれば漏れがない。
+- 防ぎ方:
+  1. 数値は `String(part)` で 10 進の文字列にしてから扱う。`new Buffer()` に数値が渡ることがなくなる。
+  2. 非 chunked のとき、`new Buffer()` に渡すのは「中身をコピーする型」（文字列・Buffer・配列・型付き配列）だけにする（許可リスト方式）。それ以外の値（`{ "length": 1000000000 }` のような length を持つオブジェクト、`null`、`true` など）は `new Buffer()` に渡さない。
+  3. 許可していない型があった場合は、組み立てた本文を捨て、要求を `abort()` で中止してから `'error'` を通知する。要求は送信されない。
+- この方法を選んだ理由:
+  - 数値を拒否せず文字列にするのは、元のコードでは数値の body が意味のある内容（数字の文字列）になったことがなく、この動作に頼る正しい使い方がないため。数字を送りたいという利用者の意図にも合い、文字列の長さは最大でも二十数バイトなので、確保の大きさは問題にならない。
+  - 数値だけを除く方式（拒否リスト）にしなかったのは、`new Buffer()` は length を持つオブジェクト（JSON の `{"length": 1000000000}` など）でも、その長さの領域を確保するためである。外部入力の JSON から作れるため、数値と同じくメモリを使い切らせる攻撃に使える。中身をコピーする型だけを許せば、確保の大きさは入力の実際のデータ量に比例する。
+  - `Buffer.from()` を使わないのは、engines が node>=0.8.0 で、`Buffer.from()` は古い Node には無い（Node 4.0〜4.4 では `Uint8Array.from()` が継承されて別の動作になる）ため。型を検査してから `new Buffer()` を使えば、すべての対象バージョンで同じ動作になる。
+  - エラーの通知は、このモジュールの既存の書き方（`self.request.emit('error', ...)`）に合わせた。`emit` だけでは処理が続くので、先に `abort()` で `_aborted` を立て、request.js の送信開始（`defer` の中の `if (self._aborted) return`）で止まるようにした。
+
+#### 2. 変更箇所ごとの説明
+
+##### 変更 1: lib/multipart.js 5-7 行（元: 5 行の後に追加）
+
+修正前:
+
+```js
+var uuid = require('node-uuid')
+  , CombinedStream = require('combined-stream')
+  , isstream = require('isstream')
+```
+
+修正後:
+
+```js
+var uuid = require('node-uuid')
+  , CombinedStream = require('combined-stream')
+  , isstream = require('isstream')
+  // 【修正】型付き配列（Uint8Array など）かどうかの判定に使う（request.js でも使っている依存モジュール）
+  , isTypedArray = require('is-typedarray').strict
+```
+
+- 7 行: 型付き配列を判定する `is-typedarray` を読み込む。request.js の 19 行でも同じ形（`require('is-typedarray').strict`）で使っている依存モジュールなので、新しい依存は増えない。
+- 型付き配列（`new Buffer(Uint8Array)` は中身をコピーする）を、これまでどおり body として使えるようにするために使う。
+
+##### 変更 2: lib/multipart.js 71-72 行（元: 68 行の後に追加）
+
+修正後:
+
+```js
+  // 【修正】new Buffer() に渡せない型の body があったかどうか
+  var invalidBody = false
+```
+
+- 72 行: 不正な型の body を見つけたかどうかを記録する変数。`add()` の中で立て、組み立ての最後（116 行）で見る。
+
+##### 変更 3: lib/multipart.js 74-92 行（元: 70-72 行の add()）
+
+修正前:
+
+```js
+  function add (part) {
+    return chunked ? body.append(part) : body.push(new Buffer(part))
+  }
+```
+
+修正後:
+
+```js
+  function add (part) {
+    // 【修正】数値は 10 進の文字列にしてから扱う。
+    //   ...
+    if (typeof part === 'number') {
+      part = String(part)
+    }
+    if (chunked) {
+      return body.append(part)
+    }
+    // 【修正】new Buffer() には、中身をコピーする型（文字列・Buffer・配列・型付き配列）だけを渡す。
+    //   ...
+    if (typeof part !== 'string' && !Buffer.isBuffer(part) &&
+        !Array.isArray(part) && !isTypedArray(part)) {
+      invalidBody = true
+      return
+    }
+    return body.push(new Buffer(part))
+  }
+```
+
+- 78-80 行: `part` が数値（`typeof part === 'number'`。NaN・Infinity・負の数・小数も含む）なら、`String(part)` で 10 進の文字列（例: `1000000000` → `"1000000000"`）に置き換える。これ以降、数値が `new Buffer()` に渡ることはないので、「数値の大きさの領域の確保」が起きない。chunked のときも同じ変換をするので、数値がそのままストリームに書かれることもない。
+- 81-83 行: chunked のときは元のとおり `CombinedStream` に追加する（`new Buffer()` は使わない）。
+- 86-90 行: 非 chunked のとき、文字列・Buffer・配列（`Array.isArray`）・型付き配列（`isTypedArray`）のどれでもない値は `new Buffer()` に渡さず、`invalidBody` を立てて何も追加せずに戻る。これらの 4 つの型は `new Buffer()` で中身がコピーされるだけなので、確保の大きさは実際のデータ量と同じになる。length を持つ任意のオブジェクト（`{ length: 1000000000 }`）のように「length の値で領域を確保する」値はここで止まる。
+- 91 行: 許可した型だけが元のとおり `new Buffer(part)` でコピーされ、本文の配列に追加される。文字列・Buffer の扱いは元と同じ。
+
+##### 変更 4: lib/multipart.js 115-120 行（元: 93 行と 95 行の間に追加）
+
+修正後:
+
+```js
+  // 【修正】不正な body があった場合は、組み立てた本文を捨て、要求を中止して（送信させずに）エラーを通知する
+  if (invalidBody) {
+    self.request.abort()
+    self.request.emit('error', new Error('Invalid type of body attribute in multipart.'))
+    return null
+  }
+```
+
+- 117 行: `abort()` で要求を中止する。この時点ではまだ接続していないので、`_aborted` が立ち、request.js の送信開始の処理（`defer` の中の `if (self._aborted) return`）で送信されずに終わる。`emit` より前に行うので、`'error'` の受け手がおらず `emit` が例外を投げた場合でも、送信は起きない。
+- 118 行: `'error'` イベントでエラーを通知する。コールバック付きで呼ばれていれば、request.js 201 行で登録された受け手により、コールバックに `err` が渡される。受け手がいなければ、元の他の引数エラー（`options.uri is a required argument` など）と同じく例外になる。
+- 119 行: 組み立て途中の本文を捨てて `null` を返す。request.js の `Request.prototype.multipart()`（1147-1148 行）で `self.body` が `null` になり、455 行の `if (self.body)` で Content-Length の計算も行われない（空の配列を返すと、長さ 0 として別の `Argument error, options.body.` が出てしまうため `null` にした）。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+
+| 入力 | 修正前 | 修正後 |
+| --- | --- | --- |
+| `multipart: [{ body: 1000000000 }]`（巨大な数値） | `new Buffer(1000000000)` で約 1GB を確保。メモリを使い切る・極端に遅くなる（DoS）。確保できれば Content-Length 約 1GB で送信 | `"1000000000"` の 10 バイトの文字列として送られる。巨大な確保は起きない |
+| `multipart: [{ body: 4096 }]`（小さめの数値、Node 8 未満） | 4096 バイトの未初期化メモリ（プロセスのメモリの残り）が本文として外部サーバーへ送られる | `"4096"` の 4 バイトの文字列として送られる。未初期化メモリは送られない |
+| `multipart: [{ body: { "length": 1000000000 } }]`（length を持つオブジェクト。JSON から作れる） | Node のバージョンによっては、length の大きさの領域を確保する（DoS） | `new Buffer()` に渡されず、要求は中止され、`Invalid type of body attribute in multipart.` のエラーになる（コールバックがあれば `err` として渡される）。何も送信されない |
+| `multipart: { chunked: true, data: [{ body: 1000000000 }] }`（chunked 指定） | 数値がそのままストリームに書かれ、書き込みで型のエラーになる | `"1000000000"` の文字列として送られる |
+
+##### 正常な入力での動作への影響
+
+- 変わらない点:
+  - body が文字列・Buffer のとき: 元と同じく `new Buffer()` でコピーされ、送られる内容・Content-Length は同じ。
+  - body がストリームのとき: 元と同じく chunked になり、`CombinedStream` で送られる。
+  - body が配列・型付き配列のとき（非 chunked）: 元と同じく中身がコピーされる。
+  - プリアンブル・境界・preambleCRLF / postambleCRLF の文字列は、すべて文字列なので元と同じ。
+- 変わる点:
+  - body が数値のとき: 元は「その長さの（ゼロまたは未初期化の）バイト列」だったが、修正後は数字の文字列になる。元の動作に意味のある使い方はないので、正しい使い方への影響はない。
+  - body が `null`・真偽値・その他のオブジェクトのとき: 元は `new Buffer()` が型のエラーを投げる（`request()` の呼び出しから例外になる）ものが多かったが、修正後は要求を中止して `'error'` で通知する（コールバックがあれば `err` で受け取れる。無ければ元と同じく例外になる）。
+  - body が `undefined` のとき: 元は `Body attribute missing in multipart.` の `'error'` の後に `new Buffer(undefined)` が例外を投げていた。修正後は、その後に要求を中止し、2 つ目の `'error'` を出す（コールバックは二重に呼ばれない仕組みが request.js 192-200 行にあるので、コールバックには最初のエラーだけが渡される）。
+  - 不正な型のとき、`'error'` の前に `'abort'` イベントが出る。
+
+#### 4. 注意点
+
+- XSS の指摘: 判定の記録は XSS（CWE-79）ではないため、XSS に当たる修正はない。
+- 判定時の修正案のうち、`isChunked()` での body の型検査は行わなかった。`isChunked()` の検査のループは、`chunked` が指定されたときや Transfer-Encoding が chunked のときには回らないため、そこだけでは漏れが出る。値が `new Buffer()` に渡る直前の `add()` で検査すれば、すべての経路を確実に止められる。
+- request.js は変更していない。判定の記録の補足のとおり、`setContentLength()`（432-433 行）の `new Buffer(self.body)` は `isTypedArray()` のときだけで、数値は入らない。`options.body` に数値を直接渡した場合も、Content-Length が計算できず `Argument error, options.body.` になり、数値の大きさの確保には至らない（その後の扱いは元のまま）。
+- chunked のときに、数値以外の不正な型（オブジェクトなど）を渡した場合の扱いは元のまま（`CombinedStream` の処理に任せる）。この経路は `new Buffer()` を通らないので、今回の問題（長さ指定の確保・未初期化メモリの送信）は起きない。
+- 文字列・配列の body は、その大きさの分だけメモリを使う。これは入力の実際のデータ量に比例するので今回の問題ではないが、外部から受け取る入力全体の大きさの上限は、アプリ側で制限する必要がある。
+- Node 8 以降では `new Buffer(数値)` はゼロで埋められるので情報漏えいは起きないが、巨大な確保（DoS）は起きる。今回の修正は数値を `new Buffer()` に渡さないので、どちらの環境でも有効である。新しい Node では `new Buffer()` 自体に非推奨の警告（DEP0005）が出るが、これは元のコードと同じで、engines（node>=0.8.0）との互換のために残した。
+- 各パートのヘッダ（`key: value`、元の 82 行）に改行が含まれる場合の扱いは、判定の記録の対象外なので変更していない。
+
+### 修正したコード: multipart.js
+
+```javascript
+'use strict'
+
+var uuid = require('node-uuid')
+  , CombinedStream = require('combined-stream')
+  , isstream = require('isstream')
+  // 【修正】型付き配列（Uint8Array など）かどうかの判定に使う（request.js でも使っている依存モジュール）
+  , isTypedArray = require('is-typedarray').strict
+
+
+function Multipart (request) {
+  this.request = request
+  this.boundary = uuid()
+  this.chunked = false
+  this.body = null
+}
+
+Multipart.prototype.isChunked = function (options) {
+  var self = this
+    , chunked = false
+    , parts = options.data || options
+
+  if (!parts.forEach) {
+    self.request.emit('error', new Error('Argument error, options.multipart.'))
+  }
+
+  if (options.chunked !== undefined) {
+    chunked = options.chunked
+  }
+
+  if (self.request.getHeader('transfer-encoding') === 'chunked') {
+    chunked = true
+  }
+
+  if (!chunked) {
+    parts.forEach(function (part) {
+      if (typeof part.body === 'undefined') {
+        self.request.emit('error', new Error('Body attribute missing in multipart.'))
+      }
+      if (isstream(part.body)) {
+        chunked = true
+      }
+    })
+  }
+
+  return chunked
+}
+
+Multipart.prototype.setHeaders = function (chunked) {
+  var self = this
+
+  if (chunked && !self.request.hasHeader('transfer-encoding')) {
+    self.request.setHeader('transfer-encoding', 'chunked')
+  }
+
+  var header = self.request.getHeader('content-type')
+
+  if (!header || header.indexOf('multipart') === -1) {
+    self.request.setHeader('content-type', 'multipart/related; boundary=' + self.boundary)
+  } else {
+    if (header.indexOf('boundary') !== -1) {
+      self.boundary = header.replace(/.*boundary=([^\s;]+).*/, '$1')
+    } else {
+      self.request.setHeader('content-type', header + '; boundary=' + self.boundary)
+    }
+  }
+}
+
+Multipart.prototype.build = function (parts, chunked) {
+  var self = this
+  var body = chunked ? new CombinedStream() : []
+  // 【修正】new Buffer() に渡せない型の body があったかどうか
+  var invalidBody = false
+
+  function add (part) {
+    // 【修正】数値は 10 進の文字列にしてから扱う。
+    //   new Buffer(数値) は中身のコピーではなく「その長さの領域の確保」になり、巨大な数値ではメモリを使い切り、
+    //   古い Node（8 未満）では未初期化のメモリがそのまま本文として送信されるため
+    if (typeof part === 'number') {
+      part = String(part)
+    }
+    if (chunked) {
+      return body.append(part)
+    }
+    // 【修正】new Buffer() には、中身をコピーする型（文字列・Buffer・配列・型付き配列）だけを渡す。
+    //   それ以外（{ length: 1e9 } のような length を持つオブジェクト、null、true など）は渡さず、不正として扱う
+    if (typeof part !== 'string' && !Buffer.isBuffer(part) &&
+        !Array.isArray(part) && !isTypedArray(part)) {
+      invalidBody = true
+      return
+    }
+    return body.push(new Buffer(part))
+  }
+
+  if (self.request.preambleCRLF) {
+    add('\r\n')
+  }
+
+  parts.forEach(function (part) {
+    var preamble = '--' + self.boundary + '\r\n'
+    Object.keys(part).forEach(function (key) {
+      if (key === 'body') { return }
+      preamble += key + ': ' + part[key] + '\r\n'
+    })
+    preamble += '\r\n'
+    add(preamble)
+    add(part.body)
+    add('\r\n')
+  })
+  add('--' + self.boundary + '--')
+
+  if (self.request.postambleCRLF) {
+    add('\r\n')
+  }
+
+  // 【修正】不正な body があった場合は、組み立てた本文を捨て、要求を中止して（送信させずに）エラーを通知する
+  if (invalidBody) {
+    self.request.abort()
+    self.request.emit('error', new Error('Invalid type of body attribute in multipart.'))
+    return null
+  }
+
+  return body
+}
+
+Multipart.prototype.onRequest = function (options) {
+  var self = this
+
+  var chunked = self.isChunked(options)
+    , parts = options.data || options
+
+  self.setHeaders(chunked)
+  self.chunked = chunked
+  self.body = self.build(parts, chunked)
+}
+
+exports.Multipart = Multipart
+```
+
+---
