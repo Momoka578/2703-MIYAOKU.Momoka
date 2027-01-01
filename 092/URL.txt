@@ -1,0 +1,3 @@
+https://github.com/ipfs/aegir/blob/0554d925af93ed9cc9355202769fa6bc2947943e/src/config/webpack.config.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-11059.json
