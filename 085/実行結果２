@@ -1,0 +1,16 @@
+### No.85 CVE-2019-10747 set-value 3.0.0 (jonschlinkert/set-value, index.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10747.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（プロトタイプ汚染 Prototype Pollution・CWE-1321 / CWE-915）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 対象は prePatch 7bd5011d の index.js（set(target, path, value, options) でドット区切りのパスに値を書き込むライブラリ）。XSS ではない。
+  - 12〜53行目 set(): path を split()（63〜86行目、'.' で分割）でキー配列にし、37〜50行目のループで target = target[prop] とたどる。キー名が "__proto__"・"constructor"・"prototype" かどうかの検査が一切ない。
+  - 40行目 isObject(target[prop]) は、prop が "__proto__" のとき target.__proto__ = Object.prototype（object なので真）となり、41行目で置き換えられずに 49行目でそのまま Object.prototype へ降りてしまう。
+  - 最後の 45行目 → result() の 59行目 target[path] = value で、Object.prototype に任意のプロパティが書き込まれる（脆弱性の本体。ベンチマークの指摘行と一致）。
+  - 入力例: set({}, '__proto__.isAdmin', true) を実行すると、以後すべてのオブジェクトで ({}).isAdmin === true になる。配列パス ['__proto__','x'] でも同じ。'constructor.prototype.x' でも、({}).constructor = Object（function なので isObject 真）→ Object.prototype と降りて同じ汚染が起きる。
+  - 影響: パスや値を外部入力（クエリ文字列・JSON・設定キー等）から受け取るアプリでは、全オブジェクトの既定プロパティが書き換わり、認可判定の回避、例外による DoS、テンプレートや child_process 等の既定オプションを経由したコード実行（ガジェット次第）につながりうる。
+  - 補足（副次的）: split() の結果を set.memo（普通の {}）に無制限にキャッシュしており（65・84行目）、多数の異なるパスを渡されるとメモリが増え続ける。また set.memo['__proto__'] のような継承プロパティを誤ってヒット扱いする。主たる脆弱性は上記のプロトタイプ汚染。
+  - 修正案（XSS 以外のためコードは作らない）: split() 後と配列パスの各キーについて "__proto__"・"constructor"・"prototype" を拒否する（例外を投げるか処理を中止する）。あわせて hasOwnProperty でない継承プロパティへは降りない、memo は Object.create(null) か Map にし上限を設ける。
+- 使用トークン量（判定）: 新規 6,938（入力 6 ／ キャッシュ作成 4,404 ／ 出力〔推定〕 2,528）、キャッシュ読込 57,870、総処理 64,808、リクエスト 3 回（出力の記録値 2,505）
+
+---
