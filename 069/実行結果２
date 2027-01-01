@@ -1,0 +1,18 @@
+### No.69 SARD 501349 edit-item-form.jsp（tools/edit-item-form.jsp, browse/full.jsp, EditItemServlet.java, BrowserServlet.java）
+- 対象: https://samate.nist.gov/SARD/test-cases/501349/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング・CWE-79。主はストア型、副として browse/full.jsp の authority パラメータの反射）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - (1) 主: dspace-jspui/src/main/webapp/tools/edit-item-form.jsp はアイテムの保存済みメタデータ等を HTML エスケープせずに出力している。
+    - 486行: <textarea ...><%= dcv.get(i).getValue() %></textarea> メタデータ値をそのまま textarea 内に出力。値に「</textarea>」とスクリプト要素を含めると textarea を抜けてスクリプトが実行される。
+    - 490行: language_* の value 属性に dcv.get(i).getLanguage() を未エスケープで出力（「"」で属性を抜けてイベントハンドラを注入できる）。
+    - 601行: bitstream_source_* の value 属性に bitstream.getSource() を未エスケープで出力。同じ行群の 598行(name)・604行(description)・610行(user format description) は Utils.addEntities で処理しているのに source だけ漏れている。source は EditItemServlet.java 1035行で wrapper.getFilesystemName("file")（クライアントが送ったファイル名を含む）から、また 798-827行で bitstream_source パラメータから保存される。
+    - doAuthority()（選択肢/典拠が設定されたフィールド）: 142-143行 option の value 属性と本文に dcv.getValue()、147-149行に cs.values[i].value/label、160行 textarea に dcv.getValue()、173行 value 属性に dcv.getAuthority() をいずれも未エスケープで出力。
+    - これらの値は投稿者（一般の登録ユーザー）がサブミッションで自由に入力でき、DSpace は保存時に HTML を除去しない。管理者・コレクション管理者が /tools/edit-item でそのアイテムを開くと、管理者のブラウザで攻撃者のスクリプトが実行される。
+  - (2) 副: dspace-jspui/src/main/webapp/browse/full.jsp 217行・297行 <input type="hidden" name="authority" value="<%=bi.getAuthority() %>"/> が未エスケープ。authority は AbstractBrowserServlet（上流 6.2, 113行）で request.getParameter("authority") をそのまま BrowserScope→BrowseInfo に入れたもの。同じ箇所の value は Utils.addEntities で処理しているのに authority だけ漏れている。ただし Solr の authority フィルタに一致する結果がないと full.jsp ではなく no-results.jsp が表示されるため、実際に発火するのは既存の典拠キーと一致する場合（例: 攻撃者が投稿時に細工した典拠キーを保存しておき、そのキーを指定した browse URL を踏ませる）に限られる。
+  - (3) 付記（XSS 以外）: EditItemServlet.java 246-251行で submit_cancel_cc パラメータがあると checkEditAuthorization（256行）より前に showEditForm を呼ぶため、ログインしただけのユーザーが任意の item_id の編集フォーム（非公開・取り下げ済みアイテムのメタデータ等）を閲覧できる（認可の欠如・CWE-862）。修正案: 246行の分岐を checkEditAuthorization の後に移す。また、CSRF トークンがない点も弱点だが、本件では修正コードの対象外とする。
+- 使用トークン量（判定）: 新規 80,997（入力 28 ／ キャッシュ作成 65,912 ／ 出力〔推定〕 15,057）、キャッシュ読込 797,673、総処理 878,670、リクエスト 14 回（出力の記録値 14,655）
+- 注記（親）: No.70（SARD 501350）と展開したソースが同一。No.70 のエージェントは同じ 2 系統を指摘したが、full.jsp の反射型を主とした。
+
+---
