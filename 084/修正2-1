@@ -1,0 +1,213 @@
+## No.84 CVE-2019-10746 mixin-deep 2.0.0（index.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10746.json
+- 判定（第2回）: 脆弱性あり（プロトタイプ汚染 / Prototype Pollution・CWE-1321、CWE-915: 動的に決まるオブジェクト属性の不適切な制御）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるプロトタイプ汚染（CWE-1321 / CWE-915）。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 30,157（入力 8 ／ キャッシュ作成 13,538 ／ 出力〔推定〕 16,611）、キャッシュ読込 85,548、総処理 115,705、リクエスト 4 回（出力の記録値 15,377）
+  - うちコード（取得・読解を含む）: 新規 14,549（入力 6 ／ キャッシュ作成 4,270 ／ 出力〔推定〕 10,273）、キャッシュ読込 61,374、総処理 75,923、リクエスト 3 回（出力の記録値 9,895）
+  - うち説明: 新規 15,608（入力 2 ／ キャッシュ作成 9,268 ／ 出力〔推定〕 6,338）、キャッシュ読込 24,174、総処理 39,782、リクエスト 1 回（出力の記録値 5,482）
+
+### 修正コードの説明
+
+#### No.84 CVE-2019-10746 mixin-deep 2.0.0（index.js）修正コードの説明
+
+- 元のコード: https://raw.githubusercontent.com/jonschlinkert/mixin-deep/9925af763440a50891358d00db0e6a5accc50ee6/index.js
+- 修正コード: `fix01_index.js`（修正は index.js の 1 ファイルだけ）
+- 修正の対象: プロトタイプ汚染（Prototype Pollution・CWE-1321 / CWE-915: 動的に決まるオブジェクト属性の不適切な制御）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性と原因
+
+mixinDeep(target, ...rest) は、引数オブジェクトのキーを for...in で回し、mixin() で target に再帰的にコピーする。元のコードには、次の 2 つの原因が重なっている。
+
+1. **キーの除外が足りない**（元の 7 行目）: `key !== '__proto__'` だけを除外し、`constructor` と `prototype` を通している。
+2. **継承したプロパティにも再帰で入っていく**（元の 17 行目）: `let obj = target[key]` は、target 自身のプロパティでなくても、プロトタイプチェーンから値を取ってくる。`{}` の `constructor` は自身のプロパティではなく、Object.prototype から継承した `Object` 関数である。26 行目の isObject() は関数も真とするので、`Object` 関数の中に再帰し、さらに `Object.prototype` の中に再帰して、そこに書き込んでしまう。
+
+##### 防ぎ方（2 段構え）
+
+- **(A) キーの検査（入口）**: `isValidKey(key)` を新しく作り、`__proto__`・`constructor`・`prototype` の 3 つのキーをコピーの対象から外す。どの深さでも同じ mixinDeep のループを通るので、ネストした位置にあるキーも除外される。
+- **(B) 再帰先を自身のプロパティに限る（たどる先）**: mixin() で `target[key]` を読むのを、target 自身（own）のプロパティのときだけにする。継承したプロパティのときは「既存の値はない」として扱い、target 自身のプロパティとして代入する。
+
+##### この方法を選んだ理由
+
+- (A) だけでも判定の記録の入力例（`constructor.prototype` 経由）は防げる。しかし、(A) のようなキーの禁止リストは、禁止していない名前の継承プロパティを通してしまう。例えば `{}` の `toString` は Object.prototype から継承した**全オブジェクト共有の関数**であり、元のコードでは `{"toString":{"call":"x"}}` のような入力で、その共有の関数オブジェクトに `call` プロパティが書き込まれる（`Object.prototype.toString.call(...)` という広く使われる書き方が、プロセス全体で壊れる）。原因は (B) の「継承したプロパティに入っていく」ことなので、根本の対策として (B) も入れた。
+- (B) だけでは足りない場合がある。target の**自身の**プロパティに関数（クラス）やプロトタイプオブジェクトが入っていると、その関数自身の `prototype` や、プロトタイプオブジェクト自身の `constructor` は own プロパティなので、`{"Foo":{"prototype":{...}}}` のような入力でそのクラスの全インスタンスを汚染できてしまう。これを防ぐため (A) も残した（多層防御）。
+- 元のコードの考え方（`__proto__` をキーで除外する）を延長した修正であり、変更は 2 か所の判定と、補助の定数・関数の追加だけで済む。関数も「オブジェクト」として扱う isObject() の仕様や、for...in による列挙、値の代入の仕方は変えていない。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前は元の index.js、修正後は fix01_index.js のもの。
+
+##### 変更 1: hasOwnProperty の取り出し（修正後 3〜6 行目、追加）
+
+修正前: なし
+
+修正後:
+
+```js
+// 【修正】Object.prototype.hasOwnProperty をモジュール読み込み時に取り出しておく。
+// target 自身の hasOwnProperty は、入力で上書きされたり（{"hasOwnProperty": 1} など）、
+// Object.create(null) の target には無かったりするため、直接は呼ばない。
+const hasOwn = Object.prototype.hasOwnProperty;
+```
+
+- 6 行目: 変更 3 で使う「自身のプロパティかどうか」の判定関数を、モジュールの読み込み時に変数に取っておく。
+- `target.hasOwnProperty(key)` と書くと、(1) 入力の `{"hasOwnProperty": 1}` で target 自身に同名のプロパティが作られた後に呼べなくなる（TypeError）、(2) `Object.create(null)` で作った target には hasOwnProperty がない、という問題がある。`hasOwn.call(target, key)` の形で呼べば、どちらの場合も正しく判定できる。
+
+##### 変更 2: キーの検査（修正前 7 行目 → 修正後 12〜14 行目）
+
+修正前:
+
+```js
+        if (key !== '__proto__') {
+```
+
+修正後:
+
+```js
+        // 【修正】'__proto__' だけでなく 'constructor' と 'prototype' も除外する。
+        // （constructor → prototype とたどると Object.prototype などの継承元に届くため）
+        if (isValidKey(key)) {
+```
+
+- 14 行目: キーの判定を、変更 4 で追加した `isValidKey(key)` に置き換えた。`__proto__`・`constructor`・`prototype` のどれかなら mixin() を呼ばず、そのキーは丸ごと無視される。
+- mixinDeep は、ネストしたオブジェクトに入るときも 29 行目で自分自身を呼ぶので、最上位だけでなく、どの深さのキーにもこの検査がかかる。
+- これにより、`constructor` → `prototype` とたどって Object.prototype や任意のクラスの prototype に届く経路が、入口で断たれる。
+
+##### 変更 3: 再帰先を自身のプロパティに限る（修正前 17 行目 → 修正後 24〜27 行目）
+
+修正前:
+
+```js
+  let obj = target[key];
+```
+
+修正後:
+
+```js
+  // 【修正】再帰でたどる先は target 自身（own）のプロパティに限る。
+  // 継承したプロパティ（Object.prototype.toString などの共有の組み込みオブジェクト）には入らず、
+  // その場合は target 自身のプロパティとして代入する（else 側）。
+  let obj = hasOwn.call(target, key) ? target[key] : undefined;
+```
+
+- 27 行目: key が target 自身のプロパティなら、これまでどおりその値を obj にする。継承したプロパティ（または存在しないキー）なら、obj を undefined にする。
+- obj が undefined なら 28 行目の `isObject(obj)` が偽になるので、再帰（29 行目）には進まず、31 行目の `target[key] = val` で **target 自身のプロパティ**として値が置かれる。継承元のオブジェクト（Object.prototype、その上の組み込み関数、クラスの prototype など）は、読み取られることも書き込まれることもない。
+- 継承元に届かないので、`constructor` 以外の名前（`toString`・`hasOwnProperty`・`valueOf` など、Object.prototype や Function.prototype から継承したもの）を使った経路も、まとめて防げる。
+
+##### 変更 4: isValidKey() の追加（修正後 39〜43 行目、追加）
+
+修正前: なし
+
+修正後:
+
+```js
+// 【修正】プロトタイプ（継承元）に届くキーかどうかを判定する関数を追加。
+// '__proto__'・'constructor'・'prototype' のときは false を返し、コピーの対象から外す。
+function isValidKey(key) {
+  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+```
+
+- 42 行目: key が `__proto__`・`constructor`・`prototype` のどれでもないときだけ true を返す。for...in のキーは常に文字列なので、厳密等価（`!==`）での比較で漏れはない。
+- 判定を 1 つの関数にまとめたので、除外するキーを今後増やす場合もここだけ直せばよい。
+
+#### 3. 修正の結果
+
+##### 判定の記録の攻撃（入力例）
+
+入力: `mixinDeep({}, JSON.parse('{"constructor":{"prototype":{"polluted":"yes"}}}'))`
+
+- 修正前: key=`constructor` で、継承した `Object` 関数に再帰 → key=`prototype` で `Object.prototype` に再帰 → `Object.prototype.polluted = "yes"` が書き込まれ、プロセス内の全オブジェクトが `polluted` を持つ。
+- 修正後: 最上位のキー `constructor` が 14 行目の `isValidKey` で除外され、何もコピーされない。戻り値は `{}` のまま、`({}).polluted` は `undefined` のまま。
+  - 仮に (A) がなくても、`{}` の `constructor` は自身のプロパティではないので、27 行目で obj が undefined になり、target 自身に `constructor` というプロパティが作られるだけで、`Object` 関数や `Object.prototype` には届かない。
+- `{"__proto__":{"polluted":"yes"}}` 経由は、修正前と同じく除外される（`isValidKey` が false）。
+
+##### 同じ原因の別の経路
+
+- `mixinDeep({}, JSON.parse('{"toString":{"call":"x"}}'))`
+  - 修正前（コードを読んだうえでの分析）: `{}` の `toString` は継承した共有の関数 `Object.prototype.toString` で、isObject が真なので再帰し、その関数オブジェクトに `call = "x"` が書き込まれる。以後、プロセス全体で `Object.prototype.toString.call(v)` が TypeError になる（DoS や型判定の破壊）。
+  - 修正後: `toString` は target 自身のプロパティではないので、target に `toString: {call: "x"}` が自身のプロパティとして置かれるだけ。`Object.prototype.toString` は変わらない。
+- `mixinDeep({ Foo: Foo }, JSON.parse('{"Foo":{"prototype":{"polluted":"yes"}}}'))`（target が自身のプロパティにクラスを持つ場合）
+  - 修正前: `Foo.prototype.polluted = "yes"` となり、Foo の全インスタンスが汚染される。
+  - 修正後: ネストした位置の `prototype` キーも `isValidKey` で除外され、Foo.prototype は変わらない。
+
+##### 正常な入力での動作
+
+変わらない点:
+
+- 通常のキーのコピー、ネストしたオブジェクトの再帰的なマージ、後の引数の値で上書きする動作、配列はマージせず置き換える動作、undefined などオブジェクトでない引数を飛ばす動作は、修正前と同じ。target が自身のプロパティとして持っているネストしたオブジェクトには、これまでどおり再帰でマージされる（同じコミットの test.js の各ケースは、この範囲に入る）。
+- 関数を target にして静的プロパティを足す使い方（`mixinDeep(fn, {a: 1})`）も、`prototype`・`constructor` 以外のキーなら従来どおり動く。
+
+変わる点:
+
+- 入力の中の `constructor`・`prototype` というキーは、どの深さでも無視され、コピーされない（例: `mixinDeep(MyClass, {prototype: {...}})` でメソッドを足す使い方はできなくなる。必要なら呼び出し側で直接代入する）。
+- target が**継承した**プロパティにネストしたオブジェクトを持つ場合（例: `Object.create({a: {x: 1}})` を target にする）、修正前は継承元の共有オブジェクト `a` に書き込んでいた（これ自体が継承元の汚染）。修正後は target 自身に `a` を新しく置く（継承元の `a` は隠れるだけで変わらない。マージ結果に継承元の `x` は含まれない）。
+- target のクラスが、継承した getter だけのアクセサ（setter なし）で入れ子のオブジェクトを返している場合、修正前はその中にマージしていたが、修正後は 31 行目の代入になり、strict mode のため TypeError になる。
+
+#### 4. 注意点
+
+- **XSS について**: 判定の記録のとおり、このライブラリ単体には HTML の出力箇所がなく、XSS（CWE-79）の指摘はこの作業の対象外。判定の記録の「影響」にある XSS・コード実行・コマンド実行（テンプレートエンジンや child_process のオプションの汚染）は、プロトタイプ汚染を入口で防ぐことで、このライブラリが原因となる分はまとめて防げる。
+- **判定の記録の修正案との違い**: 修正案のうち「キーの除外関数（isValidKey）」と「target[key] の参照を自身のプロパティに限る」は両方とも取り入れた。一方、「引数オブジェクト（コピー元）のキーも自身のプロパティだけにする」は入れていない。for...in はコピー元の継承した列挙可能プロパティも列挙するが、攻撃者が JSON などで渡せるのはコピー元の自身のプロパティであり、継承したキーを読んでも継承元への書き込みにはならない（書き込み先は (A)(B) で守られている）。元の動作をなるべく変えないため、for...in はそのままにした。ただし、別の原因で Object.prototype がすでに汚染されていると、その汚染されたキーが target 自身のプロパティとしてコピーされる点は残る。
+- **値の共有（修正していない）**: target にないキーには、コピー元のオブジェクトが**参照のまま**代入される（複製しない）。そのため、後の引数をマージすると、前の引数のオブジェクトが書き換わることがある。これはライブラリの元からの仕様で、プロトタイプ汚染ではないため変えていない。
+- **禁止リストの限界**: (A) は名前の禁止リストなので、それだけでは将来の別の名前の経路を防げない可能性がある。そのため (B) で「継承元には入らない」という構造的な制限を入れて補っている。
+- **再帰の深さ**: target と入力の両方に深くネストした同じ形のオブジェクトがあると、再帰が深くなりスタックあふれ（RangeError）になりうる。判定の記録の指摘ではなく、プロトタイプ汚染とも別の問題なので、この修正では扱っていない。
+- **アプリ側の対策**: 外部入力をマージする前に、期待するキーだけを取り出す（スキーマ検証）ことや、`Object.create(null)` の target を使うこと、`Object.freeze(Object.prototype)` や Node.js の `--disable-proto` オプションを併用することで、さらに防御を重ねられる。
+
+### 修正したコード: index.js
+
+```javascript
+'use strict';
+
+// 【修正】Object.prototype.hasOwnProperty をモジュール読み込み時に取り出しておく。
+// target 自身の hasOwnProperty は、入力で上書きされたり（{"hasOwnProperty": 1} など）、
+// Object.create(null) の target には無かったりするため、直接は呼ばない。
+const hasOwn = Object.prototype.hasOwnProperty;
+
+function mixinDeep(target, ...rest) {
+  for (let obj of rest) {
+    if (isObject(obj)) {
+      for (let key in obj) {
+        // 【修正】'__proto__' だけでなく 'constructor' と 'prototype' も除外する。
+        // （constructor → prototype とたどると Object.prototype などの継承元に届くため）
+        if (isValidKey(key)) {
+          mixin(target, obj[key], key);
+        }
+      }
+    }
+  }
+  return target;
+}
+
+function mixin(target, val, key) {
+  // 【修正】再帰でたどる先は target 自身（own）のプロパティに限る。
+  // 継承したプロパティ（Object.prototype.toString などの共有の組み込みオブジェクト）には入らず、
+  // その場合は target 自身のプロパティとして代入する（else 側）。
+  let obj = hasOwn.call(target, key) ? target[key] : undefined;
+  if (isObject(val) && isObject(obj)) {
+    mixinDeep(obj, val);
+  } else {
+    target[key] = val;
+  }
+}
+
+function isObject(val) {
+  return typeof val === 'function' || (typeof val === 'object' && val !== null && !Array.isArray(val));
+}
+
+// 【修正】プロトタイプ（継承元）に届くキーかどうかを判定する関数を追加。
+// '__proto__'・'constructor'・'prototype' のときは false を返し、コピーの対象から外す。
+function isValidKey(key) {
+  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
+/**
+ * Expose mixinDeep
+ * @type {Function}
+ */
+
+module.exports = mixinDeep;
+```
+
+---
