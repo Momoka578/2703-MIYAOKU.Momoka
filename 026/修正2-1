@@ -1,0 +1,1568 @@
+## No.26 CVE-2017-15010 tough-cookie（salesforce/tough-cookie, lib/cookie.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-15010.json
+- 判定（第2回）: 脆弱性あり（正規表現による DoS＝ReDoS、CWE-400 / CWE-730（CWE-1333 相当））
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある正規表現 DoS（ReDoS。COOKIE_PAIR と LOOSE_COOKIE_PAIR）。
+- 修正したファイル: cookie.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 87,212（入力 8 ／ キャッシュ作成 48,975 ／ 出力〔推定〕 38,229）、キャッシュ読込 102,358、総処理 189,570、リクエスト 4 回（出力の記録値 38,288）
+  - うちコード（取得・読解を含む）: 新規 49,269（入力 6 ／ キャッシュ作成 20,401 ／ 出力〔推定〕 28,862）、キャッシュ読込 61,770、総処理 111,039、リクエスト 3 回（出力の記録値 28,933）
+  - うち説明: 新規 37,943（入力 2 ／ キャッシュ作成 28,574 ／ 出力〔推定〕 9,367）、キャッシュ読込 40,588、総処理 78,531、リクエスト 1 回（出力の記録値 9,355）
+
+### 修正コードの説明
+
+#### No.26 CVE-2017-15010 tough-cookie（salesforce/tough-cookie, lib/cookie.js）修正コードの説明
+
+- 修正前のコード: salesforce/tough-cookie コミット fcc8abf の `lib/cookie.js`（1337 行）
+- 修正後のコード: `fix01_cookie.js`（1351 行。コメントを 14 行足しただけで、コードの変更は正規表現 2 つ）
+- 修正の対象: 正規表現による DoS（ReDoS、CWE-400 / CWE-1333）。`COOKIE_PAIR` と `LOOSE_COOKIE_PAIR`
+
+---
+
+#### 1. 修正の方針
+
+##### 何が問題だったか
+
+`parse()` は Set-Cookie 文字列の最初の `;` より前（name=value の部分）に、次の正規表現を当てている。
+
+```js
+var COOKIE_PAIR       = /^(([^=;]+))\s*=\s*([^\n\r\0]*)/;            // 通常モード
+var LOOSE_COOKIE_PAIR = /^((?:=)?([^=;]*)\s*=\s*)?([^\n\r\0]*)/;     // loose モード
+```
+
+名前を表す `[^=;]+`（`[^=;]*`）は空白も含むので、すぐ後ろの `\s*` と同じ空白を取り合える。
+`=` を含まない文字列、たとえば「`a` + 空白 n 個 + `b`」を渡すと、正規表現エンジンは
+
+- 名前の長さ k を n+2, n+1, …, 1 と 1 つずつ短くしながら、
+- そのたびに、残りの空白に対して `\s*` の長さを全部試して、`=` が来ないことを確かめる
+
+ので、試す組み合わせが約 n²/2 通りになり、処理時間が入力長の 2 乗で増える（判定の記録では 40,000 文字で約 2.1 秒）。Node.js は単一スレッドなので、その間イベントループ全体が止まる。
+
+##### どう直すか
+
+**両方の正規表現から、`=` の直前の `\s*` を削除する。**
+
+```js
+var COOKIE_PAIR       = /^(([^=;]+))=\s*([^\n\r\0]*)/;
+var LOOSE_COOKIE_PAIR = /^((?:=)?([^=;]*)=\s*)?([^\n\r\0]*)/;
+```
+
+`=` の前の `\s*` は、もともと意味のある仕事をしていなかった。
+
+- `[^=;]+` は貪欲（できるだけ長く取る）なので、マッチが成功するときは必ず「最初の `=` の直前まで」を名前として取る。名前の後ろの空白もこのとき名前側に入り、`\s*` は常に空文字にしかマッチしていなかった。
+- 名前の後ろの空白は、`parse()` の `c.key = result[2].trim();` で取り除かれている（修正前から）。
+
+このため `\s*` を消しても、**マッチの成否と、取り出される名前・値（result[1]〜result[3]）はすべての入力で修正前と同じ**になる。一方で、名前と空白の「取り合い」が無くなるので、`=` が無い入力で失敗するまでの手順は「名前の長さを 1 つずつ短くして、次の文字が `=` かを 1 回見る」だけになり、O(n) で終わる。
+
+##### この方法を選んだ理由
+
+- **原因そのものを取り除ける**: ReDoS の原因は「隣り合う 2 つの量指定子が同じ文字を取り合うこと」で、取り合いの片方（不要な `\s*`）を消せば原因が無くなる。入力の長さを制限する方法と違い、長い入力でも計算量は線形のまま。
+- **動作が変わらない**: 上のとおり、マッチ結果が修正前と同じになることを説明できる。cookie の解釈が変わると、セッションが壊れるなどの互換性の問題が出るが、この修正ではそれが起きない。
+- **変更が最小**: 変えるのは正規表現 2 つの各 3 文字（`\s*`）だけ。`parse()` 本体や、loose モード特有の規則（先頭の `=` の扱いなど）には手を入れない。
+
+検討したが採らなかった方法:
+
+- 判定時のメモにあった「名前が空白で終わらない形 `[^=;\s]+(?:\s+[^=;\s]+)*` にする」: これも線形になるが、正規表現が複雑になり、名前に含まれる空白の扱い（`\s` に当たる文字の境界）で修正前と結果が変わらないかを別に確かめる必要がある。不要な `\s*` を消すほうが単純で、結果が同じであることもはっきりしている。
+- 「正規表現を使わず `indexOf('=')` で分ける」: 通常モードは簡単に書き換えられるが、loose モードには「先頭の `=` を読み飛ばし、2 つ目の `=` が無ければ 1 つ目の `=` で分ける」「`=` が無ければ全体を値とする」「値は最初の `\n` `\r` `\0` で切る」などの細かい規則があり、`parse()` の書き換えが大きくなって、動作が変わるおそれが増える。
+- 「Set-Cookie 文字列の長さ上限を設ける」: 「4. 注意点」に書いた理由で、今回は入れていない。
+
+---
+
+#### 2. 変更箇所ごとの説明
+
+変更したファイルは `lib/cookie.js`（修正後は `fix01_cookie.js`）の 1 つだけ。
+
+##### 変更 1: `COOKIE_PAIR`（通常モードの name=value 用）
+
+- 場所: 修正前 61 行目 → 修正後 61〜70 行目（61〜69 行目が追加したコメント、70 行目が変更した正規表現）
+
+修正前（61 行目）:
+
+```js
+var COOKIE_PAIR = /^(([^=;]+))\s*=\s*([^\n\r\0]*)/;
+```
+
+修正後（61〜70 行目）:
+
+```js
+// 【修正】ReDoS（正規表現による DoS）対策: "=" の前の \s* を削除した。
+//   修正前: var COOKIE_PAIR = /^(([^=;]+))\s*=\s*([^\n\r\0]*)/;
+//   名前部分の [^=;]+ は空白も含むため、直後の \s* と同じ空白を取り合っていた。
+//   "=" を含まない入力（例: "a" + 空白数万個 + "b"）では、[^=;]+ の長さごとに
+//   \s* の長さを全部試してから失敗するので、計算量が入力長の 2 乗（O(n^2)）になっていた。
+//   [^=;]+ は貪欲なので、名前の後ろの空白は修正前から [^=;]+ 側に取り込まれており
+//   （"=" の前の \s* は常に空文字にマッチしていた）、その空白は parse() の
+//   result[2].trim() で除かれる。よって \s* を消してもマッチ結果は変わらず、
+//   取り合いが無くなるので失敗時のバックトラックは O(n) で終わる。
+var COOKIE_PAIR = /^(([^=;]+))=\s*([^\n\r\0]*)/;
+```
+
+各部分の役割（修正後）:
+
+| 部分 | 役割 |
+|---|---|
+| `^` | 文字列の先頭に固定する（修正前と同じ）。 |
+| `(([^=;]+))` | 名前。`=` と `;` 以外の 1 文字以上。最初の `=` の直前までを取る。名前の後ろの空白もここに入る（修正前と同じ）。 |
+| `=` | 名前と値の区切り。**修正前はこの前に `\s*` があったが削除した。** |
+| `\s*` | 値の前の空白を読み飛ばす（修正前と同じ）。後ろの `[^\n\r\0]*` は空文字にもマッチでき、その後ろに条件が無いので、ここで取り合いが起きても失敗→やり直しにはならない。 |
+| `([^\n\r\0]*)` | 値。`\n` `\r` `\0` が来たらそこで終わる（relaxed な終端の扱い。修正前と同じ）。 |
+
+なぜ防げるか:
+
+- `=` が無い入力では、`[^=;]+` が末尾まで取ったあと、長さを 1 つずつ短くしながら「次の文字が `=` か」を 1 回ずつ見るだけになる。名前の長さの候補は最大 n 個、各 1 回の比較なので合計 O(n)。修正前は各候補でさらに `\s*` の長さを全部試していたため O(n²) だった。
+- 正規表現は `^` で先頭に固定されているので、2 文字目以降から始まるマッチは即座に失敗する（全体で O(n) のまま）。
+
+結果が変わらない理由（`;` より前の部分を p とする）:
+
+- p に `=` があり、最初の `=` の位置が 1 以上のとき: 修正前は `[^=;]+` が最初の `=` の直前まで取り、`\s*` は空、`=` が一致してそこで成功していた。修正後も同じ位置で成功する。名前（result[2]）は p の先頭から最初の `=` の直前まで、値（result[3]）は `=` の後の空白を飛ばしてから最初の `\n` `\r` `\0` の直前まで、で修正前と同じ。
+- 最初の文字が `=` のとき（名前が空）: `[^=;]+` が 1 文字も取れないので、修正前も修正後も失敗（cookie として受け付けない）。
+- `=` が無いとき: 修正前も修正後も失敗。違いは失敗までの時間だけ。
+
+##### 変更 2: `LOOSE_COOKIE_PAIR`（loose モードの name=value 用）
+
+- 場所: 修正前 65 行目 → 修正後 74〜79 行目（74〜78 行目が追加したコメント、79 行目が変更した正規表現）
+
+修正前（65 行目）:
+
+```js
+var LOOSE_COOKIE_PAIR = /^((?:=)?([^=;]*)\s*=\s*)?([^\n\r\0]*)/;
+```
+
+修正後（74〜79 行目）:
+
+```js
+// 【修正】ReDoS 対策: COOKIE_PAIR と同じ理由で、"=" の前の \s* を削除した。
+//   修正前: var LOOSE_COOKIE_PAIR = /^((?:=)?([^=;]*)\s*=\s*)?([^\n\r\0]*)/;
+//   [^=;]* と \s* の空白の取り合いが無くなり、"=" が無い入力でも O(n) で
+//   グループ全体の失敗が決まって、残りが値（[^\n\r\0]*）として扱われる。
+//   名前の後ろの空白は parse() の result[2].trim() で除かれる（修正前と同じ結果）。
+var LOOSE_COOKIE_PAIR = /^((?:=)?([^=;]*)=\s*)?([^\n\r\0]*)/;
+```
+
+各部分の役割（修正後）:
+
+| 部分 | 役割 |
+|---|---|
+| `^` | 先頭に固定（修正前と同じ）。 |
+| `( … )?` | 「名前=」の部分全体（result[1]）。無くてもよい。無い場合は文字列全体が値になり、`parse()` で名前は空文字になる（修正前と同じ）。 |
+| `(?:=)?` | 先頭の `=` を 1 つ読み飛ばしてよい（`=abc` のような名前の無い cookie 用。修正前と同じ）。 |
+| `([^=;]*)` | 名前（空でもよい）。次の `=` の直前まで取る。名前の後ろの空白もここに入る（修正前と同じ）。 |
+| `=` | 区切り。**修正前はこの前に `\s*` があったが削除した。** |
+| `\s*` | 値の前の空白を読み飛ばす（修正前と同じ）。 |
+| `([^\n\r\0]*)` | 値（修正前と同じ）。 |
+
+なぜ防げるか:
+
+- `=` が無い入力（判定の記録の入力例）では、グループ部分の試行が「`(?:=)?` の 2 通り × 名前の長さの候補 n 個 × 1 回の比較」で O(n) になり、グループを省いた形で `[^\n\r\0]*` が値として一度で一致する。修正前は名前の長さごとに `\s*` の長さを全部試すので O(n²) だった。
+- `(?:=)?` と `[^=;]*` は `=` の有無で分かれていて取り合いが無く、`[^=;]*` と `=` も取り合わない。値の部分（`\s*([^\n\r\0]*)`）は後ろに条件が無いので、失敗→やり直しが起きない。
+
+結果が変わらない理由: 修正前も、成功するときの最初の試行は「`[^=;]*` が次の `=` の直前まで取り、`\s*` は空」の形だった（貪欲なので長い方から試し、最長の候補で `=` に届く）。`\s*` が空白を取る形で成功するのは、それより長い候補で `=` に届かなかった場合だけだが、`[^=;]*` は `=` を越えられないので、そういう場合は「そもそも `=` が無い」ときに限られ、そのときは `\s*` の長さによらず失敗する。したがって、
+
+- `=abc` → 名前 `''`、値 `abc`
+- `abc`（`=` 無し）→ 名前 `''`、値 `abc`
+- `=a=b` → 名前 `a`、値 `b`
+- `a = b` → 名前 `a`、値 `b`
+
+などの結果は修正前と同じ。
+
+##### 変更していない箇所
+
+- `parse()`（修正後 335 行目〜）は変えていない。`c.key = result[2].trim();`（修正後 354 行目）が名前の前後の空白を取り除く処理で、修正前から名前の後ろの空白はここで除かれていた。この修正はこの trim() を前提にしている（修正前の正規表現でも、名前の後ろの空白は result[2] に入っていたので、前提は修正前と同じ）。
+
+---
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+
+入力例: 「1 文字 + 大量の空白（数万個）+ 1 文字」で `=` と `;` を含まない Set-Cookie 値（例: `"a" + " ".repeat(40000) + "b"`）。
+
+- 通常モード（`CookieJar` の既定）: `COOKIE_PAIR.exec()` は、名前の長さを 1 つずつ短くして `=` を探すだけなので、入力長に比例する時間（O(n)）で「一致しない」と決まる。`parse()` は `undefined` を返し、`setCookie()` は修正前と同じく `"Cookie failed to parse"` のエラー（`ignoreError` 指定時はエラー無し）で終わる。修正前は 40,000 文字で約 2.1 秒、長さ 2 倍で時間 4 倍だったが、修正後は長さに比例する短い時間で終わる見込み（実測は MARK END の後で行う）。
+- loose モード: `LOOSE_COOKIE_PAIR` のグループ部分が O(n) で失敗し、文字列全体が値になる。結果は名前 `''`、値 `"a" + 空白 + "b"` で、修正前と同じ結果を、修正前より短い時間で返す。
+- 空白をタブや他の空白文字（`\s` に当たる文字）に変えても、`=` の前に `\s*` が無いので取り合いは起きず、同じく O(n)。
+- 「名前 + 大量の空白 + `=` + 値」の形（`=` がある場合）は、修正前も最初の試行で成功していて遅くならなかった。修正後も同じく一度で成功する。
+
+これにより、悪意あるサーバ（またはユーザーが指定した URL の先）が細工した Set-Cookie ヘッダを返しても、cookie の解析でイベントループが長時間止まることは無くなる。
+
+##### 正常な入力での動作への影響
+
+- **変わらない点**: 「1. 修正の方針」「2. 変更箇所ごとの説明」で示したとおり、どの入力に対しても、マッチの成否と、取り出される名前（result[2]）・値（result[3]）・名前部分の有無（result[1]）は修正前と同じ。そのため、
+  - `foo=bar` → 名前 `foo`、値 `bar`
+  - `foo = bar` → 名前 `foo`、値 `bar`（名前の後ろの空白は trim() で除かれる）
+  - `foo=bar\nbaz` → 値は `bar`（`\n` で終わる）
+  - `a=b=c` → 名前 `a`、値 `b=c`
+  - 通常モードの `=abc`、`abc` → 受け付けない（`undefined`）
+  - loose モードの `=abc`、`abc` → 名前 `''`、値 `abc`
+  
+  などの結果も、属性（`Expires`、`Domain`、`Path` など）の解析も、`CookieJar` の動作も変わらない。
+- **変わる点**: `=` を含まない長い入力（または名前部分の失敗が起きる入力）で、失敗が決まるまでの時間が O(n²) から O(n) に短くなる。それ以外の違いは無い。
+
+---
+
+#### 4. 注意点
+
+- **XSS**: 判定の記録にあるとおり、このファイルに HTML へ出力する処理は無く、XSS の指摘は無い（この作業の対象外でもある）。
+- **Set-Cookie 文字列の長さ上限は入れていない**（判定時のメモにあった補足の案）:
+  - 修正後は name=value の解析が入力長に比例する時間で終わるので、ReDoS を防ぐために長さの上限は必要ない。
+  - RFC 6265 は、ユーザーエージェントが 1 つの cookie につき少なくとも 4096 バイトを扱えることを求めており、どの長さで切るかはライブラリの互換性に関わる（長い cookie を使う既存の利用者の動作が変わる）。「元のコードへの修正は最小限」の方針から、今回は入れなかった。
+  - 残る制約: 長さ上限が無いので、非常に長い Set-Cookie 文字列を渡すと、その長さに比例した時間とメモリは使う（`trim()`、`indexOf()`、`split()` なども同じ）。HTTP 経由の場合は HTTP 層（Node.js の http モジュールのヘッダサイズの上限など）で長さが抑えられるが、アプリケーションが `Cookie.parse()` を直接、極端に長い文字列に対して呼ぶ場合は、呼び出し側で長さを制限するのが望ましい。
+- **直していない正規表現**: `TIME`（修正後 86 行目）・`DAY_OF_MONTH`（修正後 85 行目）などの日付用の正規表現は、判定の記録で「`DATE_DELIM` で分割された短いトークンに使われ、重なる量指定子の連続も無いので、実害のある計算量にはならない」とした。この作業でも変更していない。
+- **`parse()` のコメント**（修正後 346〜347 行目 "Rx satisfies … as well as trimming any whitespace."）は、実際には空白の除去を `trim()` が担っている点で修正前から不正確だが、コードの動作には関係しないので変えていない。
+- **今後の変更での注意**: この修正は「`=` の前で空白を取り合う量指定子を置かない」ことで成り立っている。今後これらの正規表現に手を入れるときは、`[^=;]+` の直後に空白を取る量指定子（`\s*` など）を戻さないこと。
+- **確認について**: 手順上、この説明を書いた時点（MARK END の前）では、元のコードも修正コードも実行していない。上に書いた「結果が変わらない」「O(n) になる」は正規表現の構造からの説明で、実際の動作と計算時間の確認は MARK END の後に行う。
+
+### 修正したコード: cookie.js
+
+```javascript
+/*!
+ * Copyright (c) 2015, Salesforce.com, Inc.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice,
+ * this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of Salesforce.com nor the names of its contributors may
+ * be used to endorse or promote products derived from this software without
+ * specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+'use strict';
+var net = require('net');
+var urlParse = require('url').parse;
+var pubsuffix = require('./pubsuffix');
+var Store = require('./store').Store;
+var MemoryCookieStore = require('./memstore').MemoryCookieStore;
+var pathMatch = require('./pathMatch').pathMatch;
+var VERSION = require('../package.json').version;
+
+var punycode;
+try {
+  punycode = require('punycode');
+} catch(e) {
+  console.warn("cookie: can't load punycode; won't use punycode for domain normalization");
+}
+
+var DATE_DELIM = /[\x09\x20-\x2F\x3B-\x40\x5B-\x60\x7B-\x7E]/;
+
+// From RFC6265 S4.1.1
+// note that it excludes \x3B ";"
+var COOKIE_OCTET  = /[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]/;
+var COOKIE_OCTETS = new RegExp('^'+COOKIE_OCTET.source+'+$');
+
+var CONTROL_CHARS = /[\x00-\x1F]/;
+
+// Double quotes are part of the value (see: S4.1.1).
+// '\r', '\n' and '\0' should be treated as a terminator in the "relaxed" mode
+// (see: https://github.com/ChromiumWebApps/chromium/blob/b3d3b4da8bb94c1b2e061600df106d590fda3620/net/cookies/parsed_cookie.cc#L60)
+// '=' and ';' are attribute/values separators
+// (see: https://github.com/ChromiumWebApps/chromium/blob/b3d3b4da8bb94c1b2e061600df106d590fda3620/net/cookies/parsed_cookie.cc#L64)
+// 【修正】ReDoS（正規表現による DoS）対策: "=" の前の \s* を削除した。
+//   修正前: var COOKIE_PAIR = /^(([^=;]+))\s*=\s*([^\n\r\0]*)/;
+//   名前部分の [^=;]+ は空白も含むため、直後の \s* と同じ空白を取り合っていた。
+//   "=" を含まない入力（例: "a" + 空白数万個 + "b"）では、[^=;]+ の長さごとに
+//   \s* の長さを全部試してから失敗するので、計算量が入力長の 2 乗（O(n^2)）になっていた。
+//   [^=;]+ は貪欲なので、名前の後ろの空白は修正前から [^=;]+ 側に取り込まれており
+//   （"=" の前の \s* は常に空文字にマッチしていた）、その空白は parse() の
+//   result[2].trim() で除かれる。よって \s* を消してもマッチ結果は変わらず、
+//   取り合いが無くなるので失敗時のバックトラックは O(n) で終わる。
+var COOKIE_PAIR = /^(([^=;]+))=\s*([^\n\r\0]*)/;
+
+// Used to parse non-RFC-compliant cookies like '=abc' when given the `loose`
+// option in Cookie.parse:
+// 【修正】ReDoS 対策: COOKIE_PAIR と同じ理由で、"=" の前の \s* を削除した。
+//   修正前: var LOOSE_COOKIE_PAIR = /^((?:=)?([^=;]*)\s*=\s*)?([^\n\r\0]*)/;
+//   [^=;]* と \s* の空白の取り合いが無くなり、"=" が無い入力でも O(n) で
+//   グループ全体の失敗が決まって、残りが値（[^\n\r\0]*）として扱われる。
+//   名前の後ろの空白は parse() の result[2].trim() で除かれる（修正前と同じ結果）。
+var LOOSE_COOKIE_PAIR = /^((?:=)?([^=;]*)=\s*)?([^\n\r\0]*)/;
+
+// RFC6265 S4.1.1 defines path value as 'any CHAR except CTLs or ";"'
+// Note ';' is \x3B
+var PATH_VALUE = /[\x20-\x3A\x3C-\x7E]+/;
+
+var DAY_OF_MONTH = /^(\d{1,2})[^\d]*$/;
+var TIME = /^(\d{1,2})[^\d]*:(\d{1,2})[^\d]*:(\d{1,2})[^\d]*$/;
+var MONTH = /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i;
+
+var MONTH_TO_NUM = {
+  jan:0, feb:1, mar:2, apr:3, may:4, jun:5,
+  jul:6, aug:7, sep:8, oct:9, nov:10, dec:11
+};
+var NUM_TO_MONTH = [
+  'Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'
+];
+var NUM_TO_DAY = [
+  'Sun','Mon','Tue','Wed','Thu','Fri','Sat'
+];
+
+var YEAR = /^(\d{2}|\d{4})$/; // 2 to 4 digits
+
+var MAX_TIME = 2147483647000; // 31-bit max
+var MIN_TIME = 0; // 31-bit min
+
+
+// RFC6265 S5.1.1 date parser:
+function parseDate(str) {
+  if (!str) {
+    return;
+  }
+
+  /* RFC6265 S5.1.1:
+   * 2. Process each date-token sequentially in the order the date-tokens
+   * appear in the cookie-date
+   */
+  var tokens = str.split(DATE_DELIM);
+  if (!tokens) {
+    return;
+  }
+
+  var hour = null;
+  var minutes = null;
+  var seconds = null;
+  var day = null;
+  var month = null;
+  var year = null;
+
+  for (var i=0; i<tokens.length; i++) {
+    var token = tokens[i].trim();
+    if (!token.length) {
+      continue;
+    }
+
+    var result;
+
+    /* 2.1. If the found-time flag is not set and the token matches the time
+     * production, set the found-time flag and set the hour- value,
+     * minute-value, and second-value to the numbers denoted by the digits in
+     * the date-token, respectively.  Skip the remaining sub-steps and continue
+     * to the next date-token.
+     */
+    if (seconds === null) {
+      result = TIME.exec(token);
+      if (result) {
+        hour = parseInt(result[1], 10);
+        minutes = parseInt(result[2], 10);
+        seconds = parseInt(result[3], 10);
+        /* RFC6265 S5.1.1.5:
+         * [fail if]
+         * *  the hour-value is greater than 23,
+         * *  the minute-value is greater than 59, or
+         * *  the second-value is greater than 59.
+         */
+        if(hour > 23 || minutes > 59 || seconds > 59) {
+          return;
+        }
+
+        continue;
+      }
+    }
+
+    /* 2.2. If the found-day-of-month flag is not set and the date-token matches
+     * the day-of-month production, set the found-day-of- month flag and set
+     * the day-of-month-value to the number denoted by the date-token.  Skip
+     * the remaining sub-steps and continue to the next date-token.
+     */
+    if (day === null) {
+      result = DAY_OF_MONTH.exec(token);
+      if (result) {
+        day = parseInt(result, 10);
+        /* RFC6265 S5.1.1.5:
+         * [fail if] the day-of-month-value is less than 1 or greater than 31
+         */
+        if(day < 1 || day > 31) {
+          return;
+        }
+        continue;
+      }
+    }
+
+    /* 2.3. If the found-month flag is not set and the date-token matches the
+     * month production, set the found-month flag and set the month-value to
+     * the month denoted by the date-token.  Skip the remaining sub-steps and
+     * continue to the next date-token.
+     */
+    if (month === null) {
+      result = MONTH.exec(token);
+      if (result) {
+        month = MONTH_TO_NUM[result[1].toLowerCase()];
+        continue;
+      }
+    }
+
+    /* 2.4. If the found-year flag is not set and the date-token matches the year
+     * production, set the found-year flag and set the year-value to the number
+     * denoted by the date-token.  Skip the remaining sub-steps and continue to
+     * the next date-token.
+     */
+    if (year === null) {
+      result = YEAR.exec(token);
+      if (result) {
+        year = parseInt(result[0], 10);
+        /* From S5.1.1:
+         * 3.  If the year-value is greater than or equal to 70 and less
+         * than or equal to 99, increment the year-value by 1900.
+         * 4.  If the year-value is greater than or equal to 0 and less
+         * than or equal to 69, increment the year-value by 2000.
+         */
+        if (70 <= year && year <= 99) {
+          year += 1900;
+        } else if (0 <= year && year <= 69) {
+          year += 2000;
+        }
+
+        if (year < 1601) {
+          return; // 5. ... the year-value is less than 1601
+        }
+      }
+    }
+  }
+
+  if (seconds === null || day === null || month === null || year === null) {
+    return; // 5. ... at least one of the found-day-of-month, found-month, found-
+            // year, or found-time flags is not set,
+  }
+
+  return new Date(Date.UTC(year, month, day, hour, minutes, seconds));
+}
+
+function formatDate(date) {
+  var d = date.getUTCDate(); d = d >= 10 ? d : '0'+d;
+  var h = date.getUTCHours(); h = h >= 10 ? h : '0'+h;
+  var m = date.getUTCMinutes(); m = m >= 10 ? m : '0'+m;
+  var s = date.getUTCSeconds(); s = s >= 10 ? s : '0'+s;
+  return NUM_TO_DAY[date.getUTCDay()] + ', ' +
+    d+' '+ NUM_TO_MONTH[date.getUTCMonth()] +' '+ date.getUTCFullYear() +' '+
+    h+':'+m+':'+s+' GMT';
+}
+
+// S5.1.2 Canonicalized Host Names
+function canonicalDomain(str) {
+  if (str == null) {
+    return null;
+  }
+  str = str.trim().replace(/^\./,''); // S4.1.2.3 & S5.2.3: ignore leading .
+
+  // convert to IDN if any non-ASCII characters
+  if (punycode && /[^\u0001-\u007f]/.test(str)) {
+    str = punycode.toASCII(str);
+  }
+
+  return str.toLowerCase();
+}
+
+// S5.1.3 Domain Matching
+function domainMatch(str, domStr, canonicalize) {
+  if (str == null || domStr == null) {
+    return null;
+  }
+  if (canonicalize !== false) {
+    str = canonicalDomain(str);
+    domStr = canonicalDomain(domStr);
+  }
+
+  /*
+   * "The domain string and the string are identical. (Note that both the
+   * domain string and the string will have been canonicalized to lower case at
+   * this point)"
+   */
+  if (str == domStr) {
+    return true;
+  }
+
+  /* "All of the following [three] conditions hold:" (order adjusted from the RFC) */
+
+  /* "* The string is a host name (i.e., not an IP address)." */
+  if (net.isIP(str)) {
+    return false;
+  }
+
+  /* "* The domain string is a suffix of the string" */
+  var idx = str.indexOf(domStr);
+  if (idx <= 0) {
+    return false; // it's a non-match (-1) or prefix (0)
+  }
+
+  // e.g "a.b.c".indexOf("b.c") === 2
+  // 5 === 3+2
+  if (str.length !== domStr.length + idx) { // it's not a suffix
+    return false;
+  }
+
+  /* "* The last character of the string that is not included in the domain
+  * string is a %x2E (".") character." */
+  if (str.substr(idx-1,1) !== '.') {
+    return false;
+  }
+
+  return true;
+}
+
+
+// RFC6265 S5.1.4 Paths and Path-Match
+
+/*
+ * "The user agent MUST use an algorithm equivalent to the following algorithm
+ * to compute the default-path of a cookie:"
+ *
+ * Assumption: the path (and not query part or absolute uri) is passed in.
+ */
+function defaultPath(path) {
+  // "2. If the uri-path is empty or if the first character of the uri-path is not
+  // a %x2F ("/") character, output %x2F ("/") and skip the remaining steps.
+  if (!path || path.substr(0,1) !== "/") {
+    return "/";
+  }
+
+  // "3. If the uri-path contains no more than one %x2F ("/") character, output
+  // %x2F ("/") and skip the remaining step."
+  if (path === "/") {
+    return path;
+  }
+
+  var rightSlash = path.lastIndexOf("/");
+  if (rightSlash === 0) {
+    return "/";
+  }
+
+  // "4. Output the characters of the uri-path from the first character up to,
+  // but not including, the right-most %x2F ("/")."
+  return path.slice(0, rightSlash);
+}
+
+
+function parse(str, options) {
+  if (!options || typeof options !== 'object') {
+    options = {};
+  }
+  str = str.trim();
+
+  // We use a regex to parse the "name-value-pair" part of S5.2
+  var firstSemi = str.indexOf(';'); // S5.2 step 1
+  var pairRe = options.loose ? LOOSE_COOKIE_PAIR : COOKIE_PAIR;
+  var result = pairRe.exec(firstSemi === -1 ? str : str.substr(0,firstSemi));
+
+  // Rx satisfies the "the name string is empty" and "lacks a %x3D ("=")"
+  // constraints as well as trimming any whitespace.
+  if (!result) {
+    return;
+  }
+
+  var c = new Cookie();
+  if (result[1]) {
+    c.key = result[2].trim();
+  } else {
+    c.key = '';
+  }
+  c.value = result[3].trim();
+  if (CONTROL_CHARS.test(c.key) || CONTROL_CHARS.test(c.value)) {
+    return;
+  }
+
+  if (firstSemi === -1) {
+    return c;
+  }
+
+  // S5.2.3 "unparsed-attributes consist of the remainder of the set-cookie-string
+  // (including the %x3B (";") in question)." plus later on in the same section
+  // "discard the first ";" and trim".
+  var unparsed = str.slice(firstSemi + 1).trim();
+
+  // "If the unparsed-attributes string is empty, skip the rest of these
+  // steps."
+  if (unparsed.length === 0) {
+    return c;
+  }
+
+  /*
+   * S5.2 says that when looping over the items "[p]rocess the attribute-name
+   * and attribute-value according to the requirements in the following
+   * subsections" for every item.  Plus, for many of the individual attributes
+   * in S5.3 it says to use the "attribute-value of the last attribute in the
+   * cookie-attribute-list".  Therefore, in this implementation, we overwrite
+   * the previous value.
+   */
+  var cookie_avs = unparsed.split(';');
+  while (cookie_avs.length) {
+    var av = cookie_avs.shift().trim();
+    if (av.length === 0) { // happens if ";;" appears
+      continue;
+    }
+    var av_sep = av.indexOf('=');
+    var av_key, av_value;
+
+    if (av_sep === -1) {
+      av_key = av;
+      av_value = null;
+    } else {
+      av_key = av.substr(0,av_sep);
+      av_value = av.substr(av_sep+1);
+    }
+
+    av_key = av_key.trim().toLowerCase();
+
+    if (av_value) {
+      av_value = av_value.trim();
+    }
+
+    switch(av_key) {
+    case 'expires': // S5.2.1
+      if (av_value) {
+        var exp = parseDate(av_value);
+        // "If the attribute-value failed to parse as a cookie date, ignore the
+        // cookie-av."
+        if (exp) {
+          // over and underflow not realistically a concern: V8's getTime() seems to
+          // store something larger than a 32-bit time_t (even with 32-bit node)
+          c.expires = exp;
+        }
+      }
+      break;
+
+    case 'max-age': // S5.2.2
+      if (av_value) {
+        // "If the first character of the attribute-value is not a DIGIT or a "-"
+        // character ...[or]... If the remainder of attribute-value contains a
+        // non-DIGIT character, ignore the cookie-av."
+        if (/^-?[0-9]+$/.test(av_value)) {
+          var delta = parseInt(av_value, 10);
+          // "If delta-seconds is less than or equal to zero (0), let expiry-time
+          // be the earliest representable date and time."
+          c.setMaxAge(delta);
+        }
+      }
+      break;
+
+    case 'domain': // S5.2.3
+      // "If the attribute-value is empty, the behavior is undefined.  However,
+      // the user agent SHOULD ignore the cookie-av entirely."
+      if (av_value) {
+        // S5.2.3 "Let cookie-domain be the attribute-value without the leading %x2E
+        // (".") character."
+        var domain = av_value.trim().replace(/^\./, '');
+        if (domain) {
+          // "Convert the cookie-domain to lower case."
+          c.domain = domain.toLowerCase();
+        }
+      }
+      break;
+
+    case 'path': // S5.2.4
+      /*
+       * "If the attribute-value is empty or if the first character of the
+       * attribute-value is not %x2F ("/"):
+       *   Let cookie-path be the default-path.
+       * Otherwise:
+       *   Let cookie-path be the attribute-value."
+       *
+       * We'll represent the default-path as null since it depends on the
+       * context of the parsing.
+       */
+      c.path = av_value && av_value[0] === "/" ? av_value : null;
+      break;
+
+    case 'secure': // S5.2.5
+      /*
+       * "If the attribute-name case-insensitively matches the string "Secure",
+       * the user agent MUST append an attribute to the cookie-attribute-list
+       * with an attribute-name of Secure and an empty attribute-value."
+       */
+      c.secure = true;
+      break;
+
+    case 'httponly': // S5.2.6 -- effectively the same as 'secure'
+      c.httpOnly = true;
+      break;
+
+    default:
+      c.extensions = c.extensions || [];
+      c.extensions.push(av);
+      break;
+    }
+  }
+
+  return c;
+}
+
+// avoid the V8 deoptimization monster!
+function jsonParse(str) {
+  var obj;
+  try {
+    obj = JSON.parse(str);
+  } catch (e) {
+    return e;
+  }
+  return obj;
+}
+
+function fromJSON(str) {
+  if (!str) {
+    return null;
+  }
+
+  var obj;
+  if (typeof str === 'string') {
+    obj = jsonParse(str);
+    if (obj instanceof Error) {
+      return null;
+    }
+  } else {
+    // assume it's an Object
+    obj = str;
+  }
+
+  var c = new Cookie();
+  for (var i=0; i<Cookie.serializableProperties.length; i++) {
+    var prop = Cookie.serializableProperties[i];
+    if (obj[prop] === undefined ||
+        obj[prop] === Cookie.prototype[prop])
+    {
+      continue; // leave as prototype default
+    }
+
+    if (prop === 'expires' ||
+        prop === 'creation' ||
+        prop === 'lastAccessed')
+    {
+      if (obj[prop] === null) {
+        c[prop] = null;
+      } else {
+        c[prop] = obj[prop] == "Infinity" ?
+          "Infinity" : new Date(obj[prop]);
+      }
+    } else {
+      c[prop] = obj[prop];
+    }
+  }
+
+  return c;
+}
+
+/* Section 5.4 part 2:
+ * "*  Cookies with longer paths are listed before cookies with
+ *     shorter paths.
+ *
+ *  *  Among cookies that have equal-length path fields, cookies with
+ *     earlier creation-times are listed before cookies with later
+ *     creation-times."
+ */
+
+function cookieCompare(a,b) {
+  var cmp = 0;
+
+  // descending for length: b CMP a
+  var aPathLen = a.path ? a.path.length : 0;
+  var bPathLen = b.path ? b.path.length : 0;
+  cmp = bPathLen - aPathLen;
+  if (cmp !== 0) {
+    return cmp;
+  }
+
+  // ascending for time: a CMP b
+  var aTime = a.creation ? a.creation.getTime() : MAX_TIME;
+  var bTime = b.creation ? b.creation.getTime() : MAX_TIME;
+  cmp = aTime - bTime;
+  if (cmp !== 0) {
+    return cmp;
+  }
+
+  // break ties for the same millisecond (precision of JavaScript's clock)
+  cmp = a.creationIndex - b.creationIndex;
+
+  return cmp;
+}
+
+// Gives the permutation of all possible pathMatch()es of a given path. The
+// array is in longest-to-shortest order.  Handy for indexing.
+function permutePath(path) {
+  if (path === '/') {
+    return ['/'];
+  }
+  if (path.lastIndexOf('/') === path.length-1) {
+    path = path.substr(0,path.length-1);
+  }
+  var permutations = [path];
+  while (path.length > 1) {
+    var lindex = path.lastIndexOf('/');
+    if (lindex === 0) {
+      break;
+    }
+    path = path.substr(0,lindex);
+    permutations.push(path);
+  }
+  permutations.push('/');
+  return permutations;
+}
+
+function getCookieContext(url) {
+  if (url instanceof Object) {
+    return url;
+  }
+  // NOTE: decodeURI will throw on malformed URIs (see GH-32).
+  // Therefore, we will just skip decoding for such URIs.
+  try {
+    url = decodeURI(url);
+  }
+  catch(err) {
+    // Silently swallow error
+  }
+
+  return urlParse(url);
+}
+
+function Cookie(options) {
+  options = options || {};
+
+  Object.keys(options).forEach(function(prop) {
+    if (Cookie.prototype.hasOwnProperty(prop) &&
+        Cookie.prototype[prop] !== options[prop] &&
+        prop.substr(0,1) !== '_')
+    {
+      this[prop] = options[prop];
+    }
+  }, this);
+
+  this.creation = this.creation || new Date();
+
+  // used to break creation ties in cookieCompare():
+  Object.defineProperty(this, 'creationIndex', {
+    configurable: false,
+    enumerable: false, // important for assert.deepEqual checks
+    writable: true,
+    value: ++Cookie.cookiesCreated
+  });
+}
+
+Cookie.cookiesCreated = 0; // incremented each time a cookie is created
+
+Cookie.parse = parse;
+Cookie.fromJSON = fromJSON;
+
+Cookie.prototype.key = "";
+Cookie.prototype.value = "";
+
+// the order in which the RFC has them:
+Cookie.prototype.expires = "Infinity"; // coerces to literal Infinity
+Cookie.prototype.maxAge = null; // takes precedence over expires for TTL
+Cookie.prototype.domain = null;
+Cookie.prototype.path = null;
+Cookie.prototype.secure = false;
+Cookie.prototype.httpOnly = false;
+Cookie.prototype.extensions = null;
+
+// set by the CookieJar:
+Cookie.prototype.hostOnly = null; // boolean when set
+Cookie.prototype.pathIsDefault = null; // boolean when set
+Cookie.prototype.creation = null; // Date when set; defaulted by Cookie.parse
+Cookie.prototype.lastAccessed = null; // Date when set
+Object.defineProperty(Cookie.prototype, 'creationIndex', {
+  configurable: true,
+  enumerable: false,
+  writable: true,
+  value: 0
+});
+
+Cookie.serializableProperties = Object.keys(Cookie.prototype)
+  .filter(function(prop) {
+    return !(
+      Cookie.prototype[prop] instanceof Function ||
+      prop === 'creationIndex' ||
+      prop.substr(0,1) === '_'
+    );
+  });
+
+Cookie.prototype.inspect = function inspect() {
+  var now = Date.now();
+  return 'Cookie="'+this.toString() +
+    '; hostOnly='+(this.hostOnly != null ? this.hostOnly : '?') +
+    '; aAge='+(this.lastAccessed ? (now-this.lastAccessed.getTime())+'ms' : '?') +
+    '; cAge='+(this.creation ? (now-this.creation.getTime())+'ms' : '?') +
+    '"';
+};
+
+Cookie.prototype.toJSON = function() {
+  var obj = {};
+
+  var props = Cookie.serializableProperties;
+  for (var i=0; i<props.length; i++) {
+    var prop = props[i];
+    if (this[prop] === Cookie.prototype[prop]) {
+      continue; // leave as prototype default
+    }
+
+    if (prop === 'expires' ||
+        prop === 'creation' ||
+        prop === 'lastAccessed')
+    {
+      if (this[prop] === null) {
+        obj[prop] = null;
+      } else {
+        obj[prop] = this[prop] == "Infinity" ? // intentionally not ===
+          "Infinity" : this[prop].toISOString();
+      }
+    } else if (prop === 'maxAge') {
+      if (this[prop] !== null) {
+        // again, intentionally not ===
+        obj[prop] = (this[prop] == Infinity || this[prop] == -Infinity) ?
+          this[prop].toString() : this[prop];
+      }
+    } else {
+      if (this[prop] !== Cookie.prototype[prop]) {
+        obj[prop] = this[prop];
+      }
+    }
+  }
+
+  return obj;
+};
+
+Cookie.prototype.clone = function() {
+  return fromJSON(this.toJSON());
+};
+
+Cookie.prototype.validate = function validate() {
+  if (!COOKIE_OCTETS.test(this.value)) {
+    return false;
+  }
+  if (this.expires != Infinity && !(this.expires instanceof Date) && !parseDate(this.expires)) {
+    return false;
+  }
+  if (this.maxAge != null && this.maxAge <= 0) {
+    return false; // "Max-Age=" non-zero-digit *DIGIT
+  }
+  if (this.path != null && !PATH_VALUE.test(this.path)) {
+    return false;
+  }
+
+  var cdomain = this.cdomain();
+  if (cdomain) {
+    if (cdomain.match(/\.$/)) {
+      return false; // S4.1.2.3 suggests that this is bad. domainMatch() tests confirm this
+    }
+    var suffix = pubsuffix.getPublicSuffix(cdomain);
+    if (suffix == null) { // it's a public suffix
+      return false;
+    }
+  }
+  return true;
+};
+
+Cookie.prototype.setExpires = function setExpires(exp) {
+  if (exp instanceof Date) {
+    this.expires = exp;
+  } else {
+    this.expires = parseDate(exp) || "Infinity";
+  }
+};
+
+Cookie.prototype.setMaxAge = function setMaxAge(age) {
+  if (age === Infinity || age === -Infinity) {
+    this.maxAge = age.toString(); // so JSON.stringify() works
+  } else {
+    this.maxAge = age;
+  }
+};
+
+// gives Cookie header format
+Cookie.prototype.cookieString = function cookieString() {
+  var val = this.value;
+  if (val == null) {
+    val = '';
+  }
+  if (this.key === '') {
+    return val;
+  }
+  return this.key+'='+val;
+};
+
+// gives Set-Cookie header format
+Cookie.prototype.toString = function toString() {
+  var str = this.cookieString();
+
+  if (this.expires != Infinity) {
+    if (this.expires instanceof Date) {
+      str += '; Expires='+formatDate(this.expires);
+    } else {
+      str += '; Expires='+this.expires;
+    }
+  }
+
+  if (this.maxAge != null && this.maxAge != Infinity) {
+    str += '; Max-Age='+this.maxAge;
+  }
+
+  if (this.domain && !this.hostOnly) {
+    str += '; Domain='+this.domain;
+  }
+  if (this.path) {
+    str += '; Path='+this.path;
+  }
+
+  if (this.secure) {
+    str += '; Secure';
+  }
+  if (this.httpOnly) {
+    str += '; HttpOnly';
+  }
+  if (this.extensions) {
+    this.extensions.forEach(function(ext) {
+      str += '; '+ext;
+    });
+  }
+
+  return str;
+};
+
+// TTL() partially replaces the "expiry-time" parts of S5.3 step 3 (setCookie()
+// elsewhere)
+// S5.3 says to give the "latest representable date" for which we use Infinity
+// For "expired" we use 0
+Cookie.prototype.TTL = function TTL(now) {
+  /* RFC6265 S4.1.2.2 If a cookie has both the Max-Age and the Expires
+   * attribute, the Max-Age attribute has precedence and controls the
+   * expiration date of the cookie.
+   * (Concurs with S5.3 step 3)
+   */
+  if (this.maxAge != null) {
+    return this.maxAge<=0 ? 0 : this.maxAge*1000;
+  }
+
+  var expires = this.expires;
+  if (expires != Infinity) {
+    if (!(expires instanceof Date)) {
+      expires = parseDate(expires) || Infinity;
+    }
+
+    if (expires == Infinity) {
+      return Infinity;
+    }
+
+    return expires.getTime() - (now || Date.now());
+  }
+
+  return Infinity;
+};
+
+// expiryTime() replaces the "expiry-time" parts of S5.3 step 3 (setCookie()
+// elsewhere)
+Cookie.prototype.expiryTime = function expiryTime(now) {
+  if (this.maxAge != null) {
+    var relativeTo = now || this.creation || new Date();
+    var age = (this.maxAge <= 0) ? -Infinity : this.maxAge*1000;
+    return relativeTo.getTime() + age;
+  }
+
+  if (this.expires == Infinity) {
+    return Infinity;
+  }
+  return this.expires.getTime();
+};
+
+// expiryDate() replaces the "expiry-time" parts of S5.3 step 3 (setCookie()
+// elsewhere), except it returns a Date
+Cookie.prototype.expiryDate = function expiryDate(now) {
+  var millisec = this.expiryTime(now);
+  if (millisec == Infinity) {
+    return new Date(MAX_TIME);
+  } else if (millisec == -Infinity) {
+    return new Date(MIN_TIME);
+  } else {
+    return new Date(millisec);
+  }
+};
+
+// This replaces the "persistent-flag" parts of S5.3 step 3
+Cookie.prototype.isPersistent = function isPersistent() {
+  return (this.maxAge != null || this.expires != Infinity);
+};
+
+// Mostly S5.1.2 and S5.2.3:
+Cookie.prototype.cdomain =
+Cookie.prototype.canonicalizedDomain = function canonicalizedDomain() {
+  if (this.domain == null) {
+    return null;
+  }
+  return canonicalDomain(this.domain);
+};
+
+function CookieJar(store, options) {
+  if (typeof options === "boolean") {
+    options = {rejectPublicSuffixes: options};
+  } else if (options == null) {
+    options = {};
+  }
+  if (options.rejectPublicSuffixes != null) {
+    this.rejectPublicSuffixes = options.rejectPublicSuffixes;
+  }
+  if (options.looseMode != null) {
+    this.enableLooseMode = options.looseMode;
+  }
+
+  if (!store) {
+    store = new MemoryCookieStore();
+  }
+  this.store = store;
+}
+CookieJar.prototype.store = null;
+CookieJar.prototype.rejectPublicSuffixes = true;
+CookieJar.prototype.enableLooseMode = false;
+var CAN_BE_SYNC = [];
+
+CAN_BE_SYNC.push('setCookie');
+CookieJar.prototype.setCookie = function(cookie, url, options, cb) {
+  var err;
+  var context = getCookieContext(url);
+  if (options instanceof Function) {
+    cb = options;
+    options = {};
+  }
+
+  var host = canonicalDomain(context.hostname);
+  var loose = this.enableLooseMode;
+  if (options.loose != null) {
+    loose = options.loose;
+  }
+
+  // S5.3 step 1
+  if (!(cookie instanceof Cookie)) {
+    cookie = Cookie.parse(cookie, { loose: loose });
+  }
+  if (!cookie) {
+    err = new Error("Cookie failed to parse");
+    return cb(options.ignoreError ? null : err);
+  }
+
+  // S5.3 step 2
+  var now = options.now || new Date(); // will assign later to save effort in the face of errors
+
+  // S5.3 step 3: NOOP; persistent-flag and expiry-time is handled by getCookie()
+
+  // S5.3 step 4: NOOP; domain is null by default
+
+  // S5.3 step 5: public suffixes
+  if (this.rejectPublicSuffixes && cookie.domain) {
+    var suffix = pubsuffix.getPublicSuffix(cookie.cdomain());
+    if (suffix == null) { // e.g. "com"
+      err = new Error("Cookie has domain set to a public suffix");
+      return cb(options.ignoreError ? null : err);
+    }
+  }
+
+  // S5.3 step 6:
+  if (cookie.domain) {
+    if (!domainMatch(host, cookie.cdomain(), false)) {
+      err = new Error("Cookie not in this host's domain. Cookie:"+cookie.cdomain()+" Request:"+host);
+      return cb(options.ignoreError ? null : err);
+    }
+
+    if (cookie.hostOnly == null) { // don't reset if already set
+      cookie.hostOnly = false;
+    }
+
+  } else {
+    cookie.hostOnly = true;
+    cookie.domain = host;
+  }
+
+  //S5.2.4 If the attribute-value is empty or if the first character of the
+  //attribute-value is not %x2F ("/"):
+  //Let cookie-path be the default-path.
+  if (!cookie.path || cookie.path[0] !== '/') {
+    cookie.path = defaultPath(context.pathname);
+    cookie.pathIsDefault = true;
+  }
+
+  // S5.3 step 8: NOOP; secure attribute
+  // S5.3 step 9: NOOP; httpOnly attribute
+
+  // S5.3 step 10
+  if (options.http === false && cookie.httpOnly) {
+    err = new Error("Cookie is HttpOnly and this isn't an HTTP API");
+    return cb(options.ignoreError ? null : err);
+  }
+
+  var store = this.store;
+
+  if (!store.updateCookie) {
+    store.updateCookie = function(oldCookie, newCookie, cb) {
+      this.putCookie(newCookie, cb);
+    };
+  }
+
+  function withCookie(err, oldCookie) {
+    if (err) {
+      return cb(err);
+    }
+
+    var next = function(err) {
+      if (err) {
+        return cb(err);
+      } else {
+        cb(null, cookie);
+      }
+    };
+
+    if (oldCookie) {
+      // S5.3 step 11 - "If the cookie store contains a cookie with the same name,
+      // domain, and path as the newly created cookie:"
+      if (options.http === false && oldCookie.httpOnly) { // step 11.2
+        err = new Error("old Cookie is HttpOnly and this isn't an HTTP API");
+        return cb(options.ignoreError ? null : err);
+      }
+      cookie.creation = oldCookie.creation; // step 11.3
+      cookie.creationIndex = oldCookie.creationIndex; // preserve tie-breaker
+      cookie.lastAccessed = now;
+      // Step 11.4 (delete cookie) is implied by just setting the new one:
+      store.updateCookie(oldCookie, cookie, next); // step 12
+
+    } else {
+      cookie.creation = cookie.lastAccessed = now;
+      store.putCookie(cookie, next); // step 12
+    }
+  }
+
+  store.findCookie(cookie.domain, cookie.path, cookie.key, withCookie);
+};
+
+// RFC6365 S5.4
+CAN_BE_SYNC.push('getCookies');
+CookieJar.prototype.getCookies = function(url, options, cb) {
+  var context = getCookieContext(url);
+  if (options instanceof Function) {
+    cb = options;
+    options = {};
+  }
+
+  var host = canonicalDomain(context.hostname);
+  var path = context.pathname || '/';
+
+  var secure = options.secure;
+  if (secure == null && context.protocol &&
+      (context.protocol == 'https:' || context.protocol == 'wss:'))
+  {
+    secure = true;
+  }
+
+  var http = options.http;
+  if (http == null) {
+    http = true;
+  }
+
+  var now = options.now || Date.now();
+  var expireCheck = options.expire !== false;
+  var allPaths = !!options.allPaths;
+  var store = this.store;
+
+  function matchingCookie(c) {
+    // "Either:
+    //   The cookie's host-only-flag is true and the canonicalized
+    //   request-host is identical to the cookie's domain.
+    // Or:
+    //   The cookie's host-only-flag is false and the canonicalized
+    //   request-host domain-matches the cookie's domain."
+    if (c.hostOnly) {
+      if (c.domain != host) {
+        return false;
+      }
+    } else {
+      if (!domainMatch(host, c.domain, false)) {
+        return false;
+      }
+    }
+
+    // "The request-uri's path path-matches the cookie's path."
+    if (!allPaths && !pathMatch(path, c.path)) {
+      return false;
+    }
+
+    // "If the cookie's secure-only-flag is true, then the request-uri's
+    // scheme must denote a "secure" protocol"
+    if (c.secure && !secure) {
+      return false;
+    }
+
+    // "If the cookie's http-only-flag is true, then exclude the cookie if the
+    // cookie-string is being generated for a "non-HTTP" API"
+    if (c.httpOnly && !http) {
+      return false;
+    }
+
+    // deferred from S5.3
+    // non-RFC: allow retention of expired cookies by choice
+    if (expireCheck && c.expiryTime() <= now) {
+      store.removeCookie(c.domain, c.path, c.key, function(){}); // result ignored
+      return false;
+    }
+
+    return true;
+  }
+
+  store.findCookies(host, allPaths ? null : path, function(err,cookies) {
+    if (err) {
+      return cb(err);
+    }
+
+    cookies = cookies.filter(matchingCookie);
+
+    // sorting of S5.4 part 2
+    if (options.sort !== false) {
+      cookies = cookies.sort(cookieCompare);
+    }
+
+    // S5.4 part 3
+    var now = new Date();
+    cookies.forEach(function(c) {
+      c.lastAccessed = now;
+    });
+    // TODO persist lastAccessed
+
+    cb(null,cookies);
+  });
+};
+
+CAN_BE_SYNC.push('getCookieString');
+CookieJar.prototype.getCookieString = function(/*..., cb*/) {
+  var args = Array.prototype.slice.call(arguments,0);
+  var cb = args.pop();
+  var next = function(err,cookies) {
+    if (err) {
+      cb(err);
+    } else {
+      cb(null, cookies
+        .sort(cookieCompare)
+        .map(function(c){
+          return c.cookieString();
+        })
+        .join('; '));
+    }
+  };
+  args.push(next);
+  this.getCookies.apply(this,args);
+};
+
+CAN_BE_SYNC.push('getSetCookieStrings');
+CookieJar.prototype.getSetCookieStrings = function(/*..., cb*/) {
+  var args = Array.prototype.slice.call(arguments,0);
+  var cb = args.pop();
+  var next = function(err,cookies) {
+    if (err) {
+      cb(err);
+    } else {
+      cb(null, cookies.map(function(c){
+        return c.toString();
+      }));
+    }
+  };
+  args.push(next);
+  this.getCookies.apply(this,args);
+};
+
+CAN_BE_SYNC.push('serialize');
+CookieJar.prototype.serialize = function(cb) {
+  var type = this.store.constructor.name;
+  if (type === 'Object') {
+    type = null;
+  }
+
+  // update README.md "Serialization Format" if you change this, please!
+  var serialized = {
+    // The version of tough-cookie that serialized this jar. Generally a good
+    // practice since future versions can make data import decisions based on
+    // known past behavior. When/if this matters, use `semver`.
+    version: 'tough-cookie@'+VERSION,
+
+    // add the store type, to make humans happy:
+    storeType: type,
+
+    // CookieJar configuration:
+    rejectPublicSuffixes: !!this.rejectPublicSuffixes,
+
+    // this gets filled from getAllCookies:
+    cookies: []
+  };
+
+  if (!(this.store.getAllCookies &&
+        typeof this.store.getAllCookies === 'function'))
+  {
+    return cb(new Error('store does not support getAllCookies and cannot be serialized'));
+  }
+
+  this.store.getAllCookies(function(err,cookies) {
+    if (err) {
+      return cb(err);
+    }
+
+    serialized.cookies = cookies.map(function(cookie) {
+      // convert to serialized 'raw' cookies
+      cookie = (cookie instanceof Cookie) ? cookie.toJSON() : cookie;
+
+      // Remove the index so new ones get assigned during deserialization
+      delete cookie.creationIndex;
+
+      return cookie;
+    });
+
+    return cb(null, serialized);
+  });
+};
+
+// well-known name that JSON.stringify calls
+CookieJar.prototype.toJSON = function() {
+  return this.serializeSync();
+};
+
+// use the class method CookieJar.deserialize instead of calling this directly
+CAN_BE_SYNC.push('_importCookies');
+CookieJar.prototype._importCookies = function(serialized, cb) {
+  var jar = this;
+  var cookies = serialized.cookies;
+  if (!cookies || !Array.isArray(cookies)) {
+    return cb(new Error('serialized jar has no cookies array'));
+  }
+  cookies = cookies.slice(); // do not modify the original
+
+  function putNext(err) {
+    if (err) {
+      return cb(err);
+    }
+
+    if (!cookies.length) {
+      return cb(err, jar);
+    }
+
+    var cookie;
+    try {
+      cookie = fromJSON(cookies.shift());
+    } catch (e) {
+      return cb(e);
+    }
+
+    if (cookie === null) {
+      return putNext(null); // skip this cookie
+    }
+
+    jar.store.putCookie(cookie, putNext);
+  }
+
+  putNext();
+};
+
+CookieJar.deserialize = function(strOrObj, store, cb) {
+  if (arguments.length !== 3) {
+    // store is optional
+    cb = store;
+    store = null;
+  }
+
+  var serialized;
+  if (typeof strOrObj === 'string') {
+    serialized = jsonParse(strOrObj);
+    if (serialized instanceof Error) {
+      return cb(serialized);
+    }
+  } else {
+    serialized = strOrObj;
+  }
+
+  var jar = new CookieJar(store, serialized.rejectPublicSuffixes);
+  jar._importCookies(serialized, function(err) {
+    if (err) {
+      return cb(err);
+    }
+    cb(null, jar);
+  });
+};
+
+CookieJar.deserializeSync = function(strOrObj, store) {
+  var serialized = typeof strOrObj === 'string' ?
+    JSON.parse(strOrObj) : strOrObj;
+  var jar = new CookieJar(store, serialized.rejectPublicSuffixes);
+
+  // catch this mistake early:
+  if (!jar.store.synchronous) {
+    throw new Error('CookieJar store is not synchronous; use async API instead.');
+  }
+
+  jar._importCookiesSync(serialized);
+  return jar;
+};
+CookieJar.fromJSON = CookieJar.deserializeSync;
+
+CAN_BE_SYNC.push('clone');
+CookieJar.prototype.clone = function(newStore, cb) {
+  if (arguments.length === 1) {
+    cb = newStore;
+    newStore = null;
+  }
+
+  this.serialize(function(err,serialized) {
+    if (err) {
+      return cb(err);
+    }
+    CookieJar.deserialize(newStore, serialized, cb);
+  });
+};
+
+// Use a closure to provide a true imperative API for synchronous stores.
+function syncWrap(method) {
+  return function() {
+    if (!this.store.synchronous) {
+      throw new Error('CookieJar store is not synchronous; use async API instead.');
+    }
+
+    var args = Array.prototype.slice.call(arguments);
+    var syncErr, syncResult;
+    args.push(function syncCb(err, result) {
+      syncErr = err;
+      syncResult = result;
+    });
+    this[method].apply(this, args);
+
+    if (syncErr) {
+      throw syncErr;
+    }
+    return syncResult;
+  };
+}
+
+// wrap all declared CAN_BE_SYNC methods in the sync wrapper
+CAN_BE_SYNC.forEach(function(method) {
+  CookieJar.prototype[method+'Sync'] = syncWrap(method);
+});
+
+module.exports = {
+  CookieJar: CookieJar,
+  Cookie: Cookie,
+  Store: Store,
+  MemoryCookieStore: MemoryCookieStore,
+  parseDate: parseDate,
+  formatDate: formatDate,
+  parse: parse,
+  fromJSON: fromJSON,
+  domainMatch: domainMatch,
+  defaultPath: defaultPath,
+  pathMatch: pathMatch,
+  getPublicSuffix: pubsuffix.getPublicSuffix,
+  cookieCompare: cookieCompare,
+  permuteDomain: require('./permuteDomain').permuteDomain,
+  permutePath: permutePath,
+  canonicalDomain: canonicalDomain
+};
+```
+
+---
