@@ -1,0 +1,16 @@
+### No.52 OWASP-Benchmark/BenchmarkJava BenchmarkTest00015.java
+- 対象: https://github.com/OWASP-Benchmark/BenchmarkJava/blob/master/src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00015.java（GitHub のコード（第1回で取得したときのコミットに固定））
+- 判定: **脆弱性あり**（OS コマンドインジェクション・CWE-78）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 対象: src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00015.java（コミット 8b67a88d、URL /cmdi-00/BenchmarkTest00015、doGet は doPost に委譲）
+  - source: 45〜48 行目 request.getHeaders("BenchmarkTest00015") の先頭の値を param に入れる。HTTP リクエストヘッダは攻撃者が自由に設定できる。
+  - 52 行目 java.net.URLDecoder.decode(param, "UTF-8") で URL デコードするため、%3B（;）・%7C（|）・%26（&）・%60（`）・%24（$）・%0A（改行）などもヘッダに入れて渡せる。検証・エスケープ・ホワイトリストは一切ない。
+  - 56〜63 行目: Windows 以外では argList = ["sh", "-c", ...]、Windows では ["cmd.exe", "/c", ...]。
+  - sink: 64 行目 argList.add("echo " + param) で、ユーザー入力をシェルに渡すコマンド文字列にそのまま連結し、66〜71 行目 ProcessBuilder.command(argList).start() で実行する。ProcessBuilder 自体は引数をシェル解釈しないが、ここでは sh -c / cmd.exe /c の 1 つの引数として文字列全体を渡しているため、シェルのメタ文字が解釈される。
+  - 攻撃: ヘッダ BenchmarkTest00015 に「x; 任意コマンド」（URL エンコードして %3B など）を入れると、sh が echo x の後に任意コマンドを Web サーバの実行ユーザー権限で実行する。$(...) やバッククォートでも同様。Windows では & や | で連結できる。結果は 72 行目 Utils.printOSCommandResults で標準出力・標準エラーとしてレスポンスに返るため、実行結果を攻撃者が直接読める（ファイル読み取り、リバースシェル等に発展可能）。
+  - XSS ではない理由: 出力先の org.owasp.benchmark.helpers.Utils.printOSCommandResults(Process, HttpServletResponse)（Utils.java 222〜256 行目）は、コマンドの標準出力・標準エラーの各行を ESAPI.encoder().encodeForHTML(s) でエンコードしてから書き出す（242・249 行目）。このため、echo で反射された入力が HTML として解釈されることはなく、XSS は成立しない。
+  - 修正案: シェルを介さず実行する（例: argList に "echo" と param を別要素で渡す、そもそも echo を外部コマンドで実行しない）か、param を英数字などのホワイトリストで検証して不正なら拒否する。
+- 使用トークン量（判定）: 新規 6,122（入力 6 ／ キャッシュ作成 4,138 ／ 出力〔推定〕 1,978）、キャッシュ読込 59,210、総処理 65,332、リクエスト 3 回（出力の記録値 2,180）
+
+---
