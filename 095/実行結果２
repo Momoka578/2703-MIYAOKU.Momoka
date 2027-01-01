@@ -1,0 +1,15 @@
+### No.95 CVE-2020-15092 TimelineJS3 (source/js/media/TL.Media.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-15092.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング・ストア型 XSS, CWE-79 / CWE-116 出力時のエンコード不備）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠: TL.Media.js の showMeta()（258〜278 行）で、タイムラインデータの media.credit と media.caption を、エスケープも無害化もせずに innerHTML に代入している。
+  - 263 行: this._el.credit.innerHTML = this.options.autolink == true ? TL.Util.linkify(this.data.credit) : this.data.credit;
+  - 270 行: this._el.caption.innerHTML = this.options.autolink == true ? TL.Util.linkify(this.data.caption) : this.data.caption;
+  - データの出どころ: タイムライン作者が用意する Google スプレッドシートの「Media Credit」「Media Caption」列（TL.ConfigFactory.js 52-53, 92-93, 257-258 行で item_data.mediacredit / mediacaption をそのまま media.credit / media.caption に入れる）、または JSON ファイルの media.credit / media.caption。途中にサニタイズ処理はない（TL.TimelineConfig.js にも無害化なし）。
+  - TL.Util.linkify（TL.Util.js 180-220 行）は URL をリンクに変えるだけで、HTML の除去・エスケープはしない。むしろ pseudoUrlPattern（www\.[\S]+）は ' を含められるため、href='…' の属性から抜け出す余地も作る。
+  - 例: credit に <img src=x onerror=...> のような HTML を入れたスプレッドシートを公開し、その URL を source に指定した埋め込みページ（Embed.js 108-125 行、262 行で TL.Timeline に渡す）を閲覧させると、メディア付きスライドが表示された時点（loadMedia → onLoaded → showMeta）で、閲覧者のブラウザのタイムライン埋め込みページのオリジン上で任意の JavaScript が実行される。
+  - 同じ型の問題として、updateMeta()（284-298 行）の credit_alternate / caption_alternate（Flickr などの外部 API から取得した値）も innerHTML に直接入る（287, 293 行）。loadErrorDisplay() の 227 行も message を innerHTML に連結している。また TL.Media.Text.js 104, 114 行の headline / text も innerHTML に直接入る（本件の主対象は credit/caption）。
+- 使用トークン量（判定）: 新規 23,090（入力 16 ／ キャッシュ作成 18,173 ／ 出力〔推定〕 4,901）、キャッシュ読込 209,115、総処理 232,205、リクエスト 8 回（出力の記録値 5,217）
+
+---
