@@ -316,7 +316,3 @@ function getPagePathname (pathname) {
 
 ---
 
-## No.61 SARD 501377 tools/eperson-list.jsp（EPersonListServlet.java、ほかに EditProfileServlet.java / register/profile-form.jsp / register/edit-profile.jsp / web.xml）
-- 対象: https://samate.nist.gov/SARD/test-cases/501377/versions/1.0.1
-- XSS 種別: 反射型（source・sink は "第2回xssの詳細"）
-- 修正したファイル: eperson-list.jsp
