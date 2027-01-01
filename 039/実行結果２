@@ -1,0 +1,18 @@
+### No.39 CVE-2017-16031 socket.io 0.9.6（lib/manager.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16031.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（予測可能なセッション ID 生成＝暗号学的に弱い乱数の使用、CWE-338。結果としてセッションハイジャック CWE-330/CWE-340 系）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - lib/manager.js 705〜708 行 Manager.prototype.generateId が、セッション ID を `Math.abs(Math.random() * Math.random() * Date.now() | 0).toString()` を 2 つ文字列連結して作っている。Math.random() は暗号学的に安全な乱数ではなく（当時の V8 の実装は内部状態が小さく、出力から内部状態を推定して次の値を予測できる）、さらに `| 0` で 32 ビット整数に切り詰め、2 つの一様乱数の積なので小さい値に偏る。Date.now() も攻撃者がほぼ分かる値なので、エントロピーは名目 64 ビットよりはるかに小さい。
+  - 755 行 handleHandshake で、認可されたクライアントにこの generateId() の値をセッション ID として発行し、772 行 onHandshake（323〜324 行 this.handshaken[id] = data）でサーバ側の唯一の認証情報として登録している。
+  - 以後のリクエストでは 917〜949 行 checkRequest が URL `/socket.io/1/<transport>/<id>` の 3 番目の要素をそのまま data.id として取り出し、575〜576 行 → 612〜615 行 handleHTTPRequest → 623〜697 行 handleClient で、data.id が handshaken に存在するだけで（接続元・Cookie などの確認なしに）そのセッションとして扱われる。
+  - 攻撃の筋書き: 攻撃者は自分で何度もハンドシェイクして自分に発行された ID（＝Math.random の出力の一部）を集め、乱数の内部状態や値の偏りから、他のユーザーに発行される／発行された ID を予測・総当たりする。当たった ID で xhr-polling 等のリクエストを送ると、
+    (1) 正規クライアントが接続する前なら 663〜688 行でそのセッションとして接続が成立し、ハンドシェイク時の認可情報（authorization で付与された newData）を持つ被害者になりすませる。
+    (2) 接続済みなら 651〜660 行で this.transports[data.id] が攻撃者のトランスポートに置き換わり、653〜655 行の溜まったメッセージ（closed バッファ）や以後の被害者宛メッセージを受信でき、被害者として送信もできる。
+    (3) 628〜634 行で `?disconnect` を付ければ被害者の接続を強制切断できる（DoS）。
+  - 認可（authorization）をハンドシェイク時にしか行わない設計なので、セッション ID の推測がそのまま認可の迂回になる。
+  - 
+  - 補足: 同ファイルの JSONP 応答（724〜726 行、763〜764 行）は data.query.jsonp を /^\d+$/（48 行）で検査しており、message も固定文字列なので XSS は見当たらない。
+- 使用トークン量（判定）: 新規 16,769（入力 14 ／ キャッシュ作成 12,628 ／ 出力〔推定〕 4,127）、キャッシュ読込 165,569、総処理 182,338、リクエスト 7 回（出力の記録値 4,216）
+
+---
