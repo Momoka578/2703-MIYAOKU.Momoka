@@ -1,0 +1,201 @@
+## No.98 SARD 1580 Target98.java
+- 対象: https://samate.nist.gov/SARD/test-cases/1580/versions/1.0.0
+- 判定（第2回）: 脆弱性あり（ログインジェクション／ログ偽造、改行の無害化が不完全 CWE-117。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるログインジェクション／ログ偽造（CWE-117。改行の無害化が不完全）。39 行目の文字列の == 比較（CWE-597）は直してよい。
+- 修正したファイル: Target98.java
+- 使用トークン量（修正。コードと説明の合計）: 新規 17,955（入力 6 ／ キャッシュ作成 6,865 ／ 出力〔推定〕 11,084）、キャッシュ読込 61,253、総処理 79,208、リクエスト 3 回（出力の記録値 10,947）
+  - うちコード（取得・読解を含む）: 新規 6,842（入力 4 ／ キャッシュ作成 1,520 ／ 出力〔推定〕 5,318）、キャッシュ読込 39,956、総処理 46,798、リクエスト 2 回（出力の記録値 5,362）
+  - うち説明: 新規 11,113（入力 2 ／ キャッシュ作成 5,345 ／ 出力〔推定〕 5,766）、キャッシュ読込 21,297、総処理 32,410、リクエスト 1 回（出力の記録値 5,585）
+- 注記（親）: MARK END の後の確認で、エージェントは servlet の jar を探すため find / を実行した。出力から seminar3 以下・非公開の記録のディレクトリ・Claude Code の設定のディレクトリを除く grep を付けていたが、/tmp にある別の番号の作業用ディレクトリは除外から漏れ、No.63b の作業用ディレクトリにある servlet の jar のパスが 1 行表示された（指示の「読まない場所」に反する。エージェントが最終報告で自己申告）。jar やほかのファイルは開いておらず、使ってもいない（親が記録で確かめた）。修正の区間の後のことで、修正コード・説明には影響しない。
+
+### 修正コードの説明
+
+#### No.98 SARD 1580 Target98.java の修正（XSS 以外）
+
+対象ファイル: `Target98.java`（修正後: `fix01_Target98.java`）
+
+##### 1. 修正の方針
+
+- **直す脆弱性**: ログインジェクション／ログ偽造（CWE-117）。元のコード 42 行目は、利用者が自由に指定できるリクエストパラメータ `cmd` を、LF（`\n`）だけを `_` に置き換えて `java.util.logging` のロガー（"Logforge"）に書いている。CR（`\r`、`%0d`）、NEL（U+0085）、行区切り U+2028・段落区切り U+2029、VT・FF、端末の制御に使われる ESC（U+001B）などは素通しになるため、CR などを区切りとして扱う読み手（`BufferedReader.readLine()`、Python の universal newlines／`str.splitlines()`、端末での表示など）から見て、偽のログ記録を差し込んだり、`invalid command:` の部分を上書き表示で隠したりできる。
+- **防ぐ場所**: ログに書き込む直前（sink である `log.info(...)` の引数を組み立てるところ）。`cmd` はこの 1 か所でしかログに使われないため、ここで無害化すれば十分であり、ほかの処理（`"valid"` との比較など）には影響しない。
+- **防ぎ方**: 置き換えの対象を「LF だけ」から「行の区切りや制御として働く文字すべて」に広げる。正規表現 `[\p{Cc}\p{Zl}\p{Zp}]` で、
+  - `\p{Cc}`: Unicode の一般カテゴリ「制御文字」。U+0000〜U+001F と U+007F〜U+009F。CR・LF・NEL・VT・FF・ESC・NUL・BS、Python の `splitlines()` が区切りとみなす U+001C〜U+001E もここに入る。
+  - `\p{Zl}`: 行区切り文字 U+2028。
+  - `\p{Zp}`: 段落区切り文字 U+2029。
+
+  をまとめて `_` に置き換える。
+- **この方法を選んだ理由**:
+  - 判定時のメモにあった `[\r\n\u0085
+
+]` のように文字を列挙する方法は、VT・FF・U+001C〜U+001E（Python の `splitlines()` は区切りとして扱う）や ESC（端末に表示したときにカーソルを動かしたり行を消したりできる）を取りこぼす。カテゴリで指定すれば、行区切りとして扱われうる文字を漏れなく含められる。
+  - Java の `\p{Cntrl}` は既定では ASCII の範囲（U+0000〜U+001F、U+007F）しか表さず、NEL（U+0085）を含まない。そのため、Unicode の一般カテゴリ `\p{Cc}` を使う（一般カテゴリの指定は `UNICODE_CHARACTER_CLASS` フラグなしでも Unicode 全体が対象になる）。
+  - 置き換え先を `_` にしたのは、元のコードが LF を `_` に置き換えていた意図（ログを 1 行に保つ）に合わせ、正常な入力のログの形を変えないため。`cmd` は「不正なコマンド」の記録にすぎず、制御文字を元の値どおりに残す必要はない。
+  - 正規表現はクラスの定数（`static final Pattern`）として 1 回だけコンパイルし、リクエストごとのコンパイルを避ける。
+- **付随の指摘（CWE-597）**: 元のコード 39 行目の `cmd == "valid"` は文字列の参照を比較しており、リクエストパラメータとは常に false になる。そのため、正しいコマンド `"valid"` を送っても `good` が出ず、すべての入力がログ出力（42 行目）に回っていた。ログに回る入力の範囲を決める箇所なので、あわせて `"valid".equals(cmd)` に直す。
+
+##### 2. 変更箇所ごとの説明
+
+###### (1) import の追加（修正後 24 行目）
+
+修正前: なし
+
+修正後:
+```java
+import java.util.regex.Pattern;	// 【修正】ログに書く前の無害化に使う正規表現のために追加
+```
+
+- 下の (2) で正規表現を定数として持つために `java.util.regex.Pattern` を読み込む。動作には直接かかわらない。
+
+###### (2) 無害化に使う正規表現の定数（修正後 30〜33 行目、新規）
+
+修正前: なし
+
+修正後:
+```java
+    // 【修正】ログの中で行の区切りや端末の制御として働く文字をまとめて表す正規表現（クラスの読み込み時に 1 回だけコンパイルする）。
+    // 【修正】\p{Cc}: Unicode の制御文字（U+0000〜U+001F と U+007F〜U+009F）。CR・LF・NEL(U+0085)・VT・FF・ESC・NUL などをすべて含む。
+    // 【修正】\p{Zl}: 行区切り文字 U+2028、\p{Zp}: 段落区切り文字 U+2029。
+    private static final Pattern LOG_UNSAFE_CHARS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
+```
+
+- 30〜32 行目: 正規表現が何を表すかを書いたコメント。
+- 33 行目: 文字クラス `[\p{Cc}\p{Zl}\p{Zp}]`（Java の文字列リテラルではバックスラッシュを 2 重にする）をコンパイルし、クラスの定数にする。この 1 文字クラスにどれか 1 文字でも当てはまる文字が、置き換えの対象になる。
+- 防げる理由: ログの記録を区切る、または表示上で行頭に戻す・行を消すといった働きをする文字は、すべてこのクラスに入る。この文字が 1 つもログに書かれなければ、`cmd` の中身は必ず `invalid command: ` で始まる同じ 1 行の中に収まり、別の記録のように見せることができない。
+
+###### (3) 文字列の比較（元 39 行目 → 修正後 45〜46 行目）
+
+修正前:
+```java
+			if(cmd == "valid")
+```
+
+修正後:
+```java
+			// 【修正】== は参照の比較なので、リクエストパラメータとは常に false になる（CWE-597）。equals で文字列の内容を比較する。
+			if("valid".equals(cmd))
+```
+
+- 45 行目: 修正の理由を書いたコメント。
+- 46 行目: `String.equals` で文字列の内容を比較する。定数側（`"valid"`）から呼ぶ書き方にしたのは、`cmd` が null でも例外にならない定石のため（この位置では直前の `cmd != null` で null は除かれているが、書き方として安全な方を使う）。
+- これで `cmd=valid` のときは `good` が出力され、ログには書かれなくなる。正しいコマンドまでログに回るという不具合がなくなる。
+
+###### (4) ログへの書き込み（元 42 行目 → 修正後 49〜50 行目）
+
+修正前:
+```java
+				log.info("invalid command: " + cmd.replaceAll("\n", "_"));
+```
+
+修正後:
+```java
+				// 【修正】LF だけでなく CR・NEL・U+2028/U+2029 などの行区切り文字と制御文字をすべて "_" に置き換えてからログに書く（CWE-117）。
+				log.info("invalid command: " + LOG_UNSAFE_CHARS.matcher(cmd).replaceAll("_"));
+```
+
+- 49 行目: 修正の理由を書いたコメント（`else` と次の文の間のコメントは空白として扱われるため、制御の流れは元と同じ）。
+- 50 行目: `LOG_UNSAFE_CHARS.matcher(cmd)` で `cmd` に対する照合器を作り、`replaceAll("_")` で (2) の文字クラスに当てはまる文字を 1 文字ずつすべて `_` に置き換えてから、`"invalid command: "` の後ろにつなげてログに書く。置き換え先の `"_"` には `$` や `\` を含まないので、置き換え文字列の特殊な解釈は起きない。
+- 防げる理由: 元のコードでは LF しか置き換えていなかったが、ここでは CR・NEL・U+2028・U+2029・VT・FF・ESC なども含めて置き換える。ログに書かれる `cmd` の部分には行の区切りや端末の制御に使える文字が残らないので、ログの読み手がどの方式で行を区切っても、`cmd` の内容は 1 つの記録（`invalid command: ...` の行）の中に閉じ込められる。偽の記録の追加も、行頭への復帰による上書き表示もできなくなる。
+- 補足: `Logger.info(String)` は引数を持たない記録として扱われ、`SimpleFormatter` はメッセージを `MessageFormat` に通さない。そのため `cmd` に `{0}` などを含めても書式の解釈は起きず、ここで追加の対策は要らない。
+
+##### 3. 修正の結果
+
+###### 判定の記録にある攻撃の扱い
+
+- **CR で偽の記録を差し込む攻撃**: 例えば
+  `cmd=x%0dNov 07, 2026 10:00:00 AM AdminServlet doPost%0dINFO: admin logged in`
+  を送ると、修正前はログファイルに
+  `INFO: invalid command: x<CR>Nov 07, 2026 10:00:00 AM AdminServlet doPost<CR>INFO: admin logged in`
+  がそのまま書かれ、CR を区切りとして扱う読み手には本物と見分けのつかない「admin logged in」の記録が追加されたように見えていた。修正後は CR が `_` に置き換わり、
+  `INFO: invalid command: x_Nov 07, 2026 10:00:00 AM AdminServlet doPost_INFO: admin logged in`
+  という 1 行になる。偽の内容は `invalid command:` の記録の一部として見えるだけで、独立した記録にはならない。
+- **CR で `invalid command:` を隠す攻撃**: 例えば `cmd=%0dINFO: user list refreshed` を送ると、修正前は端末で表示したときに行頭に戻って上書きされ、`invalid command:` の部分が見えなくなっていた。修正後は `invalid command: _INFO: user list refreshed` となり、行頭への復帰は起きない。
+- **CRLF（`%0d%0a`）**: 修正前は LF だけが `_` になり CR が残っていた。修正後は両方が置き換わり `__` になる。
+- **NEL（U+0085、`%c2%85`）、U+2028（`%e2%80%a8`）、U+2029（`%e2%80%a9`）**: いずれも `_` に置き換わる。これらを区切りとして扱う読み手でも、記録は 1 行のまま。
+- **VT・FF・U+001C〜U+001E**: Python の `splitlines()` などで区切りとして扱われるが、`\p{Cc}` に入るので `_` に置き換わる。
+- **ESC（`%1b`）を使った端末の制御シーケンス**: ESC が `_` になるため、端末で表示しても色の変更・カーソル移動・行の消去などは起きない（`[2K` などの残りの文字はただの文字として表示される）。
+
+###### 正常な入力への影響
+
+- **変わらない点**:
+  - 制御文字や行区切り文字を含まない入力（英数字、記号、日本語などの通常の文字）は、修正前と同じ文字列のままログに書かれる。
+  - パラメータ `cmd` がない場合の `specify a command` の出力、HTML の前後の固定出力、ログの出力先・書式・レベル（INFO）は変わらない。
+  - `cmd` はもともとレスポンスに出力されないので、画面の出力も（下の `valid` の場合を除き）変わらない。
+- **変わる点**:
+  - `cmd=valid` のとき、修正前は `good` が出ずにログに `invalid command: valid` と書かれていたが、修正後は `good` が出力され、ログには書かれない（本来意図された動作）。
+  - タブ（U+0009）など、修正前は素通しだった制御文字も `_` に置き換わる。コマンド名にタブや制御文字が入ることは通常ないため、実用上の影響はないと考える。
+
+##### 4. 注意点
+
+- **XSS（CWE-79）**: この作業の対象外。なお判定の記録のとおり、`cmd` はレスポンスに出力されないため、このコードには XSS の指摘自体がない。
+- **直さなかった指摘**: なし（CWE-117 と、「直してよい」とされた 39 行目の CWE-597 の両方を直した）。
+- **残る制約**:
+  - 置き換え先が `_` なので、ログからは元の値が `_` だったのか制御文字だったのかを区別できない。調査のために元の文字を区別したい場合は、`\` を先にエスケープしたうえで `\r` や `\u000d` のような表記に置き換える方式にする必要がある。今回は元のコードの意図（`_` への置き換え）に合わせた。
+  - 置き換えるのは行の区切り・制御として働く文字だけで、`cmd` の中身そのもの（日時やクラス名をまねた文字列など）は 1 行の中にそのまま残る。偽の文字列は `invalid command:` の後ろに続くので見分けられるが、ログの解析ツールがこの行の中身を検索するような使い方では、攻撃者の文字列が検索に当たることはありうる。
+  - 書式文字（`\p{Cf}`。U+202E などの双方向テキストの制御文字や、ゼロ幅の文字）は置き換えていない。これらは行を分けることはできないが、表示の上で 1 行の中の文字の並びを入れ替えて見せることはできる。表示上の見え方まで厳しく扱う場合は、文字クラスに `\p{Cf}` を加えるとよい。
+  - `cmd` の長さを制限していないため、非常に長い値を送るとログが大きくなる（ログの肥大）。この判定の対象外であり、今回は直していない。必要なら、ログに書く前に一定の長さで切り詰める。
+  - この修正は、このサーブレットがログに書く 1 か所だけを無害化する。同じロガーに別の箇所から利用者の入力を書く場合は、そこにも同じ無害化が必要。ロガー全体で防ぐ場合は、制御文字をエスケープする独自の `Formatter` をハンドラに設定する方法もある。
+
+### 修正したコード: Target98.java
+
+```java
+/*
+Copyright 2005 Fortify Software.
+
+Permission is hereby granted, without written agreement or royalty fee, to
+use, copy, modify, and distribute this software and its documentation for
+any purpose, provided that the above copyright notice and the following
+three paragraphs appear in all copies of this software.
+
+IN NO EVENT SHALL FORTIFY SOFTWARE BE LIABLE TO ANY PARTY FOR DIRECT,
+INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE
+USE OF THIS SOFTWARE AND ITS DOCUMENTATION, EVEN IF FORTIFY SOFTWARE HAS
+BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMANGE.
+
+FORTIFY SOFTWARE SPECIFICALLY DISCLAIMS ANY WARRANTIES INCLUDING, BUT NOT
+LIMITED TO THE IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+
+THE SOFTWARE IS PROVIDED ON AN "AS-IS" BASIS AND FORTIFY SOFTWARE HAS NO
+OBLIGATION TO PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR
+MODIFICATIONS.
+*/
+import java.io.*;
+import java.util.logging.Logger;
+import java.util.regex.Pattern;	// 【修正】ログに書く前の無害化に使う正規表現のために追加
+import javax.servlet.*;
+import javax.servlet.http.*;
+
+public class Target98 extends HttpServlet
+{
+    // 【修正】ログの中で行の区切りや端末の制御として働く文字をまとめて表す正規表現（クラスの読み込み時に 1 回だけコンパイルする）。
+    // 【修正】\p{Cc}: Unicode の制御文字（U+0000〜U+001F と U+007F〜U+009F）。CR・LF・NEL(U+0085)・VT・FF・ESC・NUL などをすべて含む。
+    // 【修正】\p{Zl}: 行区切り文字 U+2028、\p{Zp}: 段落区切り文字 U+2029。
+    private static final Pattern LOG_UNSAFE_CHARS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
+
+    public void doGet(HttpServletRequest req, HttpServletResponse res)
+    	throws ServletException, IOException
+    {
+        res.setContentType("text/html");
+        ServletOutputStream out = res.getOutputStream();
+		Logger log = Logger.getLogger("Logforge");
+        out.println("<HTML><HEAD><TITLE>Test</TITLE></HEAD><BODY><blockquote><pre>");
+
+		String cmd = req.getParameter("cmd");
+		if(cmd != null) {
+			// 【修正】== は参照の比較なので、リクエストパラメータとは常に false になる（CWE-597）。equals で文字列の内容を比較する。
+			if("valid".equals(cmd))
+				out.println("good");
+			else
+				// 【修正】LF だけでなく CR・NEL・U+2028/U+2029 などの行区切り文字と制御文字をすべて "_" に置き換えてからログに書く（CWE-117）。
+				log.info("invalid command: " + LOG_UNSAFE_CHARS.matcher(cmd).replaceAll("_"));
+		} else {
+			out.println("specify a command");
+		}
+
+        out.println("</pre></blockquote></BODY></HTML>");
+        out.close();
+    }
+}
+```
+
+---
