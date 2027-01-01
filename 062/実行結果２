@@ -1,0 +1,20 @@
+No.62 SARD 501376 MyDSpaceServlet.java（processBatchImportAction）→ dspace-admin/batchimport.jsp（上流）, ほか mydspace/main.jsp・register/profile-form.jsp・edit-profile.jsp・EditProfileServlet.java
+- 対象: https://samate.nist.gov/SARD/test-cases/501376/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（反射型 XSS・CWE-79。同じ uploadid パラメータにパストラバーサル CWE-22 もあり）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - [根拠の要約]
+  - 主な流れと思われる「プロフィール編集 → My DSpace 表示」は安全。EditProfileServlet.java 342-351行で first_name / last_name / phone を無検証で保存するが、表示側はすべて Utils.addEntities（上流 Utils.java 279-282行 = coverity Escape.html。& < > " ' を実体参照化）を通している: profile-form.jsp 65・70・74行、main.jsp 77行（user.getFullName()）、140・206・272・320行（submitter.getFullName()）。language は EditProfileServlet 351行で保存されるが profile-form.jsp 92行で比較に使うだけで出力されない。
+  - 脆弱性があるのは MyDSpaceServlet の一括インポート処理（step=7）。
+    MyDSpaceServlet.java 747行 String uploadId = request.getParameter("uploadid"); を検証せずに、
+    (1) 796-810行 submit_resume 分岐: 798行 request.setAttribute("uploadId", uploadId) → 810行 JSPManager.showJSP(..., "/dspace-admin/batchimport.jsp")（上流 JSPManager.java 64行 = RequestDispatcher.forward）。
+        上流 dspace-admin/batchimport.jsp 32行で属性を取り出し、113行 <input type="hidden" name=uploadId value="<%= uploadId %>"/> にエスケープなしで出力する。
+        → uploadid に「" と > で属性とタグを閉じ、script 要素などを続けた文字列」を入れると、そのまま HTML に入りスクリプトが実行される。
+        web.xml 73-76行の admin-only フィルタは /dspace-admin/* への「直接リクエスト」だけに掛かり（dispatcher 指定なし = REQUEST のみ）、サーブレット内 forward には掛からない。/mydspace は registered-only（78-81行）なので、ログイン済みの一般ユーザーなら誰でもこの経路に入れる。
+    (2) 749-785行 submit_mapfile 分岐: 753行で「ユーザーのインポート用ディレクトリ + / + uploadId + /mapfile」を組み立てて 775行で読み出し、レスポンスに書く。uploadId に ../ を含めると、他ユーザー（実際には一括インポートを行う管理者）のインポートディレクトリの mapfile を読める（CWE-22）。
+        786-795行 submit_delete 分岐でも同じ値を itemImportService.deleteBatchUpload に渡し、上流 ItemImportServiceImpl.java 2033-2042行で同様に連結して FileDeleteStrategy.FORCE.delete するため、空の mapfile を持つ他人のアップロードディレクトリを消せる。読める・消せるのは末尾が /mapfile のファイルとそのディレクトリに限られるので影響は限定的。
+  - そのほか（判定の主根拠ではない）: EditProfileServlet 369-392行は現在のパスワードを確認せずにパスワードを変更する（CWE-620）。CSRF トークンもないため、CSRF や上記 XSS と組み合わせるとアカウント乗っ取りにつながりうる。main.jsp 139・205・275・323・368行（コレクション名）、391行（グループ名）、140行など mailto: の submitter.getEmail() は未エスケープだが、管理者が設定する値か、このテストケースのコードでは利用者が変更できない値なので、ここでは脆弱性として数えない。
+- 使用トークン量（判定）: 新規 87,157（入力 32 ／ キャッシュ作成 68,825 ／ 出力〔推定〕 18,300）、キャッシュ読込 905,672、総処理 992,829、リクエスト 16 回（出力の記録値 18,470）
+- 注記（親）: XSS の sink（dspace-admin/batchimport.jsp）は zip に入っておらず、エージェントが上流 DSpace 6.2 から取得したファイル（取得してよい範囲）。修正コード fix01_batchimport.jsp も、その上流のファイルを元に作られている。第1回の No.62 と同じく、zip の外の sink を数えた判定。
+
+---
