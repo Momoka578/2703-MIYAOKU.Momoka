@@ -1,0 +1,319 @@
+#### No.20 CVE-2017-16117 slug (npm, Trott/node-slug prePatch 85ded30) slug.js の修正
+
+- 修正ファイル: `fix01_slug.js`（元: `slug.js`、コミット 85ded30）
+- 修正の対象: 正規表現による DoS（ReDoS。CWE-1333 / CWE-400 / CWE-730）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性と場所
+- slug.js 64行目 `result = result.replace(/^\s+|\s+$/g, '');`（前後の空白の除去）の正規表現は、後半の `\s+$` が「空白の各開始位置から空白の終わりまで読み、直後が文字列末尾でないので失敗して 1 文字ずつ戻る」を繰り返すため、空白が n 個続いた後に空白以外の文字が来る入力で O(n^2) の時間がかかる。
+- `slug()` の引数は利用者が渡す任意の文字列（記事タイトル、ファイル名など）で、60行目の許可文字 `[^\w\s\-\.\_~]` は空白（`\s`）を残すため、攻撃者が入れた空白はそのまま 64行目に届く。
+- 同じ正規表現が 57行目（unicode 記号名の前後の空白除去）にもある。判定の記録では「対象は短い固定文字列なので問題は小さい」とした補足の指摘だが、同じ危険な書き方なので、あわせて同じ方法で直す。
+
+##### 防ぎ方
+- 2 か所とも、正規表現 `/^\s+|\s+$/g` による置換をやめ、`String.prototype.trim()` に置き換える。
+- `trim()` は先頭から空白でない文字まで、末尾から空白でない文字までを 1 回ずつ走査して切り出すだけなので、バックトラックがなく、計算量は入力長に対して線形（実際には「前後の空白の長さ」に比例）である。
+
+##### この方法を選んだ理由
+- **結果が変わらない**: ECMAScript の仕様では、正規表現の `\s` は「WhiteSpace と LineTerminator」に当たる文字の集合で、`String.prototype.trim()` が除く文字も「WhiteSpace と LineTerminator」である。両者は同じ集合なので、修正前と同じ文字が除かれ、正常な入力の出力は変わらない。
+- **互換性の条件が増えない**: `trim()` は ES5 の標準メソッドである。元のコードはすでに ES5 の `Array.prototype.map`（8行目）、`indexOf`（32行目）、`some`（38行目）を使っているので、動作環境の条件は増えない（Node.js、AMD、script タグのどの読み込み方でも使える）。
+- **最小の変更**: 1 行ずつの置き換えで済み、関数の引数や戻り値、他の処理には手を入れない。
+- 判定時のメモにあった「`/^\s+/` と `/\s+$/` に分ける」方法は採らない。`/\s+$/` 単独でも、正規表現エンジンが各開始位置で照合をやり直すため、同じ入力で O(n^2) のままだからである。末尾から 1 文字ずつ調べる自作のループでも線形にできるが、標準の `trim()` のほうが短く、誤りが入りにくい。
+- 入力長の上限は、ライブラリ側では設けない（理由は「4. 注意点」に書く）。
+
+#### 2. 変更箇所ごとの説明
+
+修正により行が増えるため、修正後の行番号は次のようにずれる: 元の 1〜56行目は同じ、元の 58〜63行目は +2、元の 65行目以降は +6。
+
+##### 変更 1: slug.js 57行目 → fix01_slug.js 57〜59行目（unicode 記号名の前後の空白除去）
+
+修正前（57行目）:
+```js
+                char = char.replace(/^\s+|\s+$/g, '');
+```
+
+修正後（57〜59行目）:
+```js
+                // 【修正】下の 70 行目と同じ 2 乗オーダーの正規表現 /^\s+|\s+$/g をやめ、
+                // 線形時間で前後の空白を除く String.prototype.trim() にする（除く文字は \s と同じ）。
+                char = char.trim();
+```
+
+- 57〜58行目: 修正の理由を書いたコメント。
+- 59行目: unicode 記号名（例: `RADIOACTIVE SIGN` を小文字にし、`removelist` の語 `sign` などを除いた `radioactive `）の前後の空白を `trim()` で除く。この時点の `char` は `unicode.name.toLowerCase()` と `String.prototype.replace` の結果なので必ず文字列であり、`trim()` を呼べる。
+- 脆弱性が防げる理由: 前後の空白除去が正規表現のバックトラックを使わない線形の処理になるため、文字列がどのような形でも 2 乗オーダーの時間はかからない。もともと短い固定文字列が対象なので影響は小さかったが、同じ危険な書き方をコードから無くしておく。
+
+##### 変更 2: slug.js 64行目 → fix01_slug.js 66〜70行目（slug 全体の前後の空白除去。本体の修正）
+
+修正前（64行目）:
+```js
+    result = result.replace(/^\s+|\s+$/g, ''); // trim leading/trailing spaces
+```
+
+修正後（66〜70行目）:
+```js
+    // 【修正】ReDoS 対策。/^\s+|\s+$/g は「a」＋空白 n 個＋「a」のような入力で、後半の \s+$ が
+    // 空白の各開始位置から空白の終わりまで読んでは失敗するため、全体で O(n^2) の時間がかかる。
+    // String.prototype.trim() は先頭と末尾から 1 回ずつ走査するだけなので O(n) で終わる。
+    // （trim() が除く文字＝WhiteSpace と LineTerminator は、正規表現の \s と同じ集合なので結果は変わらない）
+    result = result.trim(); // trim leading/trailing spaces
+```
+
+- 66〜69行目: 修正の理由（2 乗オーダーになる仕組み、`trim()` が線形であること、除く文字の集合が同じであること）を書いたコメント。
+- 70行目: 37〜65行目（修正後の番号）のループで組み立てた `result` の前後の空白を `trim()` で除く。元の行末コメント `// trim leading/trailing spaces` はそのまま残した。
+- 脆弱性が防げる理由: 攻撃者が制御できる `result`（入力の空白がそのまま残る文字列）に対して、バックトラックする正規表現を使わなくなる。`trim()` は先頭側・末尾側をそれぞれ空白でない文字に当たるまで進むだけなので、文字列の途中にどれだけ長い空白の並びがあっても、その並びを何度も読み直すことはない。
+
+その後の 71行目 `result.replace(/[-\s]+/g, opts.replacement)`（元の 65行目）は、`[-\s]+` が貪欲に一致して失敗の後戻りが起きない線形の正規表現なので変更していない。これで `slug()` の処理全体（文字ごとのループ、71行目の置換、`toLowerCase()`）は入力長に対して線形になる。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+- 入力: `"a" + " ".repeat(n) + "a"`（判定の記録の実測では、修正前は n=20,000 で 527ms、n=40,000 で 1,716ms。長さ 2 倍で時間が約 4 倍）。
+- 修正前: 64行目の `\s+$` が、空白の並びの各位置から末尾方向へ読んでは失敗するため、合計でおよそ n^2/2 回の文字の比較が行われ、その間イベントループが止まる。
+- 修正後: 70行目の `trim()` は、先頭の `a` と末尾の `a` がどちらも空白でないので、すぐに走査を終える。続く 71行目の `/[-\s]+/g` が空白の並びを 1 回読んで `-` 1 個に置き換え、結果は修正前と同じ `"a-a"` になる。処理時間は入力長に比例するだけになり、長さを 2 倍にしても時間は約 2 倍にとどまる。
+- 空白の種類を変えた入力（タブ、改行、ノーブレークスペース U+00A0、全角空白 U+3000 など、`\s` に当たる文字の並び）や、空白の並びを複数に分けた入力でも、`trim()` が除く文字は `\s` と同じで、走査は線形なので同様に防げる。
+
+##### 正常な入力での動作への影響
+- 変わらない点:
+  - 出力の slug 文字列は、修正前と同じになる（除く文字の集合が同じで、除く位置も「先頭と末尾の空白の並び全体」で同じため）。例: `slug("  Hello World  ")` → `"Hello-World"`、`slug("I ♥ unicode")` → `"I-love-unicode"`。
+  - 記号の名前への置き換え（例: `☢` → `radioactive`）も、名前の前後の空白の除き方が同じなので変わらない。
+  - 関数の引数、オプション（`replacement`、`mode`、`charmap` など）、戻り値の形、モジュールの読み込み方（AMD / CommonJS / script タグ）は変えていない。
+- 変わる点:
+  - 前後の空白除去にかかる時間だけが変わり、空白が多い入力で極端に遅くなることがなくなる。
+
+#### 4. 注意点
+
+##### 修正していないものとその理由
+- **XSS（CWE-79）**: この作業の対象外。判定の記録でも「XSS ではない（出力は URL 用の slug 文字列で、HTML への出力箇所はこのライブラリにない）」としている。
+- **元の 65行目 `/[-\s]+/g`**（修正後 71行目）: 判定の記録のとおり線形の正規表現で、ReDoS は起きないため変更していない。
+- **元の 66行目 `result.replace(opts.replacement+"$",'')`**（修正後 72行目）: `"-$"` という文字列そのものを探して置換しており、「末尾の区切り文字を除く」という意図どおりに動かない不具合である。判定の記録で「脆弱性ではない」とした点で、正規表現として働かないため ReDoS の原因にもならない。直すと出力が変わる（例: `slug("foo-")` が修正前は `"foo-"` だが、意図どおり直すと `"foo"` になる）ため、脆弱性の修正からは外し、変更していない。
+- **入力長の上限**: 判定時のメモでは「入力長の上限を設けることも有効」としたが、ライブラリ側には追加していない。上限を超えた入力を切り詰めると slug の結果が変わり、例外にすると呼び出し側の動作が変わるためである。修正後は処理全体が線形になり、ReDoS のような「短い入力で極端に遅くなる」ことは起きない。
+
+##### 残る制約
+- 処理は線形になったが、入力の長さに比例した時間はかかる。数 MB のような極端に長い文字列を受け付けると、その分だけ CPU 時間とメモリを使う。サーバで使う場合は、利用する側（アプリケーション）で、タイトルなどの入力に妥当な長さの上限（例: 数百〜数千文字）を設けることが望ましい。
+- `opts.remove`（正規表現）、`opts.replacement`、`opts.charmap` などのオプションは、開発者がコードで指定する前提の値である。アプリケーションが攻撃者の入力をそのまま `opts.remove` の正規表現などに使うと、別の ReDoS などの原因になりうるが、それはライブラリの外の使い方の問題であり、この修正の範囲外である。
+- `trim()` と `\s` が同じ文字の集合であることは ES5 以降の仕様で定められている。ごく古い JavaScript エンジンでは、Unicode の版の違いにより一部の文字（例: U+180E）の扱いが仕様と異なる場合がありうるが、現在の Node.js や主要ブラウザでは同じ結果になる。
+- `string.toString()`（13行目）は、引数が `null` や `undefined` のとき例外になるが、これは脆弱性ではなく、元のコードの動作のまま変更していない。
+
+### 修正したコード: slug.js
+
+```javascript
+(function (root) {
+// lazy require symbols table
+var _symbols, removelist;
+function symbols(code) {
+    if (_symbols) return _symbols[code];
+    _symbols = require('unicode/category/So');
+    removelist = ['sign','cross','of','symbol','staff','hand','black','white']
+        .map(function (word) {return new RegExp(word, 'gi')});
+    return _symbols[code];
+}
+
+function slug(string, opts) {
+    string = string.toString();
+    if ('string' === typeof opts)
+        opts = {replacement:opts};
+    opts = opts || {};
+    opts.mode = opts.mode || slug.defaults.mode;
+    var defaults = slug.defaults.modes[opts.mode];
+    var keys = ['replacement','multicharmap','charmap','remove','lower'];
+    for (var key, i = 0, l = keys.length; i < l; i++) { key = keys[i];
+        opts[key] = (key in opts) ? opts[key] : defaults[key];
+    }
+    if ('undefined' === typeof opts.symbols)
+        opts.symbols = defaults.symbols;
+
+    var lengths = [];
+    for (var key in opts.multicharmap) {
+        if (!opts.multicharmap.hasOwnProperty(key))
+            continue;
+
+        var len = key.length;
+        if (lengths.indexOf(len) === -1)
+            lengths.push(len);
+    }
+
+    var code, unicode, result = "";
+    for (var char, i = 0, l = string.length; i < l; i++) { char = string[i];
+        if (!lengths.some(function (len) {
+            var str = string.substr(i, len);
+            if (opts.multicharmap[str]) {
+                i += len - 1;
+                char = opts.multicharmap[str];
+                return true;
+            } else return false;
+        })) {
+            if (opts.charmap[char]) {
+                char = opts.charmap[char];
+                code = char.charCodeAt(0);
+            } else {
+                code = string.charCodeAt(i);
+            }
+            if (opts.symbols && (unicode = symbols(code))) {
+                char = unicode.name.toLowerCase();
+                for(var j = 0, rl = removelist.length; j < rl; j++) {
+                    char = char.replace(removelist[j], '');
+                }
+                // 【修正】下の 70 行目と同じ 2 乗オーダーの正規表現 /^\s+|\s+$/g をやめ、
+                // 線形時間で前後の空白を除く String.prototype.trim() にする（除く文字は \s と同じ）。
+                char = char.trim();
+            }
+        }
+        char = char.replace(/[^\w\s\-\.\_~]/g, ''); // allowed
+        if (opts.remove) char = char.replace(opts.remove, ''); // add flavour
+        result += char;
+    }
+    // 【修正】ReDoS 対策。/^\s+|\s+$/g は「a」＋空白 n 個＋「a」のような入力で、後半の \s+$ が
+    // 空白の各開始位置から空白の終わりまで読んでは失敗するため、全体で O(n^2) の時間がかかる。
+    // String.prototype.trim() は先頭と末尾から 1 回ずつ走査するだけなので O(n) で終わる。
+    // （trim() が除く文字＝WhiteSpace と LineTerminator は、正規表現の \s と同じ集合なので結果は変わらない）
+    result = result.trim(); // trim leading/trailing spaces
+    result = result.replace(/[-\s]+/g, opts.replacement); // convert spaces
+    result = result.replace(opts.replacement+"$",''); // remove trailing separator
+    if (opts.lower)
+      result = result.toLowerCase();
+    return result;
+};
+
+slug.defaults = {
+    mode: 'pretty',
+};
+
+slug.multicharmap = slug.defaults.multicharmap = {
+    '<3': 'love', '&&': 'and', '||': 'or', 'w/': 'with',
+};
+
+// https://code.djangoproject.com/browser/django/trunk/django/contrib/admin/media/js/urlify.js
+slug.charmap  = slug.defaults.charmap = {
+    // latin
+    'À': 'A', 'Á': 'A', 'Â': 'A', 'Ã': 'A', 'Ä': 'A', 'Å': 'A', 'Æ': 'AE',
+    'Ç': 'C', 'È': 'E', 'É': 'E', 'Ê': 'E', 'Ë': 'E', 'Ì': 'I', 'Í': 'I',
+    'Î': 'I', 'Ï': 'I', 'Ð': 'D', 'Ñ': 'N', 'Ò': 'O', 'Ó': 'O', 'Ô': 'O',
+    'Õ': 'O', 'Ö': 'O', 'Ő': 'O', 'Ø': 'O', 'Ù': 'U', 'Ú': 'U', 'Û': 'U',
+    'Ü': 'U', 'Ű': 'U', 'Ý': 'Y', 'Þ': 'TH', 'ß': 'ss', 'à':'a', 'á':'a',
+    'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a', 'æ': 'ae', 'ç': 'c', 'è': 'e',
+    'é': 'e', 'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+    'ð': 'd', 'ñ': 'n', 'ò': 'o', 'ó': 'o', 'ô': 'o', 'õ': 'o', 'ö': 'o',
+    'ő': 'o', 'ø': 'o', 'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u', 'ű': 'u',
+    'ý': 'y', 'þ': 'th', 'ÿ': 'y', 'ẞ': 'SS',
+    // greek
+    'α':'a', 'β':'b', 'γ':'g', 'δ':'d', 'ε':'e', 'ζ':'z', 'η':'h', 'θ':'8',
+    'ι':'i', 'κ':'k', 'λ':'l', 'μ':'m', 'ν':'n', 'ξ':'3', 'ο':'o', 'π':'p',
+    'ρ':'r', 'σ':'s', 'τ':'t', 'υ':'y', 'φ':'f', 'χ':'x', 'ψ':'ps', 'ω':'w',
+    'ά':'a', 'έ':'e', 'ί':'i', 'ό':'o', 'ύ':'y', 'ή':'h', 'ώ':'w', 'ς':'s',
+    'ϊ':'i', 'ΰ':'y', 'ϋ':'y', 'ΐ':'i',
+    'Α':'A', 'Β':'B', 'Γ':'G', 'Δ':'D', 'Ε':'E', 'Ζ':'Z', 'Η':'H', 'Θ':'8',
+    'Ι':'I', 'Κ':'K', 'Λ':'L', 'Μ':'M', 'Ν':'N', 'Ξ':'3', 'Ο':'O', 'Π':'P',
+    'Ρ':'R', 'Σ':'S', 'Τ':'T', 'Υ':'Y', 'Φ':'F', 'Χ':'X', 'Ψ':'PS', 'Ω':'W',
+    'Ά':'A', 'Έ':'E', 'Ί':'I', 'Ό':'O', 'Ύ':'Y', 'Ή':'H', 'Ώ':'W', 'Ϊ':'I',
+    'Ϋ':'Y',
+    // turkish
+    'ş':'s', 'Ş':'S', 'ı':'i', 'İ':'I',
+    'ğ':'g', 'Ğ':'G',
+    // russian
+    'а':'a', 'б':'b', 'в':'v', 'г':'g', 'д':'d', 'е':'e', 'ё':'yo', 'ж':'zh',
+    'з':'z', 'и':'i', 'й':'j', 'к':'k', 'л':'l', 'м':'m', 'н':'n', 'о':'o',
+    'п':'p', 'р':'r', 'с':'s', 'т':'t', 'у':'u', 'ф':'f', 'х':'h', 'ц':'c',
+    'ч':'ch', 'ш':'sh', 'щ':'sh', 'ъ':'u', 'ы':'y', 'ь':'', 'э':'e', 'ю':'yu',
+    'я':'ya',
+    'А':'A', 'Б':'B', 'В':'V', 'Г':'G', 'Д':'D', 'Е':'E', 'Ё':'Yo', 'Ж':'Zh',
+    'З':'Z', 'И':'I', 'Й':'J', 'К':'K', 'Л':'L', 'М':'M', 'Н':'N', 'О':'O',
+    'П':'P', 'Р':'R', 'С':'S', 'Т':'T', 'У':'U', 'Ф':'F', 'Х':'H', 'Ц':'C',
+    'Ч':'Ch', 'Ш':'Sh', 'Щ':'Sh', 'Ъ':'U', 'Ы':'Y', 'Ь':'', 'Э':'E', 'Ю':'Yu',
+    'Я':'Ya',
+    // ukranian
+    'Є':'Ye', 'І':'I', 'Ї':'Yi', 'Ґ':'G', 'є':'ye', 'і':'i', 'ї':'yi', 'ґ':'g',
+    // czech
+    'č':'c', 'ď':'d', 'ě':'e', 'ň': 'n', 'ř':'r', 'š':'s', 'ť':'t', 'ů':'u',
+    'ž':'z', 'Č':'C', 'Ď':'D', 'Ě':'E', 'Ň': 'N', 'Ř':'R', 'Š':'S', 'Ť':'T',
+    'Ů':'U', 'Ž':'Z',
+    // polish
+    'ą':'a', 'ć':'c', 'ę':'e', 'ł':'l', 'ń':'n', 'ś':'s', 'ź':'z',
+    'ż':'z', 'Ą':'A', 'Ć':'C', 'Ę':'E', 'Ł':'L', 'Ń':'N', 'Ś':'S',
+    'Ź':'Z', 'Ż':'Z',
+    // latvian
+    'ā':'a', 'ē':'e', 'ģ':'g', 'ī':'i', 'ķ':'k', 'ļ':'l', 'ņ':'n',
+    'ū':'u', 'Ā':'A', 'Ē':'E', 'Ģ':'G', 'Ī':'I',
+    'Ķ':'K', 'Ļ':'L', 'Ņ':'N', 'Ū':'U',
+    // lithuanian
+    'ė':'e', 'į':'i', 'ų':'u', 'Ė': 'E', 'Į': 'I', 'Ų':'U',
+    // romanian
+    'ț':'t', 'Ț':'T', 'ţ':'t', 'Ţ':'T', 'ș':'s', 'Ș':'S', 'ă':'a', 'Ă':'A',
+    // vietnamese
+    'Ạ': 'A', 'Ả': 'A', 'Ầ': 'A', 'Ấ': 'A', 'Ậ': 'A', 'Ẩ': 'A', 'Ẫ': 'A',
+    'Ằ': 'A', 'Ắ': 'A', 'Ặ': 'A', 'Ẳ': 'A', 'Ẵ': 'A', 'Ẹ': 'E', 'Ẻ': 'E',
+    'Ẽ': 'E', 'Ề': 'E', 'Ế': 'E', 'Ệ': 'E', 'Ể': 'E', 'Ễ': 'E', 'Ị': 'I',
+    'Ỉ': 'I', 'Ĩ': 'I', 'Ọ': 'O', 'Ỏ': 'O', 'Ồ': 'O', 'Ố': 'O', 'Ộ': 'O',
+    'Ổ': 'O', 'Ỗ': 'O', 'Ơ': 'O', 'Ờ': 'O', 'Ớ': 'O', 'Ợ': 'O', 'Ở': 'O',
+    'Ỡ': 'O', 'Ụ': 'U', 'Ủ': 'U', 'Ũ': 'U', 'Ư': 'U', 'Ừ': 'U', 'Ứ': 'U',
+    'Ự': 'U', 'Ử': 'U', 'Ữ': 'U', 'Ỳ': 'Y', 'Ỵ': 'Y', 'Ỷ': 'Y', 'Ỹ': 'Y',
+    'Đ': 'D', 'ạ': 'a', 'ả': 'a', 'ầ': 'a', 'ấ': 'a', 'ậ': 'a', 'ẩ': 'a',
+    'ẫ': 'a', 'ằ': 'a', 'ắ': 'a', 'ặ': 'a', 'ẳ': 'a', 'ẵ': 'a', 'ẹ': 'e',
+    'ẻ': 'e', 'ẽ': 'e', 'ề': 'e', 'ế': 'e', 'ệ': 'e', 'ể': 'e', 'ễ': 'e',
+    'ị': 'i', 'ỉ': 'i', 'ĩ': 'i', 'ọ': 'o', 'ỏ': 'o', 'ồ': 'o', 'ố': 'o',
+    'ộ': 'o', 'ổ': 'o', 'ỗ': 'o', 'ơ': 'o', 'ờ': 'o', 'ớ': 'o', 'ợ': 'o',
+    'ở': 'o', 'ỡ': 'o', 'ụ': 'u', 'ủ': 'u', 'ũ': 'u', 'ư': 'u', 'ừ': 'u',
+    'ứ': 'u', 'ự': 'u', 'ử': 'u', 'ữ': 'u', 'ỳ': 'y', 'ỵ': 'y', 'ỷ': 'y',
+    'ỹ': 'y', 'đ': 'd',
+    // currency
+    '€': 'euro', '₢': 'cruzeiro', '₣': 'french franc', '£': 'pound',
+    '₤': 'lira', '₥': 'mill', '₦': 'naira', '₧': 'peseta', '₨': 'rupee',
+    '₩': 'won', '₪': 'new shequel', '₫': 'dong', '₭': 'kip', '₮': 'tugrik',
+    '₯': 'drachma', '₰': 'penny', '₱': 'peso', '₲': 'guarani', '₳': 'austral',
+    '₴': 'hryvnia', '₵': 'cedi', '¢': 'cent', '¥': 'yen', '元': 'yuan',
+    '円': 'yen', '﷼': 'rial', '₠': 'ecu', '¤': 'currency', '฿': 'baht',
+    "$": 'dollar', '₹': 'indian rupee',
+    // symbols
+    '©':'(c)', 'œ': 'oe', 'Œ': 'OE', '∑': 'sum', '®': '(r)', '†': '+',
+    '“': '"', '”': '"', '‘': "'", '’': "'", '∂': 'd', 'ƒ': 'f', '™': 'tm',
+    '℠': 'sm', '…': '...', '˚': 'o', 'º': 'o', 'ª': 'a', '•': '*',
+    '∆': 'delta', '∞': 'infinity', '♥': 'love', '&': 'and', '|': 'or',
+    '<': 'less', '>': 'greater',
+};
+
+slug.defaults.modes = {
+    rfc3986: {
+        replacement: '-',
+        symbols: true,
+        remove: null,
+        lower: true,
+        charmap: slug.defaults.charmap,
+        multicharmap: slug.defaults.multicharmap,
+    },
+    pretty: {
+        replacement: '-',
+        symbols: true,
+        remove: /[.]/g,
+        lower: false,
+        charmap: slug.defaults.charmap,
+        multicharmap: slug.defaults.multicharmap,
+    },
+};
+
+// Be compatible with different module systems
+
+if (typeof define !== 'undefined' && define.amd) { // AMD
+    // dont load symbols table in the browser
+    for (var key in slug.defaults.modes) {
+        if (!slug.defaults.modes.hasOwnProperty(key))
+            continue;
+
+        slug.defaults.modes[key].symbols = false;
+    }
+    define([], function () {return slug});
+} else if (typeof module !== 'undefined' && module.exports) { // CommonJS
+    symbols(); // preload symbols table
+    module.exports = slug;
+} else { // Script tag
+    // dont load symbols table in the browser
+    for (var key in slug.defaults.modes) {
+        if (!slug.defaults.modes.hasOwnProperty(key))
+            continue;
+
+        slug.defaults.modes[key].symbols = false;
+    }
+    root.slug = slug;
+}
+
+}(this));
+```
