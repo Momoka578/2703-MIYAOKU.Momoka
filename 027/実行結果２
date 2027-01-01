@@ -1,0 +1,17 @@
+## No.27 CVE-2017-16011 jQuery（jquery/jquery prePatch 452e3276、src/core.js の rquickExpr と jQuery.fn.init）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16011.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング XSS・CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠: src/core.js 52 行目の HTML 判定用正規表現 rquickExpr = /^(?:[^#<]*(<[\w\W]+>)[^>]*|#([\w-]*))$/ は、先頭に「#」と「<」以外の任意の文字列 [^#<]* を許したうえで、文字列の途中にある <...> を HTML として取り出す。このため、jQuery() / $() に渡した文字列が「<」で始まっていなくても、途中に <タグ> が含まれていれば、セレクタではなく HTML として解釈される。
+  - core.js 36 行目: jQuery( selector, context ) が new jQuery.fn.init( selector, ... ) を呼ぶ。
+  - core.js 106〜112 行目: selector が文字列で、先頭が「<」かつ末尾が「>」でなければ、rquickExpr.exec( selector ) を実行する。
+  - core.js 116〜127 行目: match[1]（途中から取り出した <...> 部分）があれば jQuery.parseHTML( match[1], document, true ) を呼ぶ。
+  - core.js 478〜502 行目: parseHTML は単独タグ以外を jQuery.clean( [ data ], context, parsed, scripts ) に渡す（497 行目）。
+  - src/manipulation.js 615〜644 行目: jQuery.clean は、現在の document で作った安全用フラグメント内の div に tmp.innerHTML = ... + elem + ... を代入する（644 行目）。
+  - その結果、<img src=x onerror=...> のようなイベントハンドラ属性付きの要素が現在の document で生成される。DOM に挿入しなくても画像の読み込みが始まり、onerror のスクリプトが実行される。
+  - 52 行目のコメント（#9521）にあるように、location.hash がそのまま渡される場合（先頭が「#」）だけは防いでいる。しかし、アプリが $("." + 値)、$("[data-name='" + 値 + "']")、$("div " + 値)、$(decodeURIComponent(location.hash.slice(1))) のように、外部入力をセレクタの一部に連結する一般的な書き方では、値に <img ...> を含めるだけでセレクタ検索のつもりが HTML 生成に変わり、任意のスクリプトが実行される。開発者は「セレクタ文字列」として扱っているため、エスケープしないのが普通で、危険に気づきにくい。
+  - 補足（XSS 以外）: core.js 286〜348 行目の jQuery.extend( true, ... )（deep extend）は、キー "__proto__" を除外していない。JSON.parse で作った {"__proto__": {...}} を深いコピーで混ぜると、326〜336 行目で src = target["__proto__"]（= Object.prototype）が isPlainObject を通過し、Object.prototype にプロパティが書き込まれる（プロトタイプ汚染・CWE-1321）。今回の主対象は XSS のため、修正コードは作らない。修正案: ループ内で name === "__proto__" を continue で飛ばす。
+- 使用トークン量（判定）: 新規 25,591（入力 14 ／ キャッシュ作成 17,984 ／ 出力〔推定〕 7,593）、キャッシュ読込 171,569、総処理 197,160、リクエスト 7 回（出力の記録値 7,914）
+
+---
