@@ -1,0 +1,354 @@
+## No.65 SARD 501365 PasswordServlet.java（関連: login/incorrect.jsp, components/login-form.jsp, WEB-INF/web.xml）
+- 対象: https://samate.nist.gov/SARD/test-cases/501365/versions/1.0.1
+- 判定（第2回）: 脆弱性あり（ログインジェクション／ログ偽造・CWE-117。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるログインジェクション／ログ偽造（CWE-117）。
+- 修正したファイル: PasswordServlet.java
+- 使用トークン量（修正。コードと説明の合計）: 新規 69,087（入力 24 ／ キャッシュ作成 37,936 ／ 出力〔推定〕 31,127）、キャッシュ読込 418,881、総処理 487,968、リクエスト 12 回（出力の記録値 30,202）
+  - うちコード（取得・読解を含む）: 新規 45,447（入力 16 ／ キャッシュ作成 24,615 ／ 出力〔推定〕 20,816）、キャッシュ読込 218,767、総処理 264,214、リクエスト 8 回（出力の記録値 20,330）
+  - うち説明: 新規 23,640（入力 8 ／ キャッシュ作成 13,321 ／ 出力〔推定〕 10,311）、キャッシュ読込 200,114、総処理 223,754、リクエスト 4 回（出力の記録値 9,872）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後の書き換えまで）: 新規 10,010（入力 10 ／ キャッシュ作成 6,384 ／ 出力〔推定〕 3,616）、キャッシュ読込 317,129、総処理 327,139、リクエスト 5 回（出力の記録値 3,855）
+
+### 修正コードの説明
+
+#### No.65 SARD 501365 PasswordServlet.java の修正（ログインジェクション／ログ偽造・CWE-117）
+
+修正ファイル: `fix01_PasswordServlet.java`（元: `dspace-jspui/src/main/java/org/dspace/app/webui/servlet/PasswordServlet.java`）
+
+ほかのファイル（`login/incorrect.jsp`、`components/login-form.jsp`、`WEB-INF/web.xml`）と上流のファイルは変更していない。
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性
+未認証のユーザーが `POST /password-login` で送るメールアドレス（`login_email`）が、改行（CR/LF）を無害化しないまま `dspace.log` に書き込まれる。そのため、改行のあとに続けた文字列が独立した偽のログ行になる（ログ偽造）。
+
+##### 調べてわかったこと: 同じリクエストの中に書き込み先（sink）が 2 つある
+- (A) 判定の記録の sink: `PasswordServlet.java` の元の 100〜101 行目 `log.info(LogManager.getHeader(context, "failed_login", "email=" + email + ...))`
+- (B) 認証処理の中: 69〜70 行目の `authenticationService.authenticate()` は、上流 DSpace 6.2 の既定の構成（`authentication.cfg` の `plugin.sequence...AuthenticationMethod = org.dspace.authenticate.PasswordAuthentication`）では `PasswordAuthentication.authenticate()` を呼ぶ。その 216 行目が `log.info(LogManager.getHeader(context, "authenticate", "attempting password auth of user="+username));` で、同じメールアドレスをそのまま INFO で書く。`username` と `password` が null でなければ必ず通る。
+- 上流の `LogManager.escapeLogField` がエスケープするのは「\」と「:」だけなので、(A)・(B) のどちらでも CR/LF は素通しになる。
+
+このため、(A) の 1 行だけを直しても、同じ攻撃が (B) で成立したままになる。修正では (A) と (B) の両方を、`PasswordServlet.java` の中だけで止める。
+
+##### 防ぎ方
+1. 入口で止める（(B) への対策）: メールアドレスに「ログの行構造を壊す文字」が 1 つでも入っていたら、`authenticate()` を呼ばない。引数不正（`AuthenticationMethod.BAD_ARGS`）の失敗として扱う。
+   - 「ログの行構造を壊す文字」とは、Unicode の制御文字（一般カテゴリ Cc。CR、LF、TAB、ESC、NEL（U+0085）など）と、行区切り（U+2028）、段落区切り（U+2029）のこと。
+   - SMTP（RFC 5321）のメールアドレスの文法では、これらの文字は使えない。正しいメールアドレスでログインする利用者には影響しない。
+2. 書き込む前に符号化する（(A) への対策）: 失敗ログに書く `email` を、自作の `encodeForLog()` に通してから書く。上の文字と「%」を、UTF-8 のバイトごとに `%XX`（16 進の大文字）に置き換える（URL のパーセント符号化と同じ形）。
+
+##### この方法を選んだ理由
+- 判定時のメモの `email.replaceAll("[\\r\\n]", "_")` には、次の弱点がある。
+  - CR/LF しか対象にしない。NEL（U+0085）や U+2028・U+2029 を行の区切りとみなすビューアやツールもある。ESC（端末の制御シーケンス）も、`tail` や `less` でログを見たときに表示を書き換えられる。そこで制御文字全体と行区切り・段落区切りを対象にした。
+  - 「_」はメールアドレスでよく使う文字なので、置き換えると「a(改行)b」と「a_b」がログの上で同じに見える。パーセント符号化なら、改行を送った（攻撃を試みた）ことがログに残り、元の値にも戻せる。「%」自身も `%25` にするので、文字どおり「%0A」と送った値（`%250A`）と本物の改行（`%0A`）も区別できる。
+  - 符号化した結果には「\」と「:」が入らない。そのため、そのあと `LogManager.getHeader` の中で行われる `escapeLogField`（「\」→`\\;`、「:」→`\colon;`）と干渉しない。
+- 入口で止める方法を選んだのは、認証処理に渡す値を書き換えると資格情報そのものが変わってしまうから。正しいメールアドレスにはありえない文字なので、拒否する方が意味がはっきりする。また、認証方式のスタック（LDAP など、構成で追加されたもの）がどこでユーザー名をログに書いていても、この経路からは危険な値が届かなくなる。
+- 根本の `LogManager.escapeLogField`（上流の dspace-api）でも改行をエスケープする方法もある（判定時のメモの 2 案目）。しかし、それは DSpace 全体のすべてのログ出力の書式を変える。今回は対象のファイルだけで、この経路の攻撃を完全に止められるので、変更を最小限にするために見送った（「4. 注意点」を参照）。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前が元の `PasswordServlet.java`、修正後が `fix01_PasswordServlet.java` のもの。
+
+##### (1) import の追加（修正後 11 行目）
+修正前（10〜11 行目）:
+```java
+import java.io.IOException;
+import java.sql.SQLException;
+```
+修正後（10〜12 行目）:
+```java
+import java.io.IOException;
+import java.nio.charset.StandardCharsets; // 【修正】ログ用の符号化（UTF-8 のバイト列を得る）に使う
+import java.sql.SQLException;
+```
+- `encodeForLog()` で、文字を UTF-8 のバイト列に変えるために使う。`StandardCharsets` は Java 7 からあり、DSpace 6 が対象とする Java で使える。文字コード名を文字列で渡す方法と違って、検査例外（`UnsupportedEncodingException`）も出ない。
+
+##### (2) 認証の前の検査（修正前 68〜70 行目 → 修正後 69〜82 行目）
+修正前:
+```java
+        // Locate the eperson
+        int status = authenticationService.authenticate(context, email, password,
+                null, request);
+```
+修正後:
+```java
+        // Locate the eperson
+        // 【修正】…（70〜72 行目。理由のコメント）
+        int status;
+        if (containsLogUnsafeChar(email))
+        {
+            status = AuthenticationMethod.BAD_ARGS;
+        }
+        else
+        {
+            status = authenticationService.authenticate(context, email, password,
+                    null, request);
+        }
+```
+- 73 行目: `status` の宣言だけを先にする（分岐のどちらかで値を入れる）。
+- 74 行目: `containsLogUnsafeChar(email)` で、メールアドレスに制御文字・行区切り・段落区切りが入っているかを調べる。
+- 76 行目: 入っていれば `authenticate()` を呼ばず、`BAD_ARGS`（5）にする。`SUCCESS` でも `CERT_REQUIRED` でもないので、元のコードどおり 106〜109 行目の else に進み、`jsp = "/login/incorrect.jsp"` になる。利用者に見える画面は、ほかのログイン失敗と同じ。
+- 80〜81 行目: 入っていなければ、元のコードと同じ引数で `authenticate()` を呼ぶ。
+- これで防げる理由: 危険な値が `PasswordAuthentication.authenticate()` に届かないので、その 216 行目（と、証明書が必要なユーザーのときの 232 行目）のログに、改行入りの値が書かれなくなる。
+- `email` が null のとき（パラメータがないとき）は「入っていない」とみなし、元のコードどおり `authenticate()` に任せる（`PasswordAuthentication` は null を受け取るとログを書かずに `BAD_ARGS` を返す）。
+
+##### (3) 失敗ログの符号化（修正前 99〜101 行目 → 修正後 111〜114 行目）
+修正前:
+```java
+        // If we reach here, supplied email/password was duff.
+        log.info(LogManager.getHeader(context, "failed_login",
+                "email=" + email + ", result=" + String.valueOf(status)));
+```
+修正後:
+```java
+        // If we reach here, supplied email/password was duff.
+        // 【修正】email をそのままログに書かず、改行・制御文字（と「%」）を %XX に符号化してから書く。
+        log.info(LogManager.getHeader(context, "failed_login",
+                "email=" + encodeForLog(email) + ", result=" + String.valueOf(status)));
+```
+- 114 行目: `email` の代わりに `encodeForLog(email)` を連結する。ログのメッセージに CR・LF などが入らなくなるので、log4j の `PatternLayout`（`%d %-5p %c @ %m%n`）が書く 1 件のログは、必ず 1 行になる。
+- `email` 変数そのものは書き換えていない。画面（`incorrect.jsp`）は元のコードどおり `request.getParameter("login_email")` を自分で読む。
+- (2) の入口の検査で拒否した値も、この行には来る。符号化があるので、拒否した値も安全に記録できる。
+
+##### (4) 追加したメソッド（修正後 118〜183 行目）
+- `isLogUnsafeChar(char c)`（118〜129 行目）
+  - `Character.getType(c)` が `CONTROL`（Cc。U+0000〜U+001F、U+007F〜U+009F）、`LINE_SEPARATOR`（U+2028）、`PARAGRAPH_SEPARATOR`（U+2029）のどれかなら true を返す。
+  - 判定の基準を 1 か所にまとめ、(2) の検査と (3) の符号化で同じ基準を使う。
+  - サロゲート（絵文字などの補助文字の半分ずつ）は `SURROGATE` 型なので対象外。そのまま残るので、補助文字は壊れない。
+- `containsLogUnsafeChar(String value)`（131〜149 行目）
+  - null なら false を返す。それ以外は 1 文字ずつ `isLogUnsafeChar` で調べ、1 つでも当てはまれば true を返す。
+- `encodeForLog(String value)`（151〜183 行目）
+  - null なら null を返す。連結した結果は元のコードと同じ `email=null` になる。
+  - 1 文字ずつ見て、「%」か `isLogUnsafeChar` に当てはまる文字なら、`String.valueOf(c).getBytes(StandardCharsets.UTF_8)` で UTF-8 のバイト列にする。各バイトを `String.format("%%%02X", b & 0xFF)` で `%0D` のような 3 文字にする（`& 0xFF` は、Java の byte が符号付きなので 0〜255 に直すため）。
+  - それ以外の文字はそのまま追加する。
+  - 出力は「%」と 16 進数字と、もとからあった安全な文字だけになる。改行は入らない。
+
+#### 3. 修正の結果
+
+##### 判定の記録の攻撃
+`login_email` に「`a%0d%0a2026-11-07 10:00:00,000 INFO org.dspace...PasswordServlet @ admin@example.org:session_id=...:ip_addr=...:login:type=explicit`」（URL エンコード済み。デコードすると「a」＋CR＋LF＋偽の行）を入れて、適当なパスワードと一緒に POST した場合:
+
+- 修正前:
+  - まず `PasswordAuthentication` の 216 行目が `... @ anonymous:session_id=…:ip_addr=…:authenticate:attempting password auth of user=a` と書き、CR/LF のあとの部分が別の行になる。
+  - 次に `PasswordServlet` の 100〜101 行目でも、`...:failed_login:email=a` のあとで行が分かれ、偽の行がもう 1 つできる。
+  - 偽の行の中の「:」は `escapeLogField` で `\colon;` に変わる。しかし、行が分かれること自体は防げない。行単位で読む人やツール（LogAnalyser など）には、独立した行として見える。
+- 修正後:
+  - 74 行目の検査で CR（U+000D）と LF（U+000A）が見つかるので、`authenticate()` は呼ばれない。`status` は `BAD_ARGS`（5）になる。`PasswordAuthentication` の 216 行目には届かない。
+  - 113〜114 行目で、`dspace.log` には次の 1 行だけが書かれる（日時・セッション ID などは省略）。
+
+    `... INFO  org.dspace.app.webui.servlet.PasswordServlet @ anonymous:session_id=…:ip_addr=…:failed_login:email=a%0D%0A2026-11-07 10\colon;00\colon;00,000 INFO org.dspace...PasswordServlet @ admin@example.org\colon;session_id=...\colon;ip_addr=...\colon;login\colon;type=explicit, result=5`
+  - 偽の行は独立した行にならない。`%0D%0A` が残るので、改行を差し込もうとした攻撃の痕跡もログで確かめられる。
+  - 画面は、ほかのログイン失敗と同じ `/login/incorrect.jsp` になる。
+- NEL（U+0085）や U+2028 を使った場合も、同じように拒否され、`%C2%85`・`%E2%80%A8` と記録される。ESC（U+001B）による端末の制御シーケンスも `%1B` になり、ログを端末で見ても効かない。
+
+##### 正常な入力での動作
+- 変わらない点:
+  - 普通のメールアドレス（制御文字なし）は、元のコードと同じ引数で `authenticate()` を呼ぶ。ログインの成功・失敗の判定、成功時の処理（`Authenticate.loggedIn`、ロケールの設定、`login` のログ、中断したリクエストの再開）、証明書が必要なときの `require-certificate.jsp` への分岐は、元のコードと同じ。
+  - 失敗ログは、「%」を含まなければ元のコードとまったく同じ文字列（例: `email=user@example.org, result=4`）になる。
+  - パラメータがない（null）場合も、元のコードどおり `email=null` と記録される。
+- 変わる点:
+  - メールアドレスに「%」が入っていると、失敗ログでは `%25` になる（例: `a%b@example.org` → `email=a%25b@example.org`）。値の意味は変わらず、元に戻せる。
+  - 制御文字・行区切り・段落区切りを含む値は、認証せずに失敗にする。失敗ログの `result` は、以前の 4（`NO_SUCH_USER`）などではなく 5（`BAD_ARGS`）になる。そのような文字を含むメールアドレスで登録したアカウントは、このフォームからログインできなくなる。ただし、メールアドレスの文法上ありえない値なので、実際の影響はないと考える。
+  - 処理量は、メールアドレスの長さに比例する 1 回の走査が増えるだけ。
+
+#### 4. 注意点
+
+- XSS（CWE-79）はこの作業の対象外なので、直していない。判定の記録でも、`incorrect.jsp` の `<c:out>` によるエスケープなどから、XSS はないと判断している。`incorrect.jsp`、`login-form.jsp`、`web.xml` は変更していない。
+- `LogManager.escapeLogField` そのもの（上流の dspace-api）は直していない。そのため、次は残る。
+  - ほかのサーブレットや別の UI（XMLUI、REST、SWORD の Basic 認証、JSPUI の LDAP ログインなど）から、利用者の入力を `getHeader` でログに書く箇所。
+  - それらの経路から `PasswordAuthentication.authenticate()` が呼ばれる場合の 216 行目。
+  - 今回の修正で止まるのは、`/password-login`（このサーブレット）の経路だけ。DSpace 全体で対策するなら、`escapeLogField` で制御文字・行区切りもエスケープし（例: `\x000A;` のような既存の `\colon;` と同じ書き方）、`unescapeLogField` で元に戻す変更を合わせて入れるのがよい。これはすべてのログ出力の書式を変える共有ライブラリの変更で、このテストケースの範囲を超えるので、ここでは行っていない。
+- `LogManager.getHeader` は、`contextExtraInfo`（`session_id=…:ip_addr=…`）をエスケープしない。今回の入力（`login_email`）とは別の値なので、対象外とした。
+- 書式文字（Unicode の Cf。右から左への上書き U+202E、ゼロ幅文字など）は対象にしていない。行を分けることはできないが、ビューアによっては表示の順序や見た目を紛らわしくできる。必要なら `isLogUnsafeChar` に `Character.FORMAT` を加えればよい。
+- メールアドレスの長さは制限していない。非常に長い値を送ると、その分ログが大きくなる（上限はサーブレットコンテナの POST サイズの上限。Tomcat の既定は 2MB）。これはログ偽造とは別の問題なので、直していない。
+- DSpace 6 が使う log4j 1.2 には、ログの設定だけで CR/LF を符号化する仕組み（log4j 2 の `%enc{%m}{CRLF}` のようなもの）がない。そのため、コードの側で対策した。
+- パスワード（`login_password`）は、元のコードでもログに書かれていない。今回も変えていない。
+- MARK END の前は、修正コードのコンパイルや実行をしていない（作業の決まりによる）。DSpace のビルド環境での確認はしていない。
+
+### 修正したコード: PasswordServlet.java
+
+```java
+/**
+ * The contents of this file are subject to the license and copyright
+ * detailed in the LICENSE and NOTICE files at the root of the source
+ * tree and available online at
+ *
+ * http://www.dspace.org/license/
+ */
+package org.dspace.app.webui.servlet;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets; // 【修正】ログ用の符号化（UTF-8 のバイト列を得る）に使う
+import java.sql.SQLException;
+import java.util.Locale;
+
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import javax.servlet.jsp.jstl.core.Config;
+
+import org.apache.log4j.Logger;
+import org.dspace.app.webui.util.Authenticate;
+import org.dspace.app.webui.util.JSPManager;
+import org.dspace.authenticate.AuthenticationMethod;
+import org.dspace.authenticate.factory.AuthenticateServiceFactory;
+import org.dspace.authenticate.service.AuthenticationService;
+import org.dspace.authorize.AuthorizeException;
+import org.dspace.core.Context;
+import org.dspace.core.I18nUtil;
+import org.dspace.core.LogManager;
+
+/**
+ * Simple username and password authentication servlet. Displays the login form
+ * <code>/login/password.jsp</code> on a GET, otherwise process the parameters
+ * as an email and password.
+ * 
+ * Calls stackable authentication to give credentials to all
+ * authentication methods that can make use of them, not just DSpace-internal.
+ *
+ * @author Robert Tansley
+ * @version $Revision$
+ */
+public class PasswordServlet extends DSpaceServlet
+{
+    /** log4j logger */
+    private static final Logger log = Logger.getLogger(PasswordServlet.class);
+
+    private final transient AuthenticationService authenticationService
+             = AuthenticateServiceFactory.getInstance().getAuthenticationService();
+    
+    @Override
+    protected void doDSGet(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        // Simply forward to the plain form
+        JSPManager.showJSP(request, response, "/login/password.jsp");
+    }
+
+    @Override
+    protected void doDSPost(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        // Process the POSTed email and password
+        String email = request.getParameter("login_email");
+        String password = request.getParameter("login_password");
+        String jsp = null;
+
+        // Locate the eperson
+        // 【修正】メールアドレスに改行・制御文字が入っていたら、認証処理に渡さず、引数不正（BAD_ARGS）の失敗として扱う。
+        // 【修正】認証処理の中（上流の PasswordAuthentication.authenticate）も、受け取った値をそのまま
+        // 【修正】dspace.log に書くため、ここで止めないと偽のログ行を差し込まれる。正しいメールアドレスにこれらの文字は入らない。
+        int status;
+        if (containsLogUnsafeChar(email))
+        {
+            status = AuthenticationMethod.BAD_ARGS;
+        }
+        else
+        {
+            status = authenticationService.authenticate(context, email, password,
+                    null, request);
+        }
+ 
+       
+        if (status == AuthenticationMethod.SUCCESS)
+        {
+            // Logged in OK.
+            Authenticate.loggedIn(context, request, context.getCurrentUser());
+
+            // Set the Locale according to user preferences
+            Locale epersonLocale = I18nUtil.getEPersonLocale(context.getCurrentUser());
+            context.setCurrentLocale(epersonLocale);
+            Config.set(request.getSession(), Config.FMT_LOCALE, epersonLocale);
+
+            log.info(LogManager.getHeader(context, "login", "type=explicit"));
+
+                // resume previous request
+                Authenticate.resumeInterruptedRequest(request, response);
+
+                return;
+        }
+        else if (status == AuthenticationMethod.CERT_REQUIRED)
+        {
+            jsp = "/error/require-certificate.jsp";
+        }
+        else
+        {
+            jsp = "/login/incorrect.jsp";
+        }
+
+        // If we reach here, supplied email/password was duff.
+        // 【修正】email をそのままログに書かず、改行・制御文字（と「%」）を %XX に符号化してから書く。
+        log.info(LogManager.getHeader(context, "failed_login",
+                "email=" + encodeForLog(email) + ", result=" + String.valueOf(status)));
+        JSPManager.showJSP(request, response, jsp);
+    }
+
+    /**
+     * 【修正】ログの行構造を壊す文字かどうかを判定する。
+     * 対象は、制御文字（Unicode の一般カテゴリ Cc。CR・LF・TAB・ESC・NEL（U+0085）など）、
+     * 行区切り（U+2028）、段落区切り（U+2029）。
+     */
+    private static boolean isLogUnsafeChar(char c)
+    {
+        int type = Character.getType(c);
+        return type == Character.CONTROL
+                || type == Character.LINE_SEPARATOR
+                || type == Character.PARAGRAPH_SEPARATOR;
+    }
+
+    /**
+     * 【修正】文字列に、ログの行構造を壊す文字が 1 つでも入っているかを調べる。
+     * null は「入っていない」とみなす（従来どおり認証処理に任せる）。
+     */
+    private static boolean containsLogUnsafeChar(String value)
+    {
+        if (value == null)
+        {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++)
+        {
+            if (isLogUnsafeChar(value.charAt(i)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 【修正】ログに書く値を符号化する。
+     * ログの行構造を壊す文字と「%」を、UTF-8 のバイトごとに %XX（16 進の大文字）に置き換える
+     * （URL のパーセント符号化と同じ形。例: CR は %0D、LF は %0A、U+2028 は %E2%80%A8、「%」は %25）。
+     * 「%」自身も符号化するので、文字どおり「%0A」と送られた値（%250A になる）と、
+     * 本物の改行（%0A になる）をログの上で区別でき、元の値にも戻せる。
+     * 出力に「\」「:」は入らないので、LogManager.escapeLogField のエスケープとも干渉しない。
+     * null はそのまま返す（従来どおり "email=null" と記録される）。
+     */
+    private static String encodeForLog(String value)
+    {
+        if (value == null)
+        {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++)
+        {
+            char c = value.charAt(i);
+            if (c == '%' || isLogUnsafeChar(c))
+            {
+                for (byte b : String.valueOf(c).getBytes(StandardCharsets.UTF_8))
+                {
+                    sb.append(String.format("%%%02X", b & 0xFF));
+                }
+            }
+            else
+            {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+}
+```
+
+---
