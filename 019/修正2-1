@@ -1,0 +1,281 @@
+## No.19 CVE-2018-16480 public（npm パッケージ "public" 0.1.3、tnantoka/public）bin/public
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-16480.json
+- XSS 種別: ストア型（source・sink は "第2回xssの詳細"）
+- 修正したファイル: public
+
+### 修正コードの説明
+
+#### No.19 CVE-2018-16480 public（bin/public）修正コードの説明
+
+対象: npm パッケージ `public` 0.1.3（tnantoka/public、prePatch コミット 6d152eb）の `bin/public`
+修正ファイル: `fix01_public`（`bin/public` の修正後の全文）
+
+#### 1. 修正の方針
+
+- 防ぐ脆弱性（ストア型 XSS）
+  - source: 98 行目 `fs.readdir(filePath, function(err, files)` で得るファイル名 `files`。配信ディレクトリにファイルを作れる人なら、名前を自由に決められる（Linux では `/` と NUL 以外のすべての文字が使える）。
+  - 伝播: 106 行目 `files.forEach` → 107 行目で、ファイル名を `href="..."` の属性値と `<a>` 要素の本文に、そのまま文字列連結する。
+  - sink: 111 行目 `res.end(list.join('\n'))`。88 行目で `Content-Type: text/html` を設定済み。
+- どこで防ぐか: sink 側、つまり HTML を組み立てる 107 行目で防ぐ。ファイル名を読み取ること自体は正しい動作で、問題は HTML へ埋め込むときにエスケープしていないこと（CWE-116）にある。そこで、出力する直前に文脈に合わせてエスケープする。
+- どのように防ぐか
+  1. HTML エスケープ関数 `escapeHtml` を追加する。`& < > " '` を文字参照に変える。
+  2. ファイル名は、要素の本文と href 属性値の両方でエスケープする。
+  3. href が相対パス（先頭が `/` 以外）のときは `./` を前に付ける。配信ディレクトリを末尾スラッシュ付き（例 `public test/`）で指定すると、76 行目の `filePath.replace(dir, '')` の結果 `base` が空文字になる。するとトップの一覧で href がファイル名そのものになり、`javascript:...` という名前のファイルがスクリプト URL として扱われてしまう。この経路は HTML エスケープだけでは防げない。
+  4. 多層防御として、同じ応答で HTML に出している `abs`（110 行目）と `JSON.stringify(err)`（92・101 行目）もエスケープする。
+- この方法を選んだ理由
+  - 出力の直前で、出力先の文脈（HTML の本文・ダブルクォートで囲んだ属性値）に合ったエスケープをするのが、XSS 対策の基本である。どんなファイル名でも、文字としてそのまま表示できる。
+  - 入力側でファイル名を拒否・除去する方法は採らない。`<` などを含む正当なファイル名も一覧に出なくなり、ディレクトリ一覧として正しくなくなるため。
+  - 外部モジュールを増やさず、数行の関数で済む（元のコードへの変更を最小限にするため）。
+  - `./` の付加は、URL の解決結果を変えずに「スキーム付きの URL（`javascript:` など）」と解釈される可能性だけを消せる。`encodeURIComponent` で符号化する案もあるが、このサーバはリクエストパスをデコードしないため、`:` や `&` などを含むファイル名へのリンクが新たに壊れる。そのため採らなかった。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前は `bin/public`（prePatch）、修正後は `fix01_public` のものである。
+
+##### 変更 1: エスケープ関数の追加（修正後 40〜50 行目、新規）
+
+修正前: なし（38 行目 `error` 関数の後に追加）
+
+修正後:
+```js
+// 【XSS 修正】HTML に埋め込む文字列をエスケープする関数を追加。
+// & < > " ' を文字参照に置き換え、要素の本文でも属性値（"..." の中）でも
+// タグや属性として解釈されないようにする。
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')   // 最初に & を置き換える（後で作る &lt; などを二重に変換しないため）
+    .replace(/</g, '&lt;')    // タグの開始を無効化
+    .replace(/>/g, '&gt;')    // タグの終了を無効化
+    .replace(/"/g, '&quot;')  // href="..." の属性値から抜け出せないようにする
+    .replace(/'/g, '&#39;');  // シングルクォートで囲む場合にも備える
+}
+```
+- `String(str)`: 引数が文字列以外（undefined など）でも、例外を出さずに文字列として扱う。
+- `&` → `&amp;`: 最初に置き換える。後の置換で作る `&lt;` などの `&` を、もう一度置き換えてしまわないため。また、`&lt;` のような文字参照を名前に含むファイルも、文字どおりに表示できる。
+- `<` → `&lt;`、`>` → `&gt;`: ブラウザがタグの開始・終了と解釈しなくなる。`<img ... onerror=...>` のような名前も、ただの文字列として表示される。
+- `"` → `&quot;`: `href="..."` の値の中に `"` が入っても属性値が閉じないので、`onmouseover=...` などの属性を追加できなくなる。
+- `'` → `&#39;`: 今のコードはダブルクォートだけを使うが、将来シングルクォートで囲んでも安全なように変換しておく。
+
+##### 変更 2: ディレクトリ一覧のリンク（修正前 107 行目 → 修正後 121〜130 行目）
+
+修正前:
+```js
+list.push('<li><a href="', path.join(base, file),'">', file, '</a></li>');
+```
+
+修正後:
+```js
+// 【XSS 修正】リンク先 URL を組み立てる。
+// （コメント 3 行省略）
+var href = path.join(base, file);
+if (href.charAt(0) !== '/') {
+  href = './' + href;
+}
+// 【XSS 修正】ファイル名（攻撃者が自由に付けられる）を、属性値と要素の本文の両方でエスケープする
+list.push('<li><a href="', escapeHtml(href),'">', escapeHtml(file), '</a></li>');
+```
+- 125 行目 `var href = path.join(base, file);`: リンク先の計算は元と同じ。いったん変数に入れて、後で手を加えられるようにした。
+- 126〜128 行目: href の先頭が `/` でない（`base` が空文字や `sub` のような相対パスになる）とき、`./` を付ける。`./javascript:alert(...)` は「カレントディレクトリにある `javascript:alert(...)` という名前のパス」と解釈される。スキーム `javascript:` として扱われないので、クリックしてもスクリプトは実行されない。`./x` と `x` は同じ URL に解決されるので、リンク先は変わらない。
+- 130 行目: `escapeHtml(href)` で属性値を、`escapeHtml(file)` で要素の本文を、それぞれエスケープする。ファイル名に含まれる `<` `"` などは文字参照になり、タグの挿入も、属性値から抜け出すこともできなくなる。これで XSS の本体（source → sink の経路）が断たれる。
+
+##### 変更 3: 一覧の見出し（修正前 110 行目 → 修正後 133〜134 行目）
+
+修正前:
+```js
+res.write(['<h1>', 'Index of "', abs, '"</h1>'].join(''));
+```
+
+修正後:
+```js
+// 【XSS 修正・多層防御】abs（リクエストパスから作る絶対パス）もエスケープしてから出力する
+res.write(['<h1>', 'Index of "', escapeHtml(abs), '"</h1>'].join(''));
+```
+- `abs` は、リクエストパスを `path.resolve` した絶対パス。404 のときは、存在しないパスもそのまま入る。サーバ側はリクエストパスを URL デコードせず、`url.parse` も相対パスの `<` `>` `"` をエスケープしない（Node v22 で確認。生の `<` を含む要求を送ると、そのまま反射される）。実際に悪用するのが難しいのは、ブラウザがパス中の `<` `>` `"` を `%3C` などに符号化して送るからである。ただし、それはブラウザの振る舞いに頼った安全性にすぎない。配信ディレクトリ名そのものに記号が含まれる場合もあるので、出力の直前でエスケープする。
+
+##### 変更 4: エラー内容の出力（修正前 92・101 行目 → 修正後 104〜105・114〜115 行目）
+
+修正前（2 か所とも同じ）:
+```js
+res.end(['<pre>', JSON.stringify(err, null, '  '), '</pre>'].join(''));
+```
+
+修正後（2 か所とも同じ。直前にコメントを 1 行追加）:
+```js
+res.end(['<pre>', escapeHtml(JSON.stringify(err, null, '  ')), '</pre>'].join(''));
+```
+- `err` オブジェクトの `path` プロパティには、リクエスト由来のファイルパスが入る。`JSON.stringify` は `<` をエスケープしないので、`<pre>` の中で HTML として解釈されうる。変更 3 と同じく、多層防御としてエスケープする。新しい Node では ENOENT の errno が -2 で、許可リスト `[2, 21, 28, -1, -21]` に入っていない。そのため 404 はこの分岐に来るので、ここも対象にした。
+
+#### 3. 修正の結果
+
+- 攻撃例の入力の扱い
+  - ファイル名が `<img src=x onerror=...>` のような HTML タグの場合: 一覧では `&lt;img src=x onerror=...&gt;` として送られる。ブラウザには、そのファイル名が文字どおりに表示されるだけで、img 要素は作られず、スクリプトも実行されない。
+  - ファイル名に `"` を含め、href の属性値を閉じてイベントハンドラを足そうとする場合: `"` が `&quot;` になるので、属性値は閉じない。属性の追加はできない。
+  - 末尾 `/` 付きで配信したディレクトリに `javascript:...` という名前のファイルを置いた場合: href が `./javascript:...` になる。クリックしても、同じディレクトリにあるそのパスを要求するだけで、スクリプトは実行されない。
+- 正常な入力への影響
+  - 変わらない点: 英数字・`.`・`-`・`_` などからなる普通のファイル名は、表示もリンク先も修正前と同じ。ファイルの配信（116〜117 行目の通常応答）、403 の判定、`..` のリンクも同じように動く。
+  - 変わる点: href が相対パスになる場合（`base` が空や `sub` のとき）、リンク文字列の先頭に `./` が付く。解決後の URL は同じ。`&` `<` などを含むファイル名は、HTML のソース上で文字参照になる。ブラウザの表示とリンク先は元の名前どおりで、むしろ正しく表示されるようになる。
+
+#### 4. 注意点
+
+- XSS 以外の脆弱性は修正していない。
+  - 80 行目 `abs.indexOf(root) !== 0` は前方一致だけの確認である。root が `/srv/www` なら、`/../www2/...` のような要求で、名前の先頭が同じ兄弟ディレクトリ（`/srv/www2` など）のファイルを読める（パストラバーサル、CWE-22）。修正案は `abs === root || abs.indexOf(root + path.sep) === 0` で判定すること。
+  - `listen(port)` にホストを指定していないので、全インターフェースで待ち受ける。README のとおり、公開ネットワークで使わないこと。
+- 残る制約
+  - このサーバはリクエストパスを URL デコードしない。そのため、空白や非 ASCII 文字を含むファイルへのリンクは、修正前と同じく開けない（機能上の不具合で、XSS とは無関係なので触っていない）。
+  - ファイルの中身（.html ファイルなど）は、元の仕様どおり、そのまま配信する。配信ディレクトリに置かれた HTML ファイル自体にスクリプトが入っていれば、それは実行される。この修正の対象は、サーバが生成するディレクトリ一覧とエラー画面だけである。
+  - 92・100 行目の `res.message` は常に undefined（元からの不具合）だが、出力は空になるだけなので変更していない。
+
+### 修正したコード: public
+
+```
+#!/usr/bin/env node
+
+/* Load modules */
+var fs  = require('fs');
+var path = require('path');
+var url = require('url');
+var http = require('http');
+var mime = require('mime');
+
+/* Load package.json */
+var package = JSON.parse(fs.readFileSync(__dirname + '/../package.json'));
+
+/* Define constants */
+var VERSION = package.version;
+var DEFAULT_DIR = '.';
+var DEFAULT_PORT = 3000;
+
+var USAGE = ''
+  + 'Usage: publicjs [options] [dir="' + DEFAULT_DIR + '"] [port="' + DEFAULT_PORT + '"]\n'
+  + '\n'
+  + 'Options:\n'
+  + '\t-v, --version\tShow version number\n'
+  + '\t-h, --help\tShow this help message\n'
+;
+
+/* Define functions */
+
+// Successful end
+function success(msg) {
+  console.log(msg);
+  process.exit(0);
+}
+
+// Abnormal end
+function error(msg) {
+  console.error(msg);
+  process.exit(1);
+}
+
+// 【XSS 修正】HTML に埋め込む文字列をエスケープする関数を追加。
+// & < > " ' を文字参照に置き換え、要素の本文でも属性値（"..." の中）でも
+// タグや属性として解釈されないようにする。
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')   // 最初に & を置き換える（後で作る &lt; などを二重に変換しないため）
+    .replace(/</g, '&lt;')    // タグの開始を無効化
+    .replace(/>/g, '&gt;')    // タグの終了を無効化
+    .replace(/"/g, '&quot;')  // href="..." の属性値から抜け出せないようにする
+    .replace(/'/g, '&#39;');  // シングルクォートで囲む場合にも備える
+}
+
+/* Parse arguments */
+var args = process.argv.slice(2);
+var dir = DEFAULT_DIR;
+var port = DEFAULT_PORT;
+switch (args[0]) {
+  case '-h':
+  case '--help':
+    success(USAGE);
+    break;
+  case '-v':
+  case '--version':
+    success(VERSION);
+    break;
+  default:
+    // publicjs dir port
+    if (args.length >= 2) {
+      dir = args[0];
+      if (isFinite(args[1])) {
+        port = args[1];
+      }
+    } else if (args.length == 1) {
+      // publicjs port
+      if (isFinite(args[0])) {
+        port = args[0];
+      // publicjs dir
+      } else {
+        dir = args[0];
+      }
+    }
+}
+var root = path.resolve(dir);
+
+if (path) {
+  http.createServer(function(req, res) {
+    var pathname = url.parse(req.url).pathname;
+    var filePath = path.join(dir, pathname); // Real file path
+    var base = filePath.replace(dir, ''); // Base path for browser link
+    var abs = path.resolve(filePath);
+    console.log(new Date().toString(), abs);
+
+    if (abs.indexOf(root) !== 0) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Forbidden\n');
+      return;
+    }
+
+    fs.readFile(filePath, function(err, data) {
+      if (err) {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        // Index files if 404 or directory
+        if ([2, 21, 28, -1, -21].indexOf(err.errno) < 0) {
+          res.write(['<h1>', res.message, '</h1>'].join(''));
+          // 【XSS 修正・多層防御】err.path にリクエスト由来のパスが入るため、エスケープしてから <pre> に出力する
+          res.end(['<pre>', escapeHtml(JSON.stringify(err, null, '  ')), '</pre>'].join(''));
+          return;
+        } else {
+          if (err.errno == 2) { // 404
+            filePath = path.dirname(filePath);
+          }
+          fs.readdir(filePath, function(err, files) {
+            if (err) {
+              res.write(['<h1>', res.message, '</h1>'].join(''));
+              // 【XSS 修正・多層防御】上と同じく、エラー内容をエスケープして出力する
+              res.end(['<pre>', escapeHtml(JSON.stringify(err, null, '  ')), '</pre>'].join(''));
+              return;
+            }
+            var list = ['<ul>'];
+            files.unshift('..');
+            files.forEach(function(file) {
+              // 【XSS 修正】リンク先 URL を組み立てる。
+              // base が空文字（配信ディレクトリを末尾 / 付きで指定したとき）だと href がファイル名そのものになり、
+              // "javascript:..." という名前のファイルがスクリプト URL として扱われる。
+              // 先頭が / でない（相対パスの）ときは "./" を付け、必ず相対パスとして解釈させる（リンク先は変わらない）。
+              var href = path.join(base, file);
+              if (href.charAt(0) !== '/') {
+                href = './' + href;
+              }
+              // 【XSS 修正】ファイル名（攻撃者が自由に付けられる）を、属性値と要素の本文の両方でエスケープする
+              list.push('<li><a href="', escapeHtml(href),'">', escapeHtml(file), '</a></li>');
+            });
+            list.push('</ul>');
+            // 【XSS 修正・多層防御】abs（リクエストパスから作る絶対パス）もエスケープしてから出力する
+            res.write(['<h1>', 'Index of "', escapeHtml(abs), '"</h1>'].join(''));
+            res.end(list.join('\n'));
+          });
+        }
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': mime.lookup(filePath) });
+      res.end(data);
+    });
+  }).listen(port, function() {
+    console.log('Public.js server running with "' + path.resolve(dir) + '" on port ' + port);
+  });
+} else {
+  error(USAGE);
+}
+```
+
+---
