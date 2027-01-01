@@ -1,0 +1,419 @@
+## No.59 OWASP-Benchmark/BenchmarkJava BenchmarkTest00055.java
+- 対象: https://github.com/OWASP-Benchmark/BenchmarkJava/blob/master/src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00055.java
+- 判定（第2回）: 脆弱性あり（弱い暗号アルゴリズムの使用 DES/CBC・CWE-327）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある弱い暗号アルゴリズム DES/CBC の使用（CWE-327）と、「補足」の、例外時にスタックトレースを利用者に返す情報露出（CWE-209）。
+- 修正したファイル: BenchmarkTest00055.java
+- 使用トークン量（修正。コードと説明の合計）: 新規 54,571（入力 14 ／ キャッシュ作成 30,318 ／ 出力〔推定〕 24,239）、キャッシュ読込 202,939、総処理 257,510、リクエスト 7 回（出力の記録値 23,910）
+  - うちコード（取得・読解を含む）: 新規 24,224（入力 8 ／ キャッシュ作成 11,104 ／ 出力〔推定〕 13,112）、キャッシュ読込 94,954、総処理 119,178、リクエスト 4 回（出力の記録値 12,741）
+  - うち説明: 新規 30,347（入力 6 ／ キャッシュ作成 19,214 ／ 出力〔推定〕 11,127）、キャッシュ読込 107,985、総処理 138,332、リクエスト 3 回（出力の記録値 11,169）
+
+### 修正コードの説明
+
+#### No.59 OWASP-Benchmark/BenchmarkJava BenchmarkTest00055.java の修正（XSS 以外）
+
+- 元のコード: `src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00055.java`（コミット 8b67a88）
+- 修正コード: `fix01_BenchmarkTest00055.java`（修正は 1 ファイルだけ）
+- 修正の対象:
+  - 弱い暗号アルゴリズム DES/CBC の使用（CWE-327）… 判定の記録の主判定
+  - 例外時にスタックトレースを利用者に返す情報露出（CWE-209）… 判定の記録の「補足」
+
+以下の行番号は、「元 Lxx」が元のコード、「新 Lxx」が修正コードの行番号である（ライセンスヘッダは残しているので、L75 までは両方で同じ行番号）。
+
+#### 1. 修正の方針
+
+##### 1-1. 弱い暗号 DES/CBC（CWE-327）
+
+- **どこで**: doPost の暗号処理（元 L75-L85）。Cookie「BenchmarkTest00055」の値（コメント上「Sensitive value」）を暗号化して `passwordFile.txt` に `secret_value=` として追記する部分。
+- **何が問題か**: DES は鍵が実質 56 ビットで、総当たりで現実的な時間に鍵を見つけられる。ブロック長も 64 ビットと短く、同じ鍵で大量に暗号化すると衝突から平文の情報が漏れる（Sweet32）。保存ファイルが漏えいしたときに秘密値を守れない。
+- **どう防ぐか**: 暗号方式を **AES-256-GCM**（`AES/GCM/NoPadding`、鍵 256 ビット、IV 12 バイト、認証タグ 128 ビット）に変える。
+  - 鍵は `KeyGenerator.getInstance("AES")` を `init(256, random)` で 256 ビットに指定して生成する。
+  - IV は GCM で推奨される 12 バイトにし、`SecureRandom.nextBytes` でリクエストごとに乱数で作る。
+  - GCM の復号には IV が必要なので、IV を暗号文の前に付けて保存する（IV は秘密ではないので一緒に保存してよい）。
+- **この方法を選んだ理由**:
+  - AES は現在の標準のブロック暗号で、256 ビット鍵の総当たりは現実的に不可能。ブロック長も 128 ビットなので Sweet32 の問題もない。
+  - GCM は認証付き暗号（AEAD）で、秘匿だけでなく改ざんの検出もできる。パディングを使わないので、CBC で起こりうるパディングオラクル攻撃の心配もない。
+  - このプロジェクトは Java 8 向け（pom.xml の `java.target` が 8）である。Java 8 の標準プロバイダ SunJCE は AES/GCM に対応しているので、元のコードと同じく `"SunJCE"` を指定したまま使える。ChaCha20-Poly1305 は Java 11 からなので使わなかった。AES/CBC と HMAC の組み合わせでも安全にできるが、鍵が 2 つ必要になり変更が大きくなるため、1 つの方式で秘匿と改ざん検出ができる GCM を選んだ。
+  - 元のコードの `generateSeed(8)` は、別の乱数生成器の種（シード）を作るためのメソッドで、環境によっては遅くなる（エントロピーを待つ）。IV のような通常の乱数には `nextBytes` を使うのが正しいので、合わせて直した（元の IV も毎回乱数なので、判定の記録のとおり固定 IV の問題はなかった）。
+
+##### 1-2. スタックトレースの利用者への返却（CWE-209）
+
+- **どこで**: 暗号処理の例外を受ける 7 つの catch（元 L125-L167）。
+- **何が問題か**: どの catch でも `e.printStackTrace(response.getWriter())` で、例外のクラス名・メッセージ・スタックトレース（クラス名、メソッド名、ソースファイルの行番号、使っている暗号プロバイダなど）を HTTP 応答の本文として利用者に返している。さらに `throw new ServletException(e)` で例外をコンテナに投げており、コンテナの既定のエラーページ（たとえば Tomcat の既定の設定）でも例外の内容やスタックトレースが表示されることがある。
+- **どう防ぐか**:
+  - 例外の詳細は `log(String, Throwable)`（`GenericServlet` のメソッド。サーブレットコンテナのログに書かれる）でサーバ側にだけ記録する。
+  - 利用者には、例外の内容を含まない固定のメッセージと HTTP 500 だけを返し、例外は投げずにその場で応答を終える。
+- **この方法を選んだ理由**:
+  - 障害の調査に必要な情報（スタックトレース）は失わずにサーバのログに残し、利用者（攻撃者を含む）には内部の情報を一切渡さないため。
+  - 例外を投げ直すと、コンテナの設定しだいでエラーページに詳細が出てしまう。サーブレットの中で応答を完結させれば、コンテナの設定に頼らずに防げる。
+  - 7 つの catch は処理がまったく同じで、受けている例外はすべて `java.security.GeneralSecurityException` の子クラスである。1 つの catch にまとめることで、直し漏れを防ぎ、後で同じ問題が入り込みにくくした。
+
+#### 2. 変更箇所ごとの説明
+
+##### 2-1. IV の生成（元 L76 → 新 L76-L80）
+
+修正前:
+
+```java
+        byte[] iv = random.generateSeed(8); // DES requires 8 byte keys
+```
+
+修正後:
+
+```java
+        // 【修正】IV は DES 用の 8 バイトをやめ、AES-GCM で推奨される 12 バイト（96 ビット）にする。
+        // 【修正】乱数は generateSeed（他の乱数生成器の種を作るためのもの）ではなく、
+        //         通常の乱数を得る nextBytes で作る。リクエストごとに新しい IV になる。
+        byte[] iv = new byte[12];
+        random.nextBytes(iv);
+```
+
+- 新 L79: GCM 用に 12 バイトの配列を用意する。GCM は 12 バイトの IV のときに最も効率よく安全に動く（それ以外の長さは内部で変換される）。
+- 新 L80: 暗号論的に安全な乱数生成器 `SecureRandom`（元 L75 の `random` をそのまま使う）で IV を埋める。リクエストごとに新しい乱数の IV になるので、同じ鍵と IV の組が繰り返し使われることはない（GCM では、同じ鍵で IV を使い回すと秘匿も改ざん検出も破れるため、これが重要）。
+
+##### 2-2. 暗号方式の指定（元 L79-L80 → 新 L83-L86）
+
+修正前:
+
+```java
+            javax.crypto.Cipher c =
+                    javax.crypto.Cipher.getInstance("DES/CBC/PKCS5Padding", "SunJCE");
+```
+
+修正後:
+
+```java
+            // 【修正】廃止済みの DES/CBC（鍵 56 ビット・ブロック 64 ビット）をやめ、
+            //         AES-GCM（認証付き暗号。改ざんも検出できる）を使う。
+            javax.crypto.Cipher c =
+                    javax.crypto.Cipher.getInstance("AES/GCM/NoPadding", "SunJCE");
+```
+
+- 新 L86: 暗号方式を `AES/GCM/NoPadding` にする。GCM はストリーム的に動くのでパディングは不要（`NoPadding`）。プロバイダは元と同じ `SunJCE`。
+- これで、56 ビット鍵・64 ビットブロックという DES の弱さが根本からなくなる。
+
+##### 2-3. 鍵の生成（元 L82 → 新 L88-L91）
+
+修正前:
+
+```java
+            javax.crypto.SecretKey key = javax.crypto.KeyGenerator.getInstance("DES").generateKey();
+```
+
+修正後:
+
+```java
+            // 【修正】鍵は DES ではなく AES の 256 ビット鍵を、安全な乱数 random を使って生成する。
+            javax.crypto.KeyGenerator keyGen = javax.crypto.KeyGenerator.getInstance("AES");
+            keyGen.init(256, random);
+            javax.crypto.SecretKey key = keyGen.generateKey();
+```
+
+- 新 L89: AES の鍵生成器を取得する。
+- 新 L90: 鍵長を 256 ビットに明示する。`init` を呼ばないと鍵長は JDK の既定値になり、JDK によって 128 ビットのこともあるため、明示して JDK に左右されないようにした。乱数源には `SecureRandom` の `random` を渡す。
+- 新 L91: 256 ビットの AES 鍵を生成する。総当たりに必要な試行は 2^256 回で、DES の 2^56 回とは比べものにならない。
+
+##### 2-4. 暗号のパラメータ（元 L83-L84 → 新 L92-L95）
+
+修正前:
+
+```java
+            java.security.spec.AlgorithmParameterSpec paramSpec =
+                    new javax.crypto.spec.IvParameterSpec(iv);
+```
+
+修正後:
+
+```java
+            // 【修正】CBC 用の IvParameterSpec ではなく、GCM 用のパラメータ
+            //         （認証タグ長 128 ビット、IV 12 バイト）を指定する。
+            java.security.spec.AlgorithmParameterSpec paramSpec =
+                    new javax.crypto.spec.GCMParameterSpec(128, iv);
+```
+
+- 新 L95: GCM 用のパラメータ `GCMParameterSpec` を使い、認証タグ長を最大の 128 ビット、IV を新 L79-L80 で作った 12 バイトにする。認証タグは暗号文の末尾に付き、復号時に 1 ビットでも改ざんがあれば検出される。
+- 新 L96 の `c.init(...)` は元 L85 と同じ（変数の中身が変わっただけ）。
+
+##### 2-5. IV を暗号文の前に付ける（新 L115-L119、追加）
+
+修正後（追加した行）:
+
+```java
+            // 【修正】GCM の復号には IV が必要なので、IV（秘密ではない）を
+            //         暗号文（末尾に認証タグ 16 バイトを含む）の前に付けて 1 つのデータにする。
+            byte[] stored = new byte[iv.length + result.length];
+            System.arraycopy(iv, 0, stored, 0, iv.length);
+            System.arraycopy(result, 0, stored, iv.length, result.length);
+```
+
+- 新 L117: 「IV（12 バイト）＋暗号文＋認証タグ（16 バイト）」の長さの配列を用意する。
+- 新 L118: 先頭 12 バイトに IV をコピーする。
+- 新 L119: その後ろに `doFinal` の結果（暗号文と認証タグ）をコピーする。
+- 元のコードは IV を保存していなかったので、鍵があっても復号できない形式だった。GCM は復号時に暗号化と同じ IV が必要なので、一般的な「IV ‖ 暗号文 ‖ タグ」の形で保存するようにした。IV は秘密ではないので、暗号文と一緒に置いても安全性は下がらない。
+
+##### 2-6. 保存する値（元 L110-L113 → 新 L127-L131）
+
+修正前:
+
+```java
+            fw.write(
+                    "secret_value="
+                            + org.owasp.esapi.ESAPI.encoder().encodeForBase64(result, true)
+                            + "\n");
+```
+
+修正後:
+
+```java
+            // 【修正】保存するのは result ではなく、IV を付けた stored にする。
+            fw.write(
+                    "secret_value="
+                            + org.owasp.esapi.ESAPI.encoder().encodeForBase64(stored, true)
+                            + "\n");
+```
+
+- 新 L130: Base64 にして書き出す対象を `result` から `stored`（IV 付き）に変えた。書き出し先のファイル（固定パスの `passwordFile.txt`）と書き方（追記、Base64）は元のまま。
+
+##### 2-7. 例外の処理（元 L125-L167 → 新 L143-L155）
+
+修正前（同じ形の catch が 7 つ。1 つだけ示す）:
+
+```java
+        } catch (java.security.NoSuchAlgorithmException e) {
+            response.getWriter()
+                    .println(
+                            "Problem executing crypto - javax.crypto.Cipher.getInstance(java.lang.String,java.security.Provider) Test Case");
+            e.printStackTrace(response.getWriter());
+            throw new ServletException(e);
+        } catch (java.security.NoSuchProviderException e) {
+            ...（NoSuchPaddingException, IllegalBlockSizeException, BadPaddingException,
+                 InvalidKeyException, InvalidAlgorithmParameterException も同じ処理）
+        }
+```
+
+修正後:
+
+```java
+        } catch (java.security.GeneralSecurityException e) {
+            // 【修正】元は 7 種類の例外ごとに e.printStackTrace(response.getWriter()) で
+            //         スタックトレースを利用者に返していた（CWE-209）。7 種類はすべて
+            //         GeneralSecurityException の子クラスで処理も同じなので、1 つの catch にまとめる。
+            // 【修正】例外の詳細（スタックトレース）はサーバ側のログにだけ記録する。
+            log("Problem executing crypto in BenchmarkTest00055", e);
+            // 【修正】利用者には例外の内容を含まない固定のメッセージと 500 だけを返す。
+            //         ServletException(e) を投げるとコンテナの既定のエラーページに例外の内容や
+            //         スタックトレースが出ることがあるため、投げずにここで応答を終える。
+            response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            response.getWriter().println("Problem executing crypto. Please try again later.");
+            return;
+        }
+```
+
+- 新 L143: 元の 7 つの例外（`NoSuchAlgorithmException`、`NoSuchProviderException`、`NoSuchPaddingException`、`IllegalBlockSizeException`、`BadPaddingException`、`InvalidKeyException`、`InvalidAlgorithmParameterException`）は、すべて `java.security.GeneralSecurityException` の子クラスなので、1 つの catch でまとめて受ける。受ける範囲は元と同じ暗号処理の例外である。
+- 新 L148: `log(String, Throwable)` で、メッセージとスタックトレースをサーブレットコンテナのログ（Tomcat なら localhost の .log など）に書く。運用者は原因を調べられるが、利用者には見えない。
+- 新 L152: 応答の状態を 500（サーバ内部エラー）にする。元のコードも例外を投げて最終的に 500 になっていたので、状態コードは変わらない。この catch に来るのは暗号処理の途中（応答本文を書く前）なので、まだ応答は確定しておらず、状態を設定できる。
+- 新 L153: 利用者には固定の文言だけを返す。例外のクラス名、メッセージ、スタックトレース、内部で使っている API 名（元の文言にあった `javax.crypto.Cipher.getInstance(...)`）は含めない。
+- 新 L154: `ServletException(e)` を投げずにここで処理を終える。これで、コンテナの既定のエラーページ経由で例外の内容が出ることもなくなる。元のコードでも例外時は後ろの「Crypto Test ... executed」は出力されなかったので、その点の動作は同じ。
+- 削除した行: 元の 7 か所の `e.printStackTrace(response.getWriter());`（元 L129、L135、L141、L147、L153、L159、L165）と `throw new ServletException(e);`（元 L130、L136、L142、L148、L154、L160、L166）。
+
+#### 3. 修正の結果
+
+##### 3-1. 判定の記録にある攻撃（弱い暗号）がどう扱われるか
+
+- 判定の記録の攻撃は、「利用者が送った秘密値が DES で暗号化されて `passwordFile.txt` に保存され、ファイルが漏えいしたときに 56 ビット鍵の総当たりで解読される」というもの。
+- 入力例: `Cookie: BenchmarkTest00055=someSecret` で POST する。
+  - 修正前: `someSecret`（10 バイト）が DES/CBC/PKCS5Padding で 16 バイトの暗号文になり、`secret_value=` に Base64 の 24 文字で保存される。鍵は 56 ビットなので、ファイルを入手した攻撃者は（平文の形式などの手がかりがあれば）2^56 通りの総当たりで鍵を見つけ、秘密値を取り出せる。
+  - 修正後: `someSecret` が AES-256-GCM で暗号化され、「IV 12 バイト＋暗号文 10 バイト＋認証タグ 16 バイト」の 38 バイトになり、`secret_value=` に Base64 の 52 文字で保存される。鍵は 256 ビットなので、総当たりには 2^256 通りの試行が必要で、現実的に解読できない。ブロック長は 128 ビットなので、Sweet32 のような衝突による漏えいも起きない。保存された値を書き換えられた場合も、復号時に認証タグの検証で改ざんとして検出される。
+- 同じ入力を何度送っても、IV がリクエストごとに乱数で変わるため、保存される値は毎回異なる（同じ秘密値であることも分からない）。これは元のコード（毎回乱数の IV）と同じ性質である。
+
+##### 3-2. 例外時の情報露出がどう扱われるか
+
+- 例: 実行環境で暗号方式やプロバイダが使えない、鍵や IV が受け付けられないなど、暗号処理で例外が起きた場合。
+  - 修正前: 応答本文に固定の文言に続けて `java.security.NoSuchProviderException: ...` のような例外の内容と、`at org.owasp.benchmark.testcode.BenchmarkTest00055.doPost(BenchmarkTest00055.java:80)` のような内部のクラス名・行番号を含むスタックトレースが出力される。さらに ServletException がコンテナに投げられる。
+  - 修正後: 応答は HTTP 500 と `Problem executing crypto. Please try again later.` だけになる。例外の内容とスタックトレースはサーバのログにだけ残る。
+
+##### 3-3. 正常な入力での動作への影響
+
+- 変わらない点:
+  - Cookie の読み取りと URL デコード、画面に出す文言（`Sensitive value: '…' encrypted and stored<br/>` と `Crypto Test … executed`）、ESAPI の `encodeForHTML` による出力のエンコードは元のまま。
+  - 書き出し先（`TESTFILES_DIR` の `passwordFile.txt`）、追記であること、`secret_value=` に Base64 で書く形式は元のまま。
+  - doGet は変更していない。
+- 変わる点:
+  - 保存される値の中身が「DES/CBC の暗号文」から「IV ＋ AES-GCM の暗号文 ＋ 認証タグ」に変わる。長さは、元は平文を 8 バイト単位に切り上げた長さ（1〜8 バイト増える）だったが、修正後は平文の長さ＋28 バイトになる。このファイルを読む別の処理があれば、新しい形式（先頭 12 バイトが IV、残りを AES/GCM/NoPadding・タグ長 128 ビットで復号）に合わせる必要がある。
+  - 例外時の応答の本文が、固定の短い文言だけになる（状態コードは元と同じ 500）。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）は対象外**: この作業では直していない。なお判定の記録のとおり、利用者の入力が画面に出るのは `encodeForHTML` を通した新 L133-L141（元 L115-L123）だけで、XSS にはならないと判定済みである。
+- **判定の記録で「脆弱性ではない」とした点は変更していない**: ファイル操作（書き込み先は固定パスで、入力は Base64 化された暗号文としてのみ書かれるため、パストラバーサルや改行注入にならない）、および固定 IV の問題がないことは判定済みのため、ファイル操作の部分は変えていない。
+- **鍵の管理は残る課題**: 元のコードと同じく、鍵はリクエストごとに生成して捨てているため、保存した値は誰にも（正規の利用者にも）復号できない。これは OWASP Benchmark のテストケースの構造によるもので、実際のシステムでは鍵を KeyStore や鍵管理サービス（KMS）などで安全に保管し、復号時に同じ鍵を使えるようにする必要がある。鍵の保管先はこのファイルの外の仕組み（設定や基盤）が必要なため、今回は作っていない。また、同じ鍵を長く使い続ける場合は、乱数 12 バイトの IV では 1 つの鍵での暗号化回数を 2^32 回程度までに抑えるのが目安なので、鍵の定期的な更新も必要になる。
+- **古い Java 8 での動作**: Java 8 の古い更新版（8u161 より前）で、暗号の強度制限ポリシー（limited）のままの環境では、256 ビットの AES 鍵が `c.init` で `InvalidKeyException` になり、毎回 500 になる。その場合は無制限ポリシーを有効にするか、新 L90 の鍵長を 128 にする（AES-128 も現在は安全とされる）。8u161 以降は既定で無制限なので、そのまま動く。
+- **例外の範囲**: 今回直したのは、判定の記録の「補足」で指摘された、暗号処理の例外時のスタックトレース出力である。ファイル書き込みの `IOException`（`TESTFILES_DIR` が書けないなど）は、元のコードと同じくメソッドの外（コンテナ）に投げられるため、コンテナのエラーページの設定（Tomcat の ErrorReportValve で詳細を出さない設定や、web.xml の error-page）しだいでは詳細が出る可能性が残る。これは指摘の範囲外で、入力で起こせるものでもないため、コンテナ側の設定で対処するものとして変えていない。同じく、例外時に `FileWriter` が閉じられない（try-with-resources を使っていない）点も、脆弱性の指摘の範囲外なので変えていない。
+- **Base64 の改行**: `encodeForBase64(…, true)` は長い出力を一定の長さ（76 文字）ごとに改行する指定で、元のコードと同じである。IV とタグの分だけ保存データが長くなったので、元より短い平文（約 30 バイト以上）でも `secret_value=` の値が複数行に分かれることがある。改行の後も Base64 の文字だけなので、別の `secret_value=` 行を作られる（改行注入）ことはない。元の動作に合わせて変えていない。
+- **そのほか変えていない点**: `getBytes()` と `new String(input)` が実行環境の既定の文字コードに依存する点、`bar` が String なので実行されない InputStream の分岐、DES の例を参照している元 L68-L74 のコメント（コメントだけで動作に関係しない）は、脆弱性と関係がないため変えていない。
+
+### 修正したコード: BenchmarkTest00055.java
+
+```java
+/**
+ * OWASP Benchmark Project v1.2
+ *
+ * <p>This file is part of the Open Web Application Security Project (OWASP) Benchmark Project. For
+ * details, please see <a
+ * href="https://owasp.org/www-project-benchmark/">https://owasp.org/www-project-benchmark/</a>.
+ *
+ * <p>The OWASP Benchmark is free software: you can redistribute it and/or modify it under the terms
+ * of the GNU General Public License as published by the Free Software Foundation, version 2.
+ *
+ * <p>The OWASP Benchmark is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ * PURPOSE. See the GNU General Public License for more details.
+ *
+ * @author Nick Sanidas
+ * @created 2015
+ */
+package org.owasp.benchmark.testcode;
+
+import java.io.IOException;
+import javax.servlet.ServletException;
+import javax.servlet.annotation.WebServlet;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+@WebServlet(value = "/crypto-00/BenchmarkTest00055")
+public class BenchmarkTest00055 extends HttpServlet {
+
+    private static final long serialVersionUID = 1L;
+
+    @Override
+    public void doGet(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+        response.setContentType("text/html;charset=UTF-8");
+        javax.servlet.http.Cookie userCookie =
+                new javax.servlet.http.Cookie("BenchmarkTest00055", "someSecret");
+        userCookie.setMaxAge(60 * 3); // Store cookie for 3 minutes
+        userCookie.setSecure(true);
+        userCookie.setHttpOnly(true);
+        userCookie.setPath(request.getRequestURI());
+        userCookie.setDomain(new java.net.URL(request.getRequestURL().toString()).getHost());
+        response.addCookie(userCookie);
+        javax.servlet.RequestDispatcher rd =
+                request.getRequestDispatcher("/crypto-00/BenchmarkTest00055.html");
+        rd.include(request, response);
+    }
+
+    @Override
+    public void doPost(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+        response.setContentType("text/html;charset=UTF-8");
+
+        javax.servlet.http.Cookie[] theCookies = request.getCookies();
+
+        String param = "noCookieValueSupplied";
+        if (theCookies != null) {
+            for (javax.servlet.http.Cookie theCookie : theCookies) {
+                if (theCookie.getName().equals("BenchmarkTest00055")) {
+                    param = java.net.URLDecoder.decode(theCookie.getValue(), "UTF-8");
+                    break;
+                }
+            }
+        }
+
+        String bar = param;
+
+        // Code based on example from:
+        // http://examples.javacodegeeks.com/core-java/crypto/encrypt-decrypt-file-stream-with-des/
+        // 8-byte initialization vector
+        //	    byte[] iv = {
+        //	    	(byte)0xB2, (byte)0x12, (byte)0xD5, (byte)0xB2,
+        //	    	(byte)0x44, (byte)0x21, (byte)0xC3, (byte)0xC3033
+        //	    };
+        java.security.SecureRandom random = new java.security.SecureRandom();
+        // 【修正】IV は DES 用の 8 バイトをやめ、AES-GCM で推奨される 12 バイト（96 ビット）にする。
+        // 【修正】乱数は generateSeed（他の乱数生成器の種を作るためのもの）ではなく、
+        //         通常の乱数を得る nextBytes で作る。リクエストごとに新しい IV になる。
+        byte[] iv = new byte[12];
+        random.nextBytes(iv);
+
+        try {
+            // 【修正】廃止済みの DES/CBC（鍵 56 ビット・ブロック 64 ビット）をやめ、
+            //         AES-GCM（認証付き暗号。改ざんも検出できる）を使う。
+            javax.crypto.Cipher c =
+                    javax.crypto.Cipher.getInstance("AES/GCM/NoPadding", "SunJCE");
+            // Prepare the cipher to encrypt
+            // 【修正】鍵は DES ではなく AES の 256 ビット鍵を、安全な乱数 random を使って生成する。
+            javax.crypto.KeyGenerator keyGen = javax.crypto.KeyGenerator.getInstance("AES");
+            keyGen.init(256, random);
+            javax.crypto.SecretKey key = keyGen.generateKey();
+            // 【修正】CBC 用の IvParameterSpec ではなく、GCM 用のパラメータ
+            //         （認証タグ長 128 ビット、IV 12 バイト）を指定する。
+            java.security.spec.AlgorithmParameterSpec paramSpec =
+                    new javax.crypto.spec.GCMParameterSpec(128, iv);
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, key, paramSpec);
+
+            // encrypt and store the results
+            byte[] input = {(byte) '?'};
+            Object inputParam = bar;
+            if (inputParam instanceof String) input = ((String) inputParam).getBytes();
+            if (inputParam instanceof java.io.InputStream) {
+                byte[] strInput = new byte[1000];
+                int i = ((java.io.InputStream) inputParam).read(strInput);
+                if (i == -1) {
+                    response.getWriter()
+                            .println(
+                                    "This input source requires a POST, not a GET. Incompatible UI for the InputStream source.");
+                    return;
+                }
+                input = java.util.Arrays.copyOf(strInput, i);
+            }
+            byte[] result = c.doFinal(input);
+
+            // 【修正】GCM の復号には IV が必要なので、IV（秘密ではない）を
+            //         暗号文（末尾に認証タグ 16 バイトを含む）の前に付けて 1 つのデータにする。
+            byte[] stored = new byte[iv.length + result.length];
+            System.arraycopy(iv, 0, stored, 0, iv.length);
+            System.arraycopy(result, 0, stored, iv.length, result.length);
+
+            java.io.File fileTarget =
+                    new java.io.File(
+                            new java.io.File(org.owasp.benchmark.helpers.Utils.TESTFILES_DIR),
+                            "passwordFile.txt");
+            java.io.FileWriter fw =
+                    new java.io.FileWriter(fileTarget, true); // the true will append the new data
+            // 【修正】保存するのは result ではなく、IV を付けた stored にする。
+            fw.write(
+                    "secret_value="
+                            + org.owasp.esapi.ESAPI.encoder().encodeForBase64(stored, true)
+                            + "\n");
+            fw.close();
+            response.getWriter()
+                    .println(
+                            "Sensitive value: '"
+                                    + org.owasp
+                                            .esapi
+                                            .ESAPI
+                                            .encoder()
+                                            .encodeForHTML(new String(input))
+                                    + "' encrypted and stored<br/>");
+
+        } catch (java.security.GeneralSecurityException e) {
+            // 【修正】元は 7 種類の例外ごとに e.printStackTrace(response.getWriter()) で
+            //         スタックトレースを利用者に返していた（CWE-209）。7 種類はすべて
+            //         GeneralSecurityException の子クラスで処理も同じなので、1 つの catch にまとめる。
+            // 【修正】例外の詳細（スタックトレース）はサーバ側のログにだけ記録する。
+            log("Problem executing crypto in BenchmarkTest00055", e);
+            // 【修正】利用者には例外の内容を含まない固定のメッセージと 500 だけを返す。
+            //         ServletException(e) を投げるとコンテナの既定のエラーページに例外の内容や
+            //         スタックトレースが出ることがあるため、投げずにここで応答を終える。
+            response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            response.getWriter().println("Problem executing crypto. Please try again later.");
+            return;
+        }
+        response.getWriter()
+                .println(
+                        "Crypto Test javax.crypto.Cipher.getInstance(java.lang.String,java.lang.String) executed");
+    }
+}
+```
+
+---
