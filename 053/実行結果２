@@ -1,0 +1,19 @@
+### No.55 CVE-2018-11615 mosca（MQTT ブローカー, npm: mosca） lib/persistence/mongo.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-11615.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（正規表現の特殊文字の不完全なエスケープによる正規表現インジェクション → サービス拒否。CWE-116 / CWE-20、影響は CWE-400 / CWE-1333）
+- 根拠（エージェントの判定記録から）:
+  - 内容: MongoDB 永続化の lookupRetained（lib/persistence/mongo.js 269〜271 行目）が、クライアントが SUBSCRIBE で送った購読トピック pattern を、ほぼそのまま正規表現にしている。
+    270 行目: new RegExp(pattern.replace(/(#|\+)/, ".+").replace('\\', '\\\\'))
+    - MQTT のワイルドカード # / + のうち最初の 1 個だけを ".+" に置換している（g フラグなし）。
+    - ( ) [ ] { } * ? . ^ $ | などの正規表現の特殊文字はエスケープしない。
+    - バックスラッシュの置換も最初の 1 個だけ（文字列での replace）。
+    - 271 行目で、できた正規表現を MongoDB の { topic: { $regex: regexp } } に渡している。
+  - 入力経路: lib/client.js 489〜502 行目 handleSubscribe → 502 行目 that.server.forwardRetained(sub.topic, that)。lib/persistence/abstract.js 86〜87 行目 server.forwardRetained → that.lookupRetained(pattern, …)。購読の認可（lib/server.js 457〜458 行目 authorizeSubscribe）は、既定ではすべて許可する。そのため、接続できる MQTT クライアントなら誰でも pattern を自由に決められる。
+  - 起きること:
+    (1) プロセスの停止: 購読トピックに "foo/(" や "foo/["、末尾にバックスラッシュ 2 個の文字列などを送ると、270 行目の new RegExp が SyntaxError を投げる（bench/re.js で、同じ変換式が Unterminated group / Unterminated character class / "\ at end of pattern" で例外になることを確認した）。この呼び出しは steed.map の完了コールバックの中で行われる。client.js・server.js に try/catch や uncaughtException の処理がないため、例外は捕捉されず、ブローカーの Node プロセスが落ちる。1 パケットで全利用者へのサービスが止まる。
+    (2) ReDoS: "(a+)+$" のように、バックトラックが爆発しやすい正規表現をトピックとして送ると、そのまま MongoDB の $regex で retained コレクションの全 topic に対して評価される。DB の CPU を消費させられる。正規表現に ^ がないため、インデックスも効かず、全件を走査する。
+    (補足) 283 行目で Matcher（qlobber）による再確認をしているため、他のトピックの retained メッセージが漏れることはない。一方で、+ が 2 個以上あるパターン（"a/+/+/c" → "a/.+/+/c"）では、2 個目の + が量指定子になり、一致すべき retained メッセージを取りこぼす（機能上の不具合）。
+  - 修正案: 正規表現の特殊文字をすべてエスケープしてから、MQTT のワイルドカードを変換する。例: pattern.replace(/[-[\]{}()*+?.,\\^$|]/g, "\\$&") でエスケープしたあと、"\\+" を "[^/]+"、末尾の "#" を ".*" に置き換える。さらに ^…$ で固定する。または new RegExp を try/catch で囲み、失敗したら cb(err) を返す。
+- 使用トークン量（判定）: 新規 21,221（入力 16 ／ キャッシュ作成 14,035 ／ 出力〔推定〕 7,170）、キャッシュ読込 200,382、総処理 221,603、リクエスト 8 回（出力の記録値 5,636）
+
+---
