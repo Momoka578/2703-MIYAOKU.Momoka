@@ -1,0 +1,13 @@
+### No.72 SARD 501369 home.jsp（入力: EditCommunitiesServlet.java / tools/edit-community.jsp）
+- 対象: https://samate.nist.gov/SARD/test-cases/501369/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（ストア型 XSS・CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠: home.jsp 206 行目 `<p><%= communityService.getMetadata(com, "short_description") %></p>` が、コミュニティの「短い説明（short_description）」を HTML エスケープせずにそのままトップページへ出力している。
+  - 同じ home.jsp の他の出力（77 行目 topNews、138/140 行目 タイトル・要旨、168 行目 sideNews、195 行目 コミュニティ名）はすべて Utils.addEntities（= com.coverity.security.Escape.html）でエスケープされており、206 行目だけが漏れている。
+  - 値の書き込み元は EditCommunitiesServlet.java 544-545 行目 `communityService.setMetadata(context, community, "short_description", request.getParameter("short_description"))` で、入力値を検証・無害化せずに DB（コミュニティのメタデータ）へ保存している。上流 DSpace 6.2 の CommunityServiceImpl.setMetadata / getMetadata も値をそのまま保存・返却するだけで、無害化はしない（取得して確認）。
+  - edit-community.jsp 151 行目の編集フォームでは Utils.addEntities(shortDesc) でエスケープされているため、編集画面では発火しないが、トップページ（index.jsp → TopCommunitiesSiteProcessor → home.jsp）では発火する。
+  - 入力できるのはそのコミュニティ（または親コミュニティ）に WRITE/ADD 権限を持つ利用者（コミュニティ管理者など。CommunityServiceImpl.canEdit / update で確認）。トップページは匿名利用者を含む全訪問者に表示されるため、権限の低いコミュニティ管理者が仕込んだスクリプトが、サイト管理者を含む全訪問者のブラウザで実行される。
+- 使用トークン量（判定）: 新規 47,984（入力 24 ／ キャッシュ作成 40,470 ／ 出力〔推定〕 7,490）、キャッシュ読込 461,298、総処理 509,282、リクエスト 12 回（出力の記録値 7,967）
+
+---
