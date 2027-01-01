@@ -1,0 +1,17 @@
+### No.78 CVE-2019-1010091 tinymce（src/core/main/ts/api/html/SaxParser.ts の trimComments と CDATA 処理）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-1010091.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（XSS: CWE-79。原因は不完全なサニタイズ CWE-116 / 入力検証不備 CWE-20）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - SaxParser.ts 59-61 行の trimComments は text.replace(/<!--|--!?>/g, '') で「<!--」「-->」「--!>」を 1 回だけ取り除く。取り除いた結果、前後の文字がつながって新しい「-->」や「<!--」ができても再チェックしない（不完全な複数文字サニタイズ）。例: CDATA 内の「--<!---->>」は「<!--」「-->」が消えて「-->」が残る。
+  - さらに CDATA の中身は「>」を含めて何もエスケープされない。SaxParser.ts 273 行の正規表現で <![CDATA[ ... ]]> の中身を取り出し、499-500 行で cdata(trimComments(value)) に渡す。DomParser.ts 433-434 行で #cdata ノードになり、Serializer.ts 63-65 行 → Writer.ts 128-130 行で '<![CDATA[' + text + ']]>' とそのまま文字列化される。
+  - エディタ本体は HTML 文書なので、HTML パーサは <![CDATA[ を「bogus comment」として扱い、最初の「>」でコメントを閉じる。CDATA の中身に「>」（trimComments で作り直された「-->」を含む）があると、そこでコメントが終わり、その後ろの文字列が本物の HTML 要素として解釈される。
+  - 出力先は SetContent.ts 82-90 行（parser.parse → Serializer.serialize → setEditorHtml）、45-46 行の editor.dom.setHTML(editor.getBody(), html)（innerHTML への代入）。
+  - 検証（$R/bench/check_cdata.py: trimComments と Writer.cdata を再現し html5lib で解析）: 入力 <![CDATA[x><img src=x onerror=...>]]> も <![CDATA[--<!---->><img src=x onerror=...>]]> も、コメント「[CDATA[x」「[CDATA[--」の後ろに onerror 属性付きの img 要素ができた。DomParser のスキーマ検証（validate）や on* 属性の除去は通らない（CDATA の中身は要素として解析されないため）。
+  - 影響: エディタに読み込ませる HTML（保存済み記事、setContent の引数、貼り付け内容など）に細工した CDATA を入れると、エディタの iframe 内でイベントハンドラのスクリプトが実行される。
+- 使用トークン量（判定）: 新規 44,957（入力 28 ／ キャッシュ作成 28,760 ／ 出力〔推定〕 16,169）、キャッシュ読込 473,905、総処理 518,862、リクエスト 14 回（出力の記録値 15,161）
+- 注記（親）: 途中で止まった実行（16:36、使用量の上限の 2 回目）の後、新しいエージェントで最初からやり直した結果（中断した実行.txt）。
+- 注記（親）: 判定の途中で、エージェントは元のコードの処理を Python で再現し、ローカルの html5lib で出力を解析して確かめた（ダウンロードしたコードそのものは実行していない）。
+
+---
