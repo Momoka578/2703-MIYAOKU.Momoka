@@ -1,0 +1,317 @@
+## No.30 CVE-2017-16006 remarkable 1.6.0（lib/parser_inline.js の validateLink、lib/helpers/parse_link_destination.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16006.json
+- XSS 種別: その他（source・sink は "第2回xssの詳細"）
+- 修正したファイル: parser_inline.js
+
+### 修正コードの説明
+
+#### No.30 CVE-2017-16006（remarkable 1.6.0）修正コードの説明
+
+対象ファイル: `lib/parser_inline.js`（修正版: `fix01_parser_inline.js`）
+
+#### 1. 修正の方針
+
+- 対象の脆弱性（source → sink）
+  - source: `Remarkable.prototype.render(str)`（lib/index.js 150 行）に渡される Markdown の、リンクの宛先 `[text](URL)`、画像 `![alt](URL)`、参照定義 `[id]: URL`、自動リンク `<URL>`
+  - 経路: `parseLinkDestination()`（lib/helpers/parse_link_destination.js）→ `validateLink()`（lib/parser_inline.js）→ link_open / image トークン
+  - sink: lib/rules.js 160 行 `'<a href="' + escapeHtml(href) + '"'`、171 行 `<img src="...">`
+- 原因: URL 検査 `validateLink()` が、ブラウザの URL の解釈と同じ正規化をしないまま、不完全なブラックリストで判定している。
+  - 先頭に制御文字（例: U+0001）を付けた `javascript:` URL は `trim()` で消えないので検査を通る。しかしブラウザは先頭の C0 制御文字を無視して `javascript:` として実行する。
+  - `data:` スキーム（`data:text/html;base64,...` など）が禁止リストに入っていない。
+- 防ぐ場所: すべてのリンクの経路（インラインリンク・画像・参照定義・自動リンク・linkify）が共通で呼ぶ `validateLink()` の 1 か所だけを直す。
+- 方法:
+  1. 判定の前に、ブラウザと同じように先頭・末尾の制御文字と空白（U+0000〜U+0020）を取り除き、途中のタブ・改行（`\t` `\n` `\r`）も取り除く。
+  2. 実体参照を展開した後にも小文字化する。
+  3. 禁止リストに `data` を加える。ただし、スクリプトを含まない画像の data URL（`data:image/gif|png|jpeg|webp;`）は例外として許可する。
+- この方法を選んだ理由:
+  - `validateLink()` はすべてのリンク生成で使われる関門なので、1 か所の修正で全経路を塞げる。修正が最小限で済む。
+  - sink 側の `escapeHtml()` は HTML 属性の破壊（`"` による脱出）は正しく防いでいる。問題は属性値の中身（URL のスキーム）なので、エスケープを変えるのではなく、URL として危険かどうかの判定を直すのが適切である。
+  - `parse_link_destination.js` の山括弧なしの経路で `normalizeLink()`（encodeURI）を通すように変える案もある。しかし、通常のリンクの出力（日本語 URL などの表記）が広く変わってしまうため、今回は採用しなかった。
+  - `data:` をすべて禁止すると、Markdown に埋め込んだ画像（`![](data:image/png;base64,...)`）が使えなくなる。そのため、スクリプトを持たない画像形式だけを許可リストで通す。SVG（`image/svg+xml`）はスクリプトを含められるので許可しない。
+
+#### 2. 変更箇所ごとの説明
+
+ファイル: `lib/parser_inline.js`（修正前 146〜155 行の `validateLink()` とその直前。修正後 146〜167 行）
+
+##### 変更 1: 画像の data URL を許す正規表現を追加（修正後 146〜147 行、新規）
+
+修正前: なし
+
+修正後:
+```js
+// 【修正】data: の中でも、スクリプトを含まない画像形式だけは許可する（SVG は除く）
+var GOOD_DATA_RE = /^data:image\/(gif|png|jpeg|webp);/;
+```
+- `data:image/gif;`、`data:image/png;`、`data:image/jpeg;`、`data:image/webp;` で始まる URL だけに一致する正規表現。
+- 判定対象の文字列は小文字化してから使うので、正規表現は小文字だけで書いている。
+- これらの形式はブラウザでスクリプトとして実行されないので、許可しても XSS にならない。
+
+##### 変更 2: 禁止スキームに `data` を追加（修正前 147 行 → 修正後 151 行）
+
+修正前:
+```js
+var BAD_PROTOCOLS = [ 'vbscript', 'javascript', 'file' ];
+```
+修正後:
+```js
+var BAD_PROTOCOLS = [ 'vbscript', 'javascript', 'file', 'data' ];
+```
+- `data:text/html;base64,...` のように、HTML（とスクリプト）をそのまま URL に埋め込めるスキームを禁止する。
+- 自動リンク `<data:...>` も `validateLink()` を通るので、同時に塞がる（lib/common/url_schemas.js の一覧には `data` があるが、その後の `validateLink()` で拒否される）。
+
+##### 変更 3: 制御文字・空白の正規化を追加（修正後 155〜158 行、新規）
+
+修正前（148〜150 行）:
+```js
+var str = url.trim().toLowerCase();
+// Care about digital entities "javascript&#x3A;alert(1)"
+str = utils.replaceEntities(str);
+```
+修正後（152〜158 行。最初の 3 行は修正前と同じ）:
+```js
+var str = url.trim().toLowerCase();
+// Care about digital entities "javascript&#x3A;alert(1)"
+str = utils.replaceEntities(str);
+// 【修正】ブラウザは URL の先頭・末尾にある制御文字（U+0000〜U+001F）と空白を無視し、
+// 途中のタブ・改行（\t \n \r）も取り除いてから解釈する。
+// trim() はこれらの制御文字を消さないため、ブラウザと同じ形に正規化してから判定する。
+str = str.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '').replace(/[\t\n\r]/g, '');
+```
+- `/^[\x00-\x20]+|[\x00-\x20]+$/g`: 文字列の先頭と末尾にある、U+0000〜U+0020（C0 制御文字と空白）を取り除く。WHATWG URL 仕様で、ブラウザが URL を解析する前に行う「先頭・末尾の C0 制御文字と空白の除去」と同じ処理である。
+- `/[\t\n\r]/g`: 文字列のどこにあってもタブ・LF・CR を取り除く。ブラウザは URL の途中のタブ・改行を無視するので、`java<TAB>script:` のような分割にも備える。
+- これで、検査する文字列がブラウザが実際に解釈する URL と同じ形になる。`"\x01javascript:alert(1)"` は `"javascript:alert(1)"` になり、禁止リストに一致する。
+- 正規化した文字列は判定だけに使う。トークンに入る `href` そのものは変えない（判定に通らなければリンク自体が作られない）。
+
+##### 変更 4: 実体参照の展開後にもう一度小文字化（修正後 159〜160 行、新規）
+
+修正後:
+```js
+// 【修正】実体参照を展開した後にもう一度小文字化する（&#x4A; などで大文字を作られても判定できるようにする）
+str = str.toLowerCase();
+```
+- 修正前は、小文字化（148 行）の後に実体参照を展開（150 行）していた。そのため、`&#x4A;avascript:`（`&#x4A;` は `J`）を展開すると `Javascript:` になり、大文字のまま禁止リスト（小文字）と比べることになっていた。
+- 展開後にもう一度小文字化して、どの書き方でも同じ形で比べるようにする。
+- 修正前と同じく最初にも小文字化しているので、修正前に拒否していた URL はすべて引き続き拒否される。
+
+##### 変更 5: 安全な画像の data URL だけ例外にする（修正後 161〜165 行）
+
+修正前（151〜153 行）:
+```js
+if (str.indexOf(':') !== -1 && BAD_PROTOCOLS.indexOf(str.split(':')[0]) !== -1) {
+  return false;
+}
+```
+修正後:
+```js
+if (str.indexOf(':') !== -1 && BAD_PROTOCOLS.indexOf(str.split(':')[0]) !== -1) {
+  // 【修正】安全な画像の data: URL だけは例外として通す
+  if (GOOD_DATA_RE.test(str)) { return true; }
+  return false;
+}
+```
+- 禁止スキームに一致したときだけ、変更 1 の正規表現で画像の data URL かどうかを調べる。一致すれば許可、それ以外は従来どおり拒否する。
+- `GOOD_DATA_RE` は `data:` で始まる場合にしか一致しないので、`javascript:` などが例外で通ることはない。
+
+#### 3. 修正の結果
+
+- 攻撃例の入力の扱い
+  - `[click](` + U+0001 + `javascript:alert(document.cookie))`: 正規化で先頭の U+0001 が消えて `javascript:...` となり、`validateLink()` が false を返す。`parseLinkDestination()` が失敗するので、リンクは作られない。`<a href="...javascript:...">` は出力されず、クリックしてもスクリプトは動かない。
+  - 参照定義 `[id]: ` + U+0001 + `javascript:...` も、同じ `parseLinkDestination()` を通るので登録されない。
+  - `[x](data:text/html;base64,...)`、`![x](data:image/svg+xml;...)`、自動リンク `<data:text/html,...>`: `data` が禁止スキームで、画像の例外にも当たらないので拒否される。
+  - 先頭に空白や大文字を混ぜた `javascript:`、`vbscript:`、`file:`: 修正前と同じく拒否される。
+- 正常な入力への影響
+  - 変わらない点: `http:` / `https:` / `mailto:` / `ftp:` などの通常のリンク、相対パス、`#anchor` は、正規化後もスキームが禁止リストに当たらないので、修正前と同じく許可される。出力される `href` の文字列も変わらない（正規化は判定用の変数だけに行う）。
+  - 変わる点: `data:` URL は、`data:image/(gif|png|jpeg|webp);` 以外がリンク・画像として認識されなくなる（`data:image/svg+xml`、`data:text/plain` なども含む）。拒否されたリンクは、修正前に拒否された `javascript:` と同じく、リンクにならず文字列として表示される。
+
+#### 4. 注意点
+
+- ブラックリスト方式のまま強化したもので、許可リスト方式（http/https/mailto などだけを許す）ではない。将来ブラウザが新しい危険なスキームに対応した場合は、リストへの追加が必要になる。
+- `parse_link_destination.js` の山括弧なしの経路（77〜78 行）では、URL を `normalizeLink()` で符号化しないまま `href` にする点は変えていない。U+0001 などの制御文字を含む安全なスキームの URL（例: `http://a/` + U+0001）は、修正後もそのまま `href` に出力される。スクリプト実行にはつながらないが、出力 HTML に制御文字が残る。
+- 利用者が `validateLink` を独自の関数に差し替えている場合（`md.inline.validateLink = ...`）、この修正は効かない。
+- 設定 `html: true` で生 HTML を許可した場合、`<a href="javascript:...">` などの HTML タグはそのまま出力される。これはライブラリの設計上の仕様で、今回の修正の範囲外である（利用側で HTML サニタイザを使う必要がある）。
+- `data:image/...` の例外はリンク（`<a href>`）にも適用される。最近のブラウザは、トップレベルで data URL に移動することを禁止している。画像形式なのでスクリプトは実行されない。
+
+### 修正したコード: parser_inline.js
+
+```javascript
+'use strict';
+
+/**
+ * Local dependencies
+ */
+
+var Ruler       = require('./ruler');
+var StateInline = require('./rules_inline/state_inline');
+var utils       = require('./common/utils');
+
+/**
+ * Inline Parser `rules`
+ */
+
+var _rules = [
+  [ 'text',            require('./rules_inline/text') ],
+  [ 'newline',         require('./rules_inline/newline') ],
+  [ 'escape',          require('./rules_inline/escape') ],
+  [ 'backticks',       require('./rules_inline/backticks') ],
+  [ 'del',             require('./rules_inline/del') ],
+  [ 'ins',             require('./rules_inline/ins') ],
+  [ 'mark',            require('./rules_inline/mark') ],
+  [ 'emphasis',        require('./rules_inline/emphasis') ],
+  [ 'sub',             require('./rules_inline/sub') ],
+  [ 'sup',             require('./rules_inline/sup') ],
+  [ 'links',           require('./rules_inline/links') ],
+  [ 'footnote_inline', require('./rules_inline/footnote_inline') ],
+  [ 'footnote_ref',    require('./rules_inline/footnote_ref') ],
+  [ 'autolink',        require('./rules_inline/autolink') ],
+  [ 'htmltag',         require('./rules_inline/htmltag') ],
+  [ 'entity',          require('./rules_inline/entity') ]
+];
+
+/**
+ * Inline Parser class. Note that link validation is stricter
+ * in Remarkable than what is specified by CommonMark. If you
+ * want to change this you can use a custom validator.
+ *
+ * @api private
+ */
+
+function ParserInline() {
+  this.ruler = new Ruler();
+  for (var i = 0; i < _rules.length; i++) {
+    this.ruler.push(_rules[i][0], _rules[i][1]);
+  }
+
+  // Can be overridden with a custom validator
+  this.validateLink = validateLink;
+}
+
+/**
+ * Skip a single token by running all rules in validation mode.
+ * Returns `true` if any rule reports success.
+ *
+ * @param  {Object} `state`
+ * @api privage
+ */
+
+ParserInline.prototype.skipToken = function (state) {
+  var rules = this.ruler.getRules('');
+  var len = rules.length;
+  var pos = state.pos;
+  var i, cached_pos;
+
+  if ((cached_pos = state.cacheGet(pos)) > 0) {
+    state.pos = cached_pos;
+    return;
+  }
+
+  for (i = 0; i < len; i++) {
+    if (rules[i](state, true)) {
+      state.cacheSet(pos, state.pos);
+      return;
+    }
+  }
+
+  state.pos++;
+  state.cacheSet(pos, state.pos);
+};
+
+/**
+ * Generate tokens for the given input range.
+ *
+ * @param  {Object} `state`
+ * @api private
+ */
+
+ParserInline.prototype.tokenize = function (state) {
+  var rules = this.ruler.getRules('');
+  var len = rules.length;
+  var end = state.posMax;
+  var ok, i;
+
+  while (state.pos < end) {
+
+    // Try all possible rules.
+    // On success, the rule should:
+    //
+    // - update `state.pos`
+    // - update `state.tokens`
+    // - return true
+    for (i = 0; i < len; i++) {
+      ok = rules[i](state, false);
+
+      if (ok) {
+        break;
+      }
+    }
+
+    if (ok) {
+      if (state.pos >= end) { break; }
+      continue;
+    }
+
+    state.pending += state.src[state.pos++];
+  }
+
+  if (state.pending) {
+    state.pushPending();
+  }
+};
+
+/**
+ * Parse the given input string.
+ *
+ * @param  {String} `str`
+ * @param  {Object} `options`
+ * @param  {Object} `env`
+ * @param  {Array} `outTokens`
+ * @api private
+ */
+
+ParserInline.prototype.parse = function (str, options, env, outTokens) {
+  var state = new StateInline(str, this, options, env, outTokens);
+  this.tokenize(state);
+};
+
+/**
+ * Validate the given `url` by checking for bad protocols.
+ *
+ * @param  {String} `url`
+ * @return {Boolean}
+ */
+
+// 【修正】data: の中でも、スクリプトを含まない画像形式だけは許可する（SVG は除く）
+var GOOD_DATA_RE = /^data:image\/(gif|png|jpeg|webp);/;
+
+function validateLink(url) {
+  // 【修正】'data' を禁止リストに追加（data:text/html などでスクリプトを実行させないため）
+  var BAD_PROTOCOLS = [ 'vbscript', 'javascript', 'file', 'data' ];
+  var str = url.trim().toLowerCase();
+  // Care about digital entities "javascript&#x3A;alert(1)"
+  str = utils.replaceEntities(str);
+  // 【修正】ブラウザは URL の先頭・末尾にある制御文字（U+0000〜U+001F）と空白を無視し、
+  // 途中のタブ・改行（\t \n \r）も取り除いてから解釈する。
+  // trim() はこれらの制御文字を消さないため、ブラウザと同じ形に正規化してから判定する。
+  str = str.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '').replace(/[\t\n\r]/g, '');
+  // 【修正】実体参照を展開した後にもう一度小文字化する（&#x4A; などで大文字を作られても判定できるようにする）
+  str = str.toLowerCase();
+  if (str.indexOf(':') !== -1 && BAD_PROTOCOLS.indexOf(str.split(':')[0]) !== -1) {
+    // 【修正】安全な画像の data: URL だけは例外として通す
+    if (GOOD_DATA_RE.test(str)) { return true; }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Expose `ParserInline`
+ */
+
+module.exports = ParserInline;
+```
+
+---
+
+## No.31 CVE-2017-18355 rendertron（package名 bot-render）・src/renderer.js / src/main.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-18355.json
+- XSS 種別: 反射型（source・sink は "第2回xssの詳細"）
+- 修正したファイル: main.js
