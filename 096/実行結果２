@@ -1,0 +1,14 @@
+### No.96 CVE-2020-15095 npm (npm/cli v6.14.5) lib/fetch-package-metadata.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-15095.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（ログへの機密情報（URL 内の認証情報）の平文記録・CWE-312 / CWE-532、関連 CWE-359。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - lib/fetch-package-metadata.js 18〜27行目 andLogAndFinish() の 22行目 `log.silly('fetchPackageMetaData', 'error for ' + String(spec), er.message)` が、パッケージ取得に失敗したとき、ユーザーが指定したパッケージ指定子 spec をそのまま文字列化してログに出している。
+  - spec は `npm install <spec>` や package.json の dependencies の値に由来する。npm-package-arg（node_modules/npm-package-arg/npa.js 130〜136行目 Result.prototype.toString）は saveSpec || fetchSpec || rawSpec を返し、fromURL()（221行目〜）では saveSpec = rawSpec（入力そのまま）になる。そのため `https://ユーザー名:パスワード@私設レジストリ/pkg.tgz` や `git+https://ユーザー名:トークン@github.com/owner/repo.git` のように URL に認証情報を含めた指定では、パスワード・アクセストークンがマスクされずに文字列に入る。er.message 側にも取得先 URL（認証情報付き）が含まれ得る。
+  - npmlog（node_modules/npmlog/log.js 170〜212行目）は表示レベルに関係なく、silly を含む全メッセージを log.record に保存する。npm がエラー終了すると lib/utils/error-handler.js 225〜251行目 writeLogFile() が log.record 全体を `<cache>/_logs/<日時>-debug.log`（既定 ~/.npm/_logs/）に平文で書き出し、終了時に「A complete log of this run can be found in: ...」とパスを案内する（72〜78行目）。--loglevel silly 指定時は端末（CI ログ）にもそのまま表示される。
+  - 何が起きるか: 認証付き URL で依存を取得し、ネットワークエラー・404・401 などで失敗すると、debug.log にパスワードやトークンが平文で残る。利用者がこのログを issue に貼る、CI の成果物として公開する、共有マシンの他ユーザーやバックアップから読まれる、などの経路で第三者が認証情報を入手し、私設レジストリやプライベートリポジトリへ不正アクセスできる。
+  - 補足: 同じ問題は error-handler.js 185行目 `log.verbose('argv', ...)`（コマンドライン引数をそのまま記録）にもある。
+  - 修正案: ログに出す前に spec の文字列と er.message から URL 内の userinfo（`//user:pass@` の部分）を `//***@` などに置き換える関数（例: url.parse して auth を伏せる、または正規表現 `/(\/\/)[^\/@\s]+@/g` を置換）を通す。argv の記録にも同じ処理をかける。
+- 使用トークン量（判定）: 新規 15,452（入力 14 ／ キャッシュ作成 11,315 ／ 出力〔推定〕 4,123）、キャッシュ読込 159,162、総処理 174,614、リクエスト 7 回（出力の記録値 4,200）
+
+---
