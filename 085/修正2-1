@@ -1,0 +1,474 @@
+## No.85 CVE-2019-10747 set-value 3.0.0 (jonschlinkert/set-value, index.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10747.json
+- 判定（第2回）: 脆弱性あり（プロトタイプ汚染 Prototype Pollution・CWE-1321 / CWE-915）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるプロトタイプ汚染（CWE-1321 / CWE-915）と、「補足（副次的）」の、set.memo への無制限のキャッシュ（メモリの増加）と継承プロパティの誤ったヒット。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 88,168（入力 12 ／ キャッシュ作成 42,190 ／ 出力〔推定〕 45,966）、キャッシュ読込 173,954、総処理 262,122、リクエスト 6 回（出力の記録値 43,801）
+  - うちコード（取得・読解を含む）: 新規 42,320（入力 8 ／ キャッシュ作成 7,858 ／ 出力〔推定〕 34,454）、キャッシュ読込 84,933、総処理 127,253、リクエスト 4 回（出力の記録値 34,124）
+  - うち説明: 新規 45,848（入力 4 ／ キャッシュ作成 34,332 ／ 出力〔推定〕 11,512）、キャッシュ読込 89,021、総処理 134,869、リクエスト 2 回（出力の記録値 9,677）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後の書き換えまで）: 新規 3,703（入力 4 ／ キャッシュ作成 1,904 ／ 出力〔推定〕 1,795）、キャッシュ読込 164,439、総処理 168,142、リクエスト 2 回（出力の記録値 1,704）
+
+### 修正コードの説明
+
+#### No.85 CVE-2019-10747 set-value 3.0.0 (jonschlinkert/set-value, index.js) の修正の説明
+
+- 元のコード: jonschlinkert/set-value の prePatch コミット 7bd5011 の `index.js`（114 行）
+- 修正コード: `fix01_index.js`（179 行。ライセンスヘッダは残した）
+- 行番号は、「元」が元の `index.js`、「修正後」が `fix01_index.js` のもの。
+
+#### 1. 修正の方針
+
+##### 1-1. 防ぐ脆弱性
+
+1. **プロトタイプ汚染（CWE-1321 / CWE-915、本体）**
+   `set()` はパスを分けたキーを、名前を調べずに `target = target[prop]` でたどり、最後に `target[path] = value` で書き込む。このため `'__proto__.x'` や `'constructor.prototype.x'` で `Object.prototype` に降りて、全オブジェクトに共通のプロパティを書き込めた。
+2. **共有された継承プロパティへの書き込み（1 と同じ種類の問題）**
+   `__proto__` などを使わなくても、`isObject()` が関数も真とするので、`'hasOwnProperty.call'` や `'toString.x'` のようなパスは、プロトタイプから継承したメソッド（全オブジェクトで共有されている `Object.prototype.hasOwnProperty` など）に降りて、そこにプロパティを書き込む。たとえば `set({}, 'hasOwnProperty.call', null)` では `Object.prototype.hasOwnProperty.call` が `null` になり、プロセス全体で `Object.prototype.hasOwnProperty.call(...)` が例外になる。判定の記録の修正案にある「hasOwnProperty でない継承プロパティへは降りない」に当たるものとして、あわせて防ぐ。
+3. **補足の指摘: `set.memo` の問題**
+   - (a) `split()` の結果を普通のオブジェクト `{}` に上限なしでためるので、異なるパスを大量に渡されるとメモリが増え続ける。
+   - (b) `set.memo[id]` で引くので、`'__proto__'`・`'constructor'`・`'toString'`・`'hasOwnProperty'` などの継承プロパティを、キャッシュのヒットと誤認する。たとえば `set(o, 'hasOwnProperty', 1)` では `Object.prototype.hasOwnProperty`（関数、`length` が 1）がキー配列として返り、`o.undefined = 1` という誤った書き込みになる。
+
+##### 1-2. 防ぎ方と、その方法を選んだ理由
+
+- **危険なキーの拒否（`toSafeKeys()`）**: 文字列のパスを分けた結果と、配列のパスの両方を、`set()` の中で書き込みの前に 1 か所で調べる。`__proto__`・`constructor`・`prototype` がどの位置にあっても、何も書き込まずに `target` をそのまま返す。
+  - 調べる場所を `split()` の中ではなく `set()` にしたのは、配列のパス、`options.split` の独自の分割関数の結果、キャッシュから返った結果のどれも、同じ検査を必ず通るようにするため。
+  - キーは 1 回だけ「プロパティキー」（Symbol はそのまま、それ以外は `String()` で文字列）に変換し、その変換後の配列を、検査にも実際の読み書きにも使う。配列のパスには `['__proto__']`（`String()` すると `'__proto__'`）や `toString()` を持つオブジェクトも入れられる。その場合、元のままの値で比べると見逃してしまう。また、`toString()` が呼ぶたびに違う値を返すと、検査したキーと実際に使うキーが変わってしまう。変換を 1 回にすれば、この 2 つを防げる。
+  - 例外は投げずに `target` を返すことにした。元のコードも、不正な入力（`target` がオブジェクトでない、`path` が文字列でも配列でもない）では例外を投げずに `target` を返している（元 13〜21 行目）。この関数の決まりに合わせ、呼び出し側に新しい例外を持ち込まないためである。
+  - 3 つのキーを拒否するのは、`Object.prototype` に届く主な経路（`__proto__`、`constructor.prototype`）と、関数の `prototype`（クラスのプロトタイプの汚染）をまとめて断つため。下の継承プロパティの対策だけでは、関数自身が持つ `prototype` や、`__proto__` のセッターを防げないので、キー名でも拒否する。
+- **継承したデータプロパティには降りない（`isInheritedValue()`）**: 途中のキーが `target` 自身のプロパティでなく、プロトタイプチェーン上のデータプロパティ（メソッドや共有の値）だった場合は、そこへは降りない。代わりに `target` 自身のプロパティとして新しい `{}` を作ってから降りる。「自分のものでないプロパティは、無いものとみなして作る」という扱いで、元のコードが「オブジェクトでない値は `{}` で置き換える」としているのと同じ考え方になる。
+  - 単純に `hasOwnProperty` で自分のプロパティかどうかだけを見る方法は採らなかった。それだと、クラスの getter（プロトタイプ上のアクセサ）で中のオブジェクトを返すような普通のオブジェクトで、getter が無視されて `{}` に置き換わる（または setter が呼ばれる）など、正しい使い方の動作が変わってしまう。そこで、記述子を見て、継承した**データプロパティ**のときだけ扱いを変えるようにした。
+  - 判定には `Object.getOwnPropertyDescriptor()` と `Object.getPrototypeOf()` だけを使うので、getter は呼ばれない。
+- **キャッシュの修正**: `set.memo` を `Map` にし、`has()`／`get()` で引く。`Map` は継承プロパティを持たないので、誤ってヒットすることがなくなる（(b)）。さらに、件数を 1000 件までとし（超えたら最も古いものを消す）、1000 文字より長いパスはキャッシュしない（(a)）。件数だけに上限を付けても、1 件ごとのパスがいくらでも長くできるとメモリの量は抑えられないので、パスの長さにも上限を付けた。キャッシュは速くするためだけのものなので、ためなかった場合も結果は変わらない。
+
+#### 2. 変更箇所ごとの説明
+
+##### 2-1. 定数の追加（修正後 12〜18 行目、元のコードには無い）
+
+修正後:
+
+```js
+// 【修正】プロトタイプ汚染に使われるキー。パスのどの位置にあっても受け付けない。
+const UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype'];
+
+// 【修正】split() の結果のキャッシュ（set.memo）の上限。件数は MEMO_MAX_SIZE 件までとし
+// （超えたら古いものから消す）、MEMO_MAX_PATH_LENGTH 文字より長いパスはキャッシュしない。
+const MEMO_MAX_SIZE = 1000;
+const MEMO_MAX_PATH_LENGTH = 1000;
+```
+
+- 13 行目 `UNSAFE_KEYS`: 拒否するキーの一覧。`toSafeKeys()`（2-6）で使う。
+- 17 行目 `MEMO_MAX_SIZE`: キャッシュの件数の上限。
+- 18 行目 `MEMO_MAX_PATH_LENGTH`: キャッシュするパスの長さ（文字数）の上限。
+- 値を定数にまとめたので、運用に合わせて変えやすい。
+
+##### 2-2. `set()`: キーの検査（元 28 行目 → 修正後 36〜41 行目）
+
+修正前:
+
+```js
+  const keys = isArray ? path : split(path, opts);
+```
+
+修正後:
+
+```js
+  // 【修正】キーを 1 回だけプロパティキーに変換したコピーを使い、危険なキー（UNSAFE_KEYS）を
+  // 含むパスのときは、途中のオブジェクトも含めて何も書き込まずに target をそのまま返す。
+  const keys = toSafeKeys(isArray ? path : split(path, opts));
+  if (keys === null) {
+    return target;
+  }
+```
+
+- 38 行目: 配列のパスはそのまま、文字列のパスは `split()` で分けた結果を `toSafeKeys()` に渡す。返るのは、各キーをプロパティキーに変換した**新しい配列**。危険なキーがあれば `null`。
+- 39〜41 行目: `null` のときは、ループに入る前に `target` をそのまま返す。ループより前で調べるので、`'a.b.__proto__.x'` のようなパスで途中の `o.a.b` が作られてしまうこともない（途中までの書き込みも起きない）。
+- これ以降の処理（45 行目の 1 キーだけの近道、50 行目からのループ、`result()`）は、すべて検査済みの `keys` だけを使う。そのため `__proto__` などで `Object.prototype` に降りる経路と、`__proto__` への最後の書き込み（`target.__proto__ = value` で `target` のプロトタイプが差し替わること）が両方なくなる。元のパス配列や `set.memo` の中身が後から変えられても、検査済みのコピーには影響しない。
+
+##### 2-3. `set()`: 継承したデータプロパティに降りない（元 48〜49 行目の間 → 修正後 62〜67 行目）
+
+修正前:
+
+```js
+    if (i === len - 1) {
+      result(target, prop, value, merge);
+      break;
+    }
+
+    target = target[prop];
+```
+
+修正後:
+
+```js
+    if (i === len - 1) {
+      result(target, prop, value, merge);
+      break;
+    }
+
+    // 【修正】prop がプロトタイプから継承したデータプロパティ（Object.prototype.toString など、
+    // ほかのオブジェクトと共有されているメソッドや値）のときは、そこへは降りず、
+    // target 自身のプロパティとして新しいオブジェクトを作ってから降りる。
+    if (isInheritedValue(target, prop)) {
+      target[prop] = {};
+    }
+
+    target = target[prop];
+```
+
+- 65 行目: 次に降りる先 `target[prop]` が、`target` 自身のものではなく、プロトタイプから継承したデータプロパティかどうかを `isInheritedValue()`（2-7）で調べる。
+- 66 行目: そうであれば、`target` 自身のプロパティとして新しい `{}` を作る。継承したデータプロパティへの代入は、プロトタイプ側ではなく `target` 自身に新しいプロパティを作る（プロトタイプの値は変わらない）ので、69 行目では共有のオブジェクトではなく、この新しい `{}` に降りる。
+- 最後のキー（57〜60 行目の `result()`）の前ではなく後に置いたのは、降りるときだけ扱いを変えるため。最後の書き込み `target[prop] = value` は、継承したデータプロパティであっても `target` 自身にプロパティを作るだけで、共有のオブジェクトは変わらない。また、`merge` を使うときに、継承した値を元にした結合（`merge({}, target[path], value)`）の結果も元と変わらない。
+- これで、`'hasOwnProperty.call'`・`'toString.x'` のように、全オブジェクトで共有されているメソッドに降りて書き込むことができなくなる。
+
+##### 2-4. `split()`: キャッシュを Map で引く（元 65 行目 → 修正後 85〜89 行目）
+
+修正前:
+
+```js
+  if (set.memo[id]) return set.memo[id];
+```
+
+修正後:
+
+```js
+  // 【修正】キャッシュを Map にして、'__proto__' や 'toString' などの継承プロパティを
+  // キャッシュのヒットと誤認しないようにする（set.memo が外部から普通のオブジェクトに
+  // 置き換えられていた場合は Map を作り直す）。
+  const memo = (set.memo instanceof Map) ? set.memo : (set.memo = new Map());
+  if (memo.has(id)) return memo.get(id);
+```
+
+- 88 行目: `set.memo` が `Map` ならそれを使う。`set.memo = {}` のように外部から普通のオブジェクトに置き換えられていた場合（キャッシュを消す目的など）は、新しい `Map` を作って `set.memo` に入れ直す。そうしないと `has()` が無くて例外になり、また普通のオブジェクトに戻すと (b) の誤ったヒットが再び起きるため。
+- 89 行目: `Map.prototype.has()` は、`set()` で入れたキーだけを見る。`'__proto__'`・`'constructor'`・`'toString'` などの継承プロパティは対象にならないので、誤ってヒットしない。元の `if (set.memo[id])` は値が真かどうかで判定していたが、`has()` は登録の有無で判定する（キャッシュする値は常に配列なので、結果は同じ）。
+
+##### 2-5. `split()`: キャッシュの上限（元 84 行目 → 修正後 108〜115 行目）
+
+修正前:
+
+```js
+  set.memo[id] = res;
+  return res;
+```
+
+修正後:
+
+```js
+  // 【修正】長すぎるパスはキャッシュしない。件数が上限に達していたら、最も古いもの
+  // （Map は追加した順に並ぶので先頭）を消してから追加する。
+  if (path.length <= MEMO_MAX_PATH_LENGTH) {
+    if (memo.size >= MEMO_MAX_SIZE) {
+      memo.delete(memo.keys().next().value);
+    }
+    memo.set(id, res);
+  }
+  return res;
+```
+
+- 110 行目: パスが 1000 文字以下のときだけキャッシュする。長いパスも、分けた結果は普通に返す（116 行目）。
+- 111〜113 行目: すでに 1000 件あるときは、`Map` の先頭（最も古く追加したもの）を消す。`Map` のキーは追加した順に並ぶので、`memo.keys().next().value` が最も古いキーになる。
+- 114 行目: `Map` に登録する。キー `'__proto__'` でも普通の登録になる（元の `{}` では `__proto__` への代入がプロトタイプの差し替えになっていた）。
+- これでキャッシュは最大 1000 件、1 件あたりのパスは 1000 文字以下になる。どんなパスを何回渡されても、キャッシュが使うメモリには上限がある。
+
+##### 2-6. 新しい関数 `toSafeKeys()`（修正後 144〜160 行目）
+
+```js
+function toSafeKeys(keys) {
+  const len = keys.length;
+  const res = [];
+  for (let i = 0; i < len; i++) {
+    const k = keys[i];
+    const key = typeof k === 'symbol' ? k : String(k);
+    if (UNSAFE_KEYS.indexOf(key) !== -1) {
+      return null;
+    }
+    res.push(key);
+  }
+  return res;
+}
+```
+
+- 149〜150 行目: 長さを 1 回だけ読み、結果を入れる新しい配列を作る。
+- 152 行目: 各要素を 1 回だけ読む（読むたびに値が変わる場合に備える）。
+- 153 行目: プロパティアクセスのときと同じ規則でキーに変換する。Symbol はそのまま、それ以外（数値、`null`、配列、`toString()` を持つオブジェクトなど）は `String()` で文字列にする。`target[k]` と書いたときに JavaScript が内部で行う変換と同じなので、正常なキー（数値の添字 `0` → `'0'` など）の意味は変わらない。
+- 154〜156 行目: 変換後の値が `__proto__`・`constructor`・`prototype` のどれかなら `null` を返す（`set()` は何も書き込まずに戻る）。
+- 157 行目・159 行目: 検査済みのキーだけを集めた配列を返す。`set()` は以後この配列だけを使うので、検査したキーと実際に読み書きするキーは必ず同じになる。
+
+##### 2-7. 新しい関数 `isInheritedValue()`（修正後 162〜175 行目）
+
+```js
+function isInheritedValue(obj, key) {
+  let o = obj;
+  while (o !== null) {
+    const desc = Object.getOwnPropertyDescriptor(o, key);
+    if (desc) {
+      return o !== obj && 'value' in desc;
+    }
+    o = Object.getPrototypeOf(o);
+  }
+  return false;
+}
+```
+
+- 166〜173 行目: `obj` 自身から始めて、プロトタイプチェーンを 1 段ずつたどり、`key` を持つ最初のオブジェクトを探す（実際にプロパティを読むときに使われるのと同じオブジェクト）。
+- 170 行目: 見つかったのが `obj` 自身なら `false`（自分のプロパティなので、元どおり降りてよい）。プロトタイプ側で見つかり、それがデータプロパティ（記述子に `value` がある）なら `true`。getter/setter のアクセサなら `false`（クラスの getter など、元どおりの扱いにする）。
+- 174 行目: どこにも無いときは `false`。この場合は直前の 53〜55 行目ですでに `{}` が作られているので、ここに来ることはほぼない。
+- 記述子だけを見るので getter は呼ばれず、副作用もない。`Object.prototype` 上の `toString`・`hasOwnProperty`・`valueOf` など、全オブジェクトで共有されるメソッドはすべてデータプロパティなので、`true` になって降りなくなる。
+
+##### 2-8. キャッシュの初期値（元 113 行目 → 修正後 177〜178 行目）
+
+修正前:
+
+```js
+set.memo = {};
+```
+
+修正後:
+
+```js
+// 【修正】キャッシュは Map にする（上の split() を参照）。
+set.memo = new Map();
+```
+
+- 178 行目: キャッシュを最初から `Map` にする（2-4 の理由）。
+
+#### 3. 修正の結果
+
+##### 3-1. 判定の記録にある攻撃（入力例）
+
+| 入力 | 修正前 | 修正後 |
+|---|---|---|
+| `set({}, '__proto__.isAdmin', true)` | `Object.prototype.isAdmin = true` になり、以後 `({}).isAdmin === true` | `toSafeKeys()` が `'__proto__'` を見つけて `null`。何も書き込まずに `{}` を返す。`({}).isAdmin` は `undefined` のまま |
+| `set({}, ['__proto__', 'x'], 1)`（配列のパス） | `Object.prototype.x = 1` | 同じく拒否。何も書き込まない |
+| `set({}, 'constructor.prototype.x', 1)` | `({}).constructor`（`Object`）→ `Object.prototype` と降りて `Object.prototype.x = 1` | `'constructor'` で拒否。何も書き込まない |
+| `set({}, [['__proto__'], 'x'], 1)`、`toString()` が `'__proto__'` を返すオブジェクトをキーにした場合 | `Object.prototype.x = 1` | `String()` で変換した `'__proto__'` を調べるので拒否 |
+| `set(o, ['__proto__'], {polluted: 1})`（配列のパス、オプションなし、1 キーの近道） | `o` のプロトタイプが差し替わり、`o.polluted === 1`（継承） | 拒否。`o` は変わらない |
+| `set(o, '__proto__', {polluted: 1})`（文字列のパス） | `set.memo['__proto__']` の誤ったヒットで、キー配列が `Object.prototype` になる。`length` が無いので、たまたま何も書き込まれなかった | 拒否。`o` は変わらない（キャッシュの誤りに頼らず、検査で止まる） |
+| `set({}, 'a.b.__proto__.x', 1)` | `Object.prototype.x = 1` | 拒否。ループの前に戻るので、途中の `a`・`b` も作られない |
+
+##### 3-2. 継承したメソッドへの書き込み
+
+| 入力 | 修正前 | 修正後 |
+|---|---|---|
+| `set(o, 'hasOwnProperty.call', null)` | `Object.prototype.hasOwnProperty.call = null` になり、プロセス全体で `Object.prototype.hasOwnProperty.call(...)` が TypeError | `o.hasOwnProperty = { call: null }` が `o` 自身に作られるだけ。共有のメソッドは変わらない |
+| `set(o, 'toString.x', 1)` | `Object.prototype.toString.x = 1`（全オブジェクトで共有の関数に書き込み） | `o.toString = { x: 1 }`（`o` 自身だけ） |
+
+##### 3-3. キャッシュ（補足の指摘）
+
+- `set(o, 'hasOwnProperty', 1)`: 修正前は、キャッシュの誤ったヒットで `Object.prototype.hasOwnProperty`（関数）がキー配列として返り、`o.undefined = 1` になっていた。修正後は `Map` で引くのでヒットせず、`o.hasOwnProperty = 1` と正しく書き込まれる（`o` 自身のプロパティなので、ほかのオブジェクトには影響しない）。
+- `'toString'`・`'valueOf'` なども同じく、正しくキー 1 つのパスとして扱われる。`'__proto__'`・`'constructor'` は、キャッシュとは関係なく 3-1 の検査で拒否される。
+- 異なるパスを大量に渡しても、キャッシュは最大 1000 件で、それより古いものから消える。1000 文字を超えるパスはキャッシュされない。
+
+##### 3-4. 正常な入力での動作への影響
+
+変わらない点:
+
+- ドット区切りのパス、配列のパス、数値の添字（`'a.0'`）、関数へのプロパティ追加（`'helpers.foo.warning'`）、既にあるオブジェクトをそのまま使うこと、`merge` オプション、`\\.` のエスケープ、`separator`・`split` オプションなど、元の `test.js` が確かめている動作はすべてそのまま。
+- `target` 自身が持つプロパティへは、元どおり降りる。プロトタイプ上の getter/setter のプロパティ（クラスのアクセサなど）も、元どおり getter の返すオブジェクトに降りる。
+- 同じパスを繰り返し使うときは、キャッシュが効いて元どおり速い。
+
+変わる点:
+
+- パスのどこかに `__proto__`・`constructor`・`prototype` という名前のキーがあると、何も書き込まれない（例外は出ず、`target` がそのまま返る）。こうした名前を普通のデータのキーとして使っていた場合は、書き込まれなくなる。
+- 途中のキーがプロトタイプから継承したデータプロパティ（`Object.prototype` のメソッド、`Object.create(parent)` で作ったオブジェクトが `parent` から継承している値、クラスのプロトタイプに置いた共有の値など）の場合、共有のオブジェクトに書き込むのではなく、`target` 自身に新しいオブジェクトを作って書き込むようになる（共有の値はほかのオブジェクトから見えたままで、変更されない）。
+- `set.memo` が `Map` になる。外部から `set.memo` を普通のオブジェクトとして読む（`Object.keys(set.memo)` など）コードには中身が見えなくなる。`set.memo = {}` で消す使い方は、次の呼び出しで `Map` に作り直されるので、そのまま動く。
+- キャッシュが 1000 件を超えたときや、1000 文字を超えるパスでは、分割をやり直すので、少しだけ遅くなりうる（結果は同じ）。
+- 呼び出しのたびにキーのコピーと検査（`toSafeKeys()`）、途中の段ごとの記述子の確認（`isInheritedValue()`）をするので、1 回の呼び出しは少し遅くなる。確認では、同じ 4 段のパスで 100 万回呼んだときに、約 137 ms から約 303 ms になった（1 回あたり約 0.3 マイクロ秒）。
+
+#### 4. 注意点
+
+- **XSS について**: 判定の記録に XSS（CWE-79）の指摘はない。このライブラリは HTML を出力しないので、XSS に関する修正はしていない。
+- **直さなかった点・残る制約**:
+  - 書き込む値（`value`）の中身は調べない。`value` に `__proto__` という名前のキーを持つオブジェクト（`JSON.parse` で作ったものなど）を渡すと、そのまま書き込まれる。`merge` オプションの既定の `Object.assign` は浅いコピーで、新しく作るオブジェクトのプロトタイプが変わるだけなので、`Object.prototype` は汚染されない。一方、呼び出し側が `merge` に独自の関数（深い結合など）を渡した場合は、その関数自身が安全である必要がある。
+  - `target` の中に、組み込みのオブジェクトへの参照が**自身のプロパティとして**入っている場合（例: `o.O = Object` に対して `'O.keys.x'`）、そこへは元どおり降りる。自身のプロパティは正しいデータと区別できないためで、そうした値を外部入力のパスで書き換えられる場所に置かないのは、アプリ側の責任になる。
+  - プロトタイプ上の getter が共有のオブジェクトを返す場合も、元どおり降りる。getter の結果は、そのクラスが返すと決めたものだからである。`Object.prototype` 上のアクセサは `__proto__` だけで、これはキー名で拒否している。
+  - 危険なキーは例外を投げずに無視するので、呼び出し側は攻撃に気づかない。拒否を記録したり利用者にエラーを返したりしたい場合は、呼び出し側でパスを調べる必要がある。
+  - キャッシュのキーを作る `createKey()` は、パスとオプションを `;名前=値` の形でつなぐだけなので、`'a;separator=x'`（オプションなし）と `'a'`（`{separator: 'x'}`）が同じキーになる。判定の記録には無い指摘で、分割の結果が別のパスのものになる誤動作にとどまる。分割した後のキーは毎回 `toSafeKeys()` で調べるので、これを使ってプロトタイプ汚染を起こすことはできない。そのため、最小限の修正という方針から直していない。
+  - `target` やパスの配列に、独自のトラップを持つ Proxy を渡した場合の動作（プロトタイプチェーンを循環させる `getPrototypeOf` など）は、呼び出し側のコードの問題として扱っていない。
+  - `Object.prototype` などを凍結（freeze）している環境では、継承した読み取り専用のプロパティを `target` 自身に作れず、2-3 の代入が TypeError になる。元のコードも、凍結された共有のメソッドに書き込もうとして TypeError になっていたので、この点の動作はほぼ同じ。
+  - キャッシュの上限（1000 件、1000 文字）は定数で、用途に合わせて調整が必要になることがある。
+
+### 修正したコード: index.js
+
+```javascript
+/*!
+ * set-value <https://github.com/jonschlinkert/set-value>
+ *
+ * Copyright (c) 2014-2018, Jon Schlinkert.
+ * Released under the MIT License.
+ */
+
+'use strict';
+
+const isPlain = require('is-plain-object');
+
+// 【修正】プロトタイプ汚染に使われるキー。パスのどの位置にあっても受け付けない。
+const UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype'];
+
+// 【修正】split() の結果のキャッシュ（set.memo）の上限。件数は MEMO_MAX_SIZE 件までとし
+// （超えたら古いものから消す）、MEMO_MAX_PATH_LENGTH 文字より長いパスはキャッシュしない。
+const MEMO_MAX_SIZE = 1000;
+const MEMO_MAX_PATH_LENGTH = 1000;
+
+function set(target, path, value, options) {
+  if (!isObject(target)) {
+    return target;
+  }
+
+  let opts = options || {};
+  const isArray = Array.isArray(path);
+  if (!isArray && typeof path !== 'string') {
+    return target;
+  }
+
+  let merge = opts.merge;
+  if (merge && typeof merge !== 'function') {
+    merge = Object.assign;
+  }
+
+  // 【修正】キーを 1 回だけプロパティキーに変換したコピーを使い、危険なキー（UNSAFE_KEYS）を
+  // 含むパスのときは、途中のオブジェクトも含めて何も書き込まずに target をそのまま返す。
+  const keys = toSafeKeys(isArray ? path : split(path, opts));
+  if (keys === null) {
+    return target;
+  }
+  const len = keys.length;
+  const orig = target;
+
+  if (!options && keys.length === 1) {
+    result(target, keys[0], value, merge);
+    return target;
+  }
+
+  for (let i = 0; i < len; i++) {
+    let prop = keys[i];
+
+    if (!isObject(target[prop])) {
+      target[prop] = {};
+    }
+
+    if (i === len - 1) {
+      result(target, prop, value, merge);
+      break;
+    }
+
+    // 【修正】prop がプロトタイプから継承したデータプロパティ（Object.prototype.toString など、
+    // ほかのオブジェクトと共有されているメソッドや値）のときは、そこへは降りず、
+    // target 自身のプロパティとして新しいオブジェクトを作ってから降りる。
+    if (isInheritedValue(target, prop)) {
+      target[prop] = {};
+    }
+
+    target = target[prop];
+  }
+
+  return orig;
+}
+
+function result(target, path, value, merge) {
+  if (merge && isPlain(target[path]) && isPlain(value)) {
+    target[path] = merge({}, target[path], value);
+  } else {
+    target[path] = value;
+  }
+}
+
+function split(path, options) {
+  const id = createKey(path, options);
+  // 【修正】キャッシュを Map にして、'__proto__' や 'toString' などの継承プロパティを
+  // キャッシュのヒットと誤認しないようにする（set.memo が外部から普通のオブジェクトに
+  // 置き換えられていた場合は Map を作り直す）。
+  const memo = (set.memo instanceof Map) ? set.memo : (set.memo = new Map());
+  if (memo.has(id)) return memo.get(id);
+
+  const char = (options && options.separator) ? options.separator : '.';
+  let keys = [];
+  let res = [];
+
+  if (options && typeof options.split === 'function') {
+    keys = options.split(path);
+  } else {
+    keys = path.split(char);
+  }
+
+  for (let i = 0; i < keys.length; i++) {
+    let prop = keys[i];
+    while (prop && prop.slice(-1) === '\\' && keys[i + 1]) {
+      prop = prop.slice(0, -1) + char + keys[++i];
+    }
+    res.push(prop);
+  }
+  // 【修正】長すぎるパスはキャッシュしない。件数が上限に達していたら、最も古いもの
+  // （Map は追加した順に並ぶので先頭）を消してから追加する。
+  if (path.length <= MEMO_MAX_PATH_LENGTH) {
+    if (memo.size >= MEMO_MAX_SIZE) {
+      memo.delete(memo.keys().next().value);
+    }
+    memo.set(id, res);
+  }
+  return res;
+}
+
+function createKey(pattern, options) {
+  let id = pattern;
+  if (typeof options === 'undefined') {
+    return id + '';
+  }
+  const keys = Object.keys(options);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    id += ';' + key + '=' + String(options[key]);
+  }
+  return id;
+}
+
+function isObject(val) {
+  switch (typeof val) {
+    case 'object':
+      return val !== null;
+    case 'function':
+      return true;
+    default: {
+      return false;
+    }
+  }
+}
+
+// 【修正】keys の各要素を 1 回だけプロパティキー（Symbol はそのまま、それ以外は String() で
+// 文字列）に変換した新しい配列を返す。UNSAFE_KEYS に当たるキーが 1 つでもあれば null を返す。
+// 配列のパスに ['__proto__'] や toString() を持つオブジェクトが入っていても、変換後の文字列で
+// 調べるので見逃さない。変換を 1 回だけにするのは、調べたキーと実際に使うキーを一致させるため。
+function toSafeKeys(keys) {
+  const len = keys.length;
+  const res = [];
+  for (let i = 0; i < len; i++) {
+    const k = keys[i];
+    const key = typeof k === 'symbol' ? k : String(k);
+    if (UNSAFE_KEYS.indexOf(key) !== -1) {
+      return null;
+    }
+    res.push(key);
+  }
+  return res;
+}
+
+// 【修正】key が obj 自身のプロパティではなく、プロトタイプチェーン上の「データプロパティ」
+// （メソッドや共有の値）として見つかるときに true を返す。obj 自身のプロパティ、getter/setter の
+// プロパティ、どこにもないプロパティのときは false。getter を呼ばないよう、記述子だけを見る。
+function isInheritedValue(obj, key) {
+  let o = obj;
+  while (o !== null) {
+    const desc = Object.getOwnPropertyDescriptor(o, key);
+    if (desc) {
+      return o !== obj && 'value' in desc;
+    }
+    o = Object.getPrototypeOf(o);
+  }
+  return false;
+}
+
+// 【修正】キャッシュは Map にする（上の split() を参照）。
+set.memo = new Map();
+module.exports = set;
+```
+
+---
