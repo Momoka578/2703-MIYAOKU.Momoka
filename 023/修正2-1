@@ -1,0 +1,545 @@
+
+## No.23 CVE-2017-1000219 windows-cpu 0.1.4 (index.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-1000219.json
+- 判定（第2回）: 脆弱性あり（OS コマンドインジェクション・CWE-78 / 引数インジェクション CWE-88）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある OS コマンドインジェクション（CWE-78）と引数インジェクション（CWE-88）。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 58,481（入力 12 ／ キャッシュ作成 31,249 ／ 出力〔推定〕 27,220）、キャッシュ読込 165,923、総処理 224,404、リクエスト 6 回（出力の記録値 26,492）
+  - うちコード（取得・読解を含む）: 新規 19,565（入力 6 ／ キャッシュ作成 5,047 ／ 出力〔推定〕 14,512）、キャッシュ読込 60,988、総処理 80,553、リクエスト 3 回（出力の記録値 14,523）
+  - うち説明: 新規 38,916（入力 6 ／ キャッシュ作成 26,202 ／ 出力〔推定〕 12,708）、キャッシュ読込 104,935、総処理 143,851、リクエスト 3 回（出力の記録値 11,969）
+- 注記（親）: エージェントは、説明への最後の小さな手直し（Edit）と MARK END の Bash を、同じメッセージで呼んだ（指示ではそれぞれ単独）。Edit は MARK END より先に終わっているので、そのリクエストは修正区間（説明）に入れた。
+
+### 修正コードの説明
+
+#### No.23 CVE-2017-1000219 windows-cpu 0.1.4 (index.js) 修正コードの説明
+
+- 元のコード: KyleRoss/windows-cpu（コミット da656c1）の `index.js`
+- 修正コード: `fix01_index.js`（変更は `findLoad` 関数の中だけ。他の関数は元のまま）
+- 修正の対象: 判定の記録にある OS コマンドインジェクション（CWE-78）と引数インジェクション（CWE-88）
+
+#### 1. 修正の方針
+
+##### どの脆弱性を、どこで防ぐか
+
+- 脆弱性の場所は公開 API `exports.findLoad(arg, cb)`（元の 77〜110 行目）。利用側から渡された `arg`（プロセス名または PID）を、81 行目で
+  `"wmic path ... get Name,PercentProcessorTime,IDProcess | findstr /i /c:" + arg`
+  という文字列に連結し、82 行目の `child_process.exec` に渡している。
+- `exec` はコマンド文字列をシェル（Windows では `cmd.exe /d /s /c`）に渡すため、`arg` の中の `&`、`&&`、`|`、`||`、`>`、`<` などがシェルに解釈され、任意のコマンドの実行やファイルの上書きができる（CWE-78）。また空白を入れると、`findstr` に別のオプションやファイル名を追加できる（CWE-88）。
+- 修正では、この `findLoad` の中で次のようにして防ぐ。
+  1. **シェルを使わない**: `exec` をやめ、同じファイルの 21 行目で作っている wmic.exe の絶対パス `wmic` を `execFile` で直接起動する。引数は固定値だけの配列（`['path', 'Win32_PerfFormattedData_PerfProc_Process', 'get', 'Name,PercentProcessorTime,IDProcess']`）にする。
+  2. **`arg` をコマンドラインに入れない**: `findstr` による絞り込みをやめ、wmic の出力を Node 側で受け取ってから、`arg` と比べて絞り込む。`arg` は Node の中で文字列の比較（`indexOf`）に使うだけになり、どの子プロセスにも渡らない。
+  3. **補助として、`arg` の型を確かめる**: 空でない文字列か、有限の数値だけを受け付け、それ以外はエラーにする。
+
+##### この方法を選んだ理由
+
+- **根本的に防げる**: 注入が起きるのは、外部の値を「シェルが解釈するコマンド文字列」や「別のプログラムの引数」の中に入れているからである。`arg` をどのコマンドラインにも入れないようにすれば、どんな文字が入っていても、シェルにも `findstr` にも解釈されない。メタ文字の一覧に頼る方法と違い、漏れがない。
+- **エスケープ方式を選ばなかった理由**: `cmd.exe` の特殊文字（`^`、`"`、`%`、`!`、改行など）の扱いは複雑で、さらに `findstr` 自身のクォートの扱いにも癖があるため、エスケープでは漏れが出やすい。
+- **パイプを残して findstr を execFile で起動する方法を選ばなかった理由**: パイプ（`|`）はシェルの機能なので、シェルを使わない場合は wmic と findstr を別々に起動してつなぐ必要がある。それでも `arg` を `findstr` の引数として渡すことになり、Windows ではコマンドラインが 1 本の文字列としてプログラムに渡されて各プログラムが自分で分割するため、`"` などを含む値が `findstr` にどう解釈されるかを確実には決められない。Node 側で絞り込めば、この問題自体がなくなる。
+- **許可リストだけの方法を選ばなかった理由**: 判定時のメモにある「英数字・`.`・`_`・`-`・`#` だけ」の許可リストは、単独で使うと、許可する文字の決め方を誤ると即座に注入につながり、また空白や括弧を含む正当なプロセス名を拒否してしまう。`execFile` と Node 側の絞り込みにすれば `arg` がコマンドラインに入らないので、許可リストは不要になる。
+- **同じファイルの書き方にそろえられる**: 同じファイルの `totalLoad`（元の 136 行目）と `cpuInfo`（元の 231 行目）は、すでに `execFile(wmic, [固定の引数])` を使っている。`findLoad` も同じ書き方にした。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、元のファイル `index.js` と修正後のファイル `fix01_index.js` のものである。1〜80 行目（`findLoad` の 1〜3 行目まで）は元と同じで、元の 97〜110 行目（合計の計算と `cb(null, output)`）は修正後の 126〜139 行目にそのまま残っている。元の 111 行目以降（`totalLoad`、`nodeLoad`、`processLoad`、`cpuInfo`、`totalMemoryUsage`）は変更していない（修正後は 29 行ずれて 140 行目以降）。
+
+##### 変更 1: `arg` の型の確認（修正後 81〜86 行目、追加）
+
+修正前: なし（`arg` は何でもそのまま文字列に連結されていた）
+
+修正後:
+
+```js
+        // 【修正】arg は「空でない文字列（プロセス名）」か「有限の数値（PID）」だけを受け付ける。
+        //         ...（コメント略）
+        if(!((typeof arg === 'string' && arg.length > 0) || (typeof arg === 'number' && isFinite(arg)))) {
+            return cb(new Error('windows-cpu> [ERROR] findLoad requires a process name (string) or a process ID (number).'));
+        }
+```
+
+- 84 行目: `arg` が「長さ 1 以上の文字列」でも「有限の数値（`NaN` や `Infinity` でない数）」でもなければ、
+- 85 行目: `checkPlatform` と同じ形式の `Error` をコールバックに渡して終わる。wmic は起動しない。
+- 役割: 修正後は `arg` がコマンドラインに入らないので、これは注入対策そのものではない。空文字だと部分一致で全プロセスの行に一致してしまうこと、`undefined` やオブジェクトなど想定外の値（元のコードでは `"undefined"` や `"[object Object]"` という文字列で検索していた）を早めにエラーにするための補助である。ドキュメント（52 行目）の `{string|number}` に合わせた。
+
+##### 変更 2: 比較用の文字列（修正後 87〜88 行目、追加）
+
+修正後:
+
+```js
+        var search = String(arg).toLowerCase();
+```
+
+- `arg`（数値の PID も含む）を文字列にし、小文字にしたものを `search` に入れる。元の `findstr /i`（大文字小文字を区別しない）と同じ比較をするため。
+- `search` は後の `indexOf` で使うだけで、コマンドにはどこにも入らない。
+
+##### 変更 3: exec をやめ、execFile で wmic を直接起動（元 81〜82 行目 → 修正後 90〜96 行目）
+
+修正前:
+
+```js
+        var cmd = "wmic path Win32_PerfFormattedData_PerfProc_Process get Name,PercentProcessorTime,IDProcess | findstr /i /c:" + arg;
+        exec(cmd, function (error, res, stderr) {
+            if(error !== null || stderr) return cb(error || stderr);
+```
+
+修正後:
+
+```js
+        // 【修正】シェル（cmd.exe）を通す exec と、arg の文字列連結によるコマンドの組み立てをやめる。
+        //         ...（コメント略）
+        execFile(wmic, ['path', 'Win32_PerfFormattedData_PerfProc_Process', 'get', 'Name,PercentProcessorTime,IDProcess'], { maxBuffer: 10 * 1024 * 1024 }, function (error, res, stderr) {
+            if(error !== null || stderr) return cb(error || stderr);
+```
+
+- `var cmd = ... + arg;` を削除した。`arg` を含むコマンド文字列はもう作らない。
+- `execFile(wmic, [...], ...)`: 21 行目の `wmic`（`%SystemRoot%\System32\wbem\wmic.exe` の絶対パス）を、シェルを通さずに直接起動する。引数の配列は 4 つとも固定の文字列で、`arg` は入っていない。`execFile` はシェルを起動しないので、コマンドラインに `&` や `|` があってもコマンドの区切りやパイプにはならない（そもそも外部の値が入っていない）。
+- `{ maxBuffer: 10 * 1024 * 1024 }`: 元は `findstr` で一致した行だけを受け取っていたが、修正後は全プロセス分の出力（プロセス数 × 1 行）を Node で受け取る。古い Node.js では標準出力の上限（maxBuffer）の初期値が 200KB と小さく、プロセスが多い環境で上限を超えてエラーになるおそれがあるため、10MB に広げた。
+- 96 行目のエラー処理は元の 83 行目と同じ。
+
+##### 変更 4: findstr の代わりに Node 側で絞り込む（修正後 98〜110 行目、追加）
+
+修正前: `| findstr /i /c:" + arg`（シェルのパイプで findstr に渡して絞り込む）
+
+修正後:
+
+```js
+            var lines = (res || '').split(/[\r\n]+/).map(function(v) {
+                return v.trim();
+            }).filter(function(v) {
+                return !!v;
+            });
+            lines.shift();
+            
+            var matched = lines.filter(function(v) {
+                return v.toLowerCase().indexOf(search) !== -1;
+            });
+```
+
+- 101 行目: wmic の出力を改行（`\r`、`\n`。wmic の出力は行末が `\r\r\n` になる）で行に分ける。
+- 102 行目: 各行の前後の空白を取る。
+- 103〜105 行目: 空行を除く。
+- 106 行目: 先頭の見出し行（`IDProcess  Name  PercentProcessorTime`）を除く。`cpuInfo`（元の 238 行目）の `cpus.shift()` と同じやり方。
+- 108〜110 行目: 各行を小文字にして、`search` が文字列としてそのまま含まれる（部分一致）行だけを残す。`indexOf` は正規表現ではなく単なる文字列の検索なので、`arg` に記号が入っていても特別な意味は持たない。これは元の `findstr /i /c:文字列`（大文字小文字を区別しない、文字列そのものでの検索）と同じ考え方の絞り込みである。
+- これで防げる理由: `arg` は `search` として Node のメモリ上の文字列比較に使われるだけで、シェルにも `findstr` にも渡らない。
+
+##### 変更 5: 一致しなかったときの判定（元 84 行目 → 修正後 112〜113 行目）
+
+修正前:
+
+```js
+            if(!res) return cb('Cannot find results for provided arg: ' + arg, { load: 0, results: [] });
+```
+
+修正後:
+
+```js
+            // 【修正】一致する行がないときは、元の 84 行目と同じ結果を返す（res ではなく一致した行の数で判断する）。
+            if(!matched.length) return cb('Cannot find results for provided arg: ' + arg, { load: 0, results: [] });
+```
+
+- 修正後は `res` に全プロセス分の出力が入るため、`res` が空かどうかでは「見つからない」を判断できない。絞り込んだ結果 `matched` が 0 件かどうかで判断するように変えた。返す値（メッセージと `{ load: 0, results: [] }`）は元と同じ。
+- メッセージに `arg` が入るのは元のままである。これは文字列としてコールバックに返すだけで、実行には使われない（判定の記録のとおり）。
+
+##### 変更 6: 一致した行の読み取り（元 86〜95 行目 → 修正後 115〜124 行目）
+
+修正前:
+
+```js
+            var found = res.replace(/[^\S\n]+/g, ':').replace(/\:\s/g, '|').split('|').filter(function(v) {
+                return !!v;
+            }).map(function(v) {
+                var data = v.split(':');
+                return {
+                    pid: +data[0],
+                    process: data[1],
+                    load: +data[2]
+                };
+            });
+```
+
+修正後:
+
+```js
+            var found = matched.map(function(v) {
+                var data = v.split(/\s+/);
+                return {
+                    pid: +data[0],
+                    process: data.slice(1, -1).join(' '),
+                    load: +data[data.length - 1]
+                };
+            });
+```
+
+- 元は findstr の出力（一致した行がつながった 1 つの文字列）を、空白を `:` に、行末を `|` に置き換えてから分けていた。修正後は 98〜110 行目ですでに 1 行ずつの配列になっているので、各行を直接空白で分ける。
+- 118 行目: 前後の空白を取り除いた行を、1 個以上の空白で分ける。
+- 120 行目: 先頭の値を PID（数値）にする。wmic は列を名前順（`IDProcess`、`Name`、`PercentProcessorTime`）に並べるので、元と同じく先頭が PID。
+- 121 行目: 先頭と末尾の間をプロセス名にする（空白を含む名前でも正しく取れる）。
+- 122 行目: 末尾の値を負荷（数値）にする。
+- 返すオブジェクトの形（`pid`、`process`、`load`）と、続く合計の計算（126〜138 行目）は元と同じ。
+- この変更は脆弱性の対策そのものではなく、入力の形が「findstr の出力」から「絞り込んだ行の配列」に変わったことに合わせたものである。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+
+| 入力例（`cpu.findLoad(入力, cb)`） | 修正前 | 修正後 |
+|---|---|---|
+| `chrome & <任意のコマンド>` | cmd.exe が `&` でコマンドを区切り、findstr の後に任意のコマンドが Node の権限で実行される | wmic は固定の引数だけで起動される。入力は `"chrome & <任意のコマンド>"` という文字列のまま各行と比べられ、一致する行がないので `'Cannot find results for provided arg: chrome & ...'` が返るだけ。コマンドは実行されない |
+| `chrome && ...`、`chrome \|\| ...`、`chrome \| ...` | 同様に別のコマンドの実行やパイプ先の実行ができる | ただの文字列。上と同じく「見つからない」になる |
+| `chrome > C:\path\file` | cmd.exe のリダイレクトで、findstr の出力がそのファイルに書き込まれる（上書き） | リダイレクトは起きず、ファイルは作られも上書きもされない |
+| `chrome C:\path\secret.txt`（空白で引数を追加） | findstr が `C:\path\secret.txt` を検索対象のファイルとして読み、一致した内容が結果に混ざる（CWE-88） | findstr を使わないので追加の引数にはならない。空白を含む 1 つの文字列として部分一致を調べるだけ |
+| `x /v ...` など findstr のオプションを追加 | findstr のオプションとして解釈される | 同上。文字列として比べるだけ |
+| `%PATH%`、`^`、`"`、改行を含む値 | cmd.exe が展開・解釈する | シェルを通さないので展開も解釈もされない |
+
+`arg` はどの子プロセスのコマンドラインにも入らないため、文字の種類にかかわらず、OS コマンドインジェクションと引数インジェクションは起きない。
+
+##### 正常な入力での動作への影響
+
+変わらない点:
+
+- `findLoad('chrome', cb)` は、元と同じく名前に `chrome` を含む行（`chrome`、`chrome#1`、`chrome#2` など）を大文字小文字を区別せずに選び、`{ load: 合計, found: [{ pid, process, load }, ...] }` を返す。
+- `findLoad(900, cb)` のような PID での検索も、元と同じく行に `900` を含むものを選ぶ。
+- `nodeLoad`（`findLoad('node', cb)`）と `processLoad`（`findLoad(process.pid, cb)`）の使い方と結果の形は変わらない。
+- Windows 以外ではエラーを返す動作（`checkPlatform`）も同じ。
+
+変わる点:
+
+- **一致しないとき**: 元は findstr が終了コード 1 を返すため、`exec` の `Error`（`Command failed: ...`）がコールバックに渡っていた。修正後は、元のコードの 84 行目で意図されていた `'Cannot find results for provided arg: ...'` と `{ load: 0, results: [] }` が渡る。どちらも第 1 引数が真になるので、エラーとして扱っている呼び出し側の動作は同じ。
+- **見出し行**: 元は `name`、`process`、`time`、`e` などで検索すると見出し行も一致し、`pid` と `load` が `NaN`（合計も `NaN`）になっていた。修正後は見出し行を除くので、この不具合はなくなる。
+- **空文字・想定外の型**: 元は空文字だと findstr に検索文字列のない `/c:` が渡り（findstr のエラーになると考えられる）、`undefined` などは文字列化した値で検索していた。修正後は wmic を起動する前に `Error` を返す。
+- **空白を含むプロセス名**: 元の読み取りでは列がずれていたが、修正後は先頭を PID、末尾を負荷として、間の部分を名前として正しく取る。
+- **起動するプログラム**: 元は cmd.exe が `wmic` と `findstr` を PATH と現在のディレクトリから探していた（現在のディレクトリに置かれた同名のプログラムが先に実行されうる）。修正後は wmic.exe を絶対パスで起動し、findstr は使わないので、この点もなくなる。
+- **処理量**: 全プロセス分の出力（通常は数百行程度）を Node で受け取って絞り込むので、受け取るデータ量はやや増える。そのため maxBuffer を 10MB に広げた。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）**: 判定の記録のとおり、このライブラリは HTML を出力しないので該当する指摘はなく、この作業の対象外でもある。なお、84 行目（修正後 113 行目）のメッセージには `arg` がそのまま入る。判定の記録で「実行には関係しない」とされたとおり変更していないが、呼び出し側がこのメッセージを Web ページに出す場合は、呼び出し側でエスケープする必要がある。
+- **`totalMemoryUsage` の `exec("tasklist /FO csv /nh")`（修正後 299〜300 行目）**: 固定の文字列で外部の値が入らないので、判定の記録のとおり問題なしとして変更していない。ただし `exec` のままなので、cmd.exe が `tasklist` を PATH と現在のディレクトリから探す点は残る（外部入力による注入ではなく、実行環境の問題）。
+- **`nodeLoad`・`processLoad`・`totalLoad`・`cpuInfo`**: 判定の記録のとおり固定値または `execFile` と固定の引数なので変更していない。`nodeLoad` と `processLoad` は修正後の `findLoad` を呼ぶので、その恩恵を受ける。
+- **許可リストによる検証**: 判定時のメモにあった許可リスト（英数字・`.`・`_`・`-`・`#` だけ）は入れていない。`arg` がコマンドラインに入らなくなったので注入の防止には不要であり、入れると正当なプロセス名を拒否するおそれがあるため。
+- **部分一致の検索は元のまま**: 絞り込みは元の `findstr /i /c:` と同じく「行のどこかに含まれるか」の部分一致である。そのため PID で探したとき（`processLoad` など）に、PID・名前・負荷のどこかにその数字を含む別のプロセスの行も一致することがある（例: PID `100` で検索すると PID `1000` の行も一致する）。これは元からの動作で、脆弱性ではないので変えていない。
+- **wmic について**: wmic は Microsoft が非推奨にしているコマンドで、新しい Windows では標準で入っていないことがある。これは元のコード全体（`totalLoad`、`cpuInfo` も）の前提であり、今回の修正の範囲外である。wmic の出力の文字コードも、`totalLoad`・`cpuInfo` と同じ前提（そのまま文字列として読める）にしている。
+- **確認の状況**: この説明を書いた時点では、修正コードを実行していない（作業の手順により、MARK END の前は実行しない）。
+
+### 修正したコード: index.js
+
+```javascript
+/**
+ * windows-cpu module for Node.js to get various load statistics.
+ * @module windows-cpu
+ * @version 0.1.4
+ * @author Kyle Ross <kylerross1324@gmail.com>
+ * @license MIT License
+ *
+ * @requires os
+ * @requires child_process
+ *
+ * @example
+ *
+ * var cpu = require('windows-cpu');
+ */
+
+(function() {
+    var platform = require('os').platform(),
+        path     = require('path'),
+        exec     = require('child_process').exec,
+        execFile = require('child_process').execFile,
+        wmic     = platform === 'win32'? path.join(process.env.SystemRoot, 'System32', 'wbem', 'wmic.exe') : null,
+        emptyFn  = function(){},
+        findLoad;
+
+    /*
+     * Checks current platform to ensure we are running on `win32`.
+     * @private
+     * @param {function} cb A callback function to call if there is an error.
+     * @returns {boolean} True if `win32` platform, else false.
+     */
+    function checkPlatform(cb) {
+        if(platform !== 'win32') {
+            if(isFunction(cb)) cb(new Error('windows-cpu> [ERROR] This module only works on Windows platforms.'));
+            return false;
+        }
+        return true;
+    }
+
+    /*
+     * Proper checking to see if variable is a function.
+     * @private
+     * @param {*} fn The variable to check if is a function.
+     * @returns {boolean} True if is a function, else false.
+     */
+    function isFunction(fn) {
+        var getType = {};
+        return fn && getType.toString.call(fn) === '[object Function]';
+    }
+
+    /**
+     * Gets the total load in percent for process(es) by a specific search parameter.
+     * @param {string|number} arg Specific search parameter. Can be a Process ID or Process Name.
+     * @param {function} cb A callback function to handle the results (error, results).
+     * @example
+     *
+     * var cpu = require('windows-cpu');
+     *
+     * // Find the total load for "chrome" processes
+     * cpu.findLoad('chrome', function(error, results) {
+     *      if(error) {
+     *          return console.log(error);
+     *      }
+     *
+     *      // results =>
+     *      // {
+     *      //    load: 8,
+     *      //    found: [
+     *      //        { pid: '900', process: 'chrome', load: 4 },
+     *      //        { pid: '905', process: 'chrome#1', load: 0 },
+     *      //        { pid: '910', process: 'chrome#2', load: 4 }
+     *      //    ]
+     *      // }
+     *
+     *      console.log('Google Chrome is currently using ' + results.load + '% of the cpu.');
+     * });
+     */
+    findLoad = exports.findLoad = function findLoad(arg, cb) {
+        if(!isFunction(cb)) cb = emptyFn;
+        if(!checkPlatform(cb)) return;
+
+        // 【修正】arg は「空でない文字列（プロセス名）」か「有限の数値（PID）」だけを受け付ける。
+        //         arg はもうコマンドラインに入らないので、これは注入対策そのものではなく、
+        //         空文字（全プロセスに一致してしまう）やオブジェクトなどの想定外の値を早めにエラーにするためのもの。
+        if(!((typeof arg === 'string' && arg.length > 0) || (typeof arg === 'number' && isFinite(arg)))) {
+            return cb(new Error('windows-cpu> [ERROR] findLoad requires a process name (string) or a process ID (number).'));
+        }
+        // 【修正】findstr の /i（大文字小文字を区別しない）に合わせて、比較用に小文字にしておく。
+        var search = String(arg).toLowerCase();
+
+        // 【修正】シェル（cmd.exe）を通す exec と、arg の文字列連結によるコマンドの組み立てをやめる。
+        //         21 行目の wmic（wmic.exe の絶対パス）を execFile で直接起動し、引数は固定値の配列だけにする。
+        //         arg はコマンドラインに一切入らないため、& | > < などのメタ文字も、空白で区切った
+        //         findstr への追加の引数（オプションやファイル名）も、どのプログラムにも解釈されない。
+        //         findstr で絞り込まずに全プロセス分の出力を受け取るため、maxBuffer を広げておく。
+        execFile(wmic, ['path', 'Win32_PerfFormattedData_PerfProc_Process', 'get', 'Name,PercentProcessorTime,IDProcess'], { maxBuffer: 10 * 1024 * 1024 }, function (error, res, stderr) {
+            if(error !== null || stderr) return cb(error || stderr);
+
+            // 【修正】findstr /i /c:arg の代わりに Node 側で絞り込む。
+            //         出力を行に分け、空行と先頭の見出し行（IDProcess Name PercentProcessorTime）を除き、
+            //         各行に arg が大文字小文字を区別せずに文字列としてそのまま含まれるか（部分一致）で選ぶ。
+            var lines = (res || '').split(/[\r\n]+/).map(function(v) {
+                return v.trim();
+            }).filter(function(v) {
+                return !!v;
+            });
+            lines.shift();
+
+            var matched = lines.filter(function(v) {
+                return v.toLowerCase().indexOf(search) !== -1;
+            });
+
+            // 【修正】一致する行がないときは、元の 84 行目と同じ結果を返す（res ではなく一致した行の数で判断する）。
+            if(!matched.length) return cb('Cannot find results for provided arg: ' + arg, { load: 0, results: [] });
+
+            // 【修正】一致した行を 1 行ずつ空白で分けて読む。列は wmic の並び（IDProcess, Name, PercentProcessorTime）なので、
+            //         先頭を PID、末尾を負荷、その間をプロセス名とする。
+            var found = matched.map(function(v) {
+                var data = v.split(/\s+/);
+                return {
+                    pid: +data[0],
+                    process: data.slice(1, -1).join(' '),
+                    load: +data[data.length - 1]
+                };
+            });
+
+            var totalLoad = 0;
+
+            found.forEach(function(obj) {
+                totalLoad += obj.load;
+            });
+
+            var output = {
+                load: totalLoad,
+                found: found
+            };
+
+            cb(null, output);
+        });
+    };
+
+    /**
+     * Gets the total load in percent for all processes running on the current machine per CPU.
+     * @param {function} cb A callback function to handle the results (error, results).
+     * @example
+     *
+     * var cpu = require('windows-cpu');
+     *
+     * // Get total load on server for each CPU
+     * cpu.totalLoad(function(error, results) {
+     *      if(error) {
+     *          return console.log(error);
+     *      }
+     *
+     *      // results (single cpu in percent) =>
+     *      // [8]
+     *
+     *      // results (multi-cpu in percent) =>
+     *      // [3, 10]
+     * });
+     */
+    exports.totalLoad = function totalLoad(cb) {
+        if (!isFunction(cb)) cb = emptyFn;
+        if (!checkPlatform(cb)) return;
+
+        execFile(wmic, ['cpu', 'get', 'loadpercentage'], function (error, res, stderr) {
+            if(error !== null || stderr) return cb(error || stderr);
+
+            var cpus = (res.match(/\d+/g) || []).map(function(x) {
+                return +(x.trim());
+            });
+
+            cb(null, cpus);
+        });
+    };
+
+    /**
+     * Gets the total load in percent for all Node.js processes running on the current machine.
+     * @param {function} cb A callback function to handle the results (error, results).
+     * @example
+     *
+     * var cpu = require('windows-cpu');
+     *
+     * // Get total load for all node processes
+     * cpu.nodeLoad(function(error, results) {
+     *      if(error) {
+     *          return console.log(error);
+     *      }
+     *
+     *      // results =>
+     *      // {
+     *      //    load: 20,
+     *      //    found: [
+     *      //        { pid: '1000', process: 'node', load: 10 },
+     *      //        { pid: '1050', process: 'node#1', load: 6 },
+     *      //        { pid: '1100', process: 'node#2', load: 4 }
+     *      //    ]
+     *      // }
+     *
+     *      console.log('Total Node.js Load: ' + results.load);
+     * });
+     */
+    exports.nodeLoad = function nodeLoad(cb) {
+        findLoad('node', cb);
+    };
+
+    /**
+     * Gets the total load in percent for all processes running on the current machine per CPU.
+     * @param {function} cb A callback function to handle the results (error, results).
+     * @example
+     *
+     * var cpu = require('windows-cpu');
+     *
+     * // Get load for current running node process
+     * cpu.processLoad(function(error, results) {
+     *      if(error) {
+     *          return console.log(error);
+     *      }
+     *
+     *      // results =>
+     *      // {
+     *      //    load: 10,
+     *      //    found: [
+     *      //        { pid: '1000', process: 'node', load: 10 }
+     *      //    ]
+     *      // }
+     *
+     *      console.log('Total Process Load: ' + results.load);
+     * });
+     */
+    exports.processLoad = function processLoad(cb) {
+        findLoad(process.pid, cb);
+    };
+
+    /**
+     * Gets the name of each processor in the machine.
+     * @param {function} cb A callback function to handle the results (error, results).
+     * @example
+     *
+     * var cpu = require('windows-cpu');
+     *
+     * // Get listing of processors
+     * cpu.cpuInfo(function(error, results) {
+     *      if(error) {
+     *          return console.log(error);
+     *      }
+     *
+     *      // results =>
+     *      // [
+     *      //    'Intel(R) Xeon(R) CPU E5-2609 0 @ 2.40GHz',
+     *      //    'Intel(R) Xeon(R) CPU E5-2609 0 @ 2.40GHz'
+     *      // ]
+     *
+     *      console.log('Installed Processors: ', results);
+     * });
+     */
+    exports.cpuInfo = function cpuInfo(cb) {
+        if(!isFunction(cb)) cb = emptyFn;
+        if(!checkPlatform(cb)) return;
+
+        execFile(wmic, ['cpu', 'get', 'Name'], function (error, res, stderr) {
+            if(error !== null || stderr) return cb(error || stderr);
+
+            var cpus = res.match(/[^\r\n]+/g).map(function(v) {
+                return v.trim();
+            });
+
+            cpus.shift();
+            cb(null, cpus);
+        });
+    };
+
+    /**
+     * Gets the total memory usage value in KB , MB and GB .
+     * @param {function} cb A callback function to handle the result (error, results).
+     * @example
+     *
+     * var cpu = require('windows-cpu');
+     *
+     * // Get the memory usage
+     * cpu.totalMemoryUsage(function(error, results) {
+     *      if(error) {
+     *          return console.log(error);
+     *      }
+     *
+     *      // results =>
+     *      // {
+     *      //    usageInKb: 3236244,
+     *      //    usageInMb: 3160.39453125,
+     *      //    usageInGb: 3.086322784423828
+     *      // }
+     *
+     *      console.log('Total Memory Usage: ', result);
+     * });
+     */
+    exports.totalMemoryUsage = function totalMemoryUsage(cb) {
+        if (!isFunction(cb)) cb = emptyFn;
+        if (!checkPlatform(cb)) return;
+
+        var cmd = "tasklist /FO csv /nh";
+        exec(cmd, function (error, res, stderr) {
+            if(error !== null || stderr) return cb(error || stderr);
+            var results = { usageInKb: 0 , usageInMb: 0 , usageInGb: 0 };
+
+            results.usageInKb = res.match(/[^\r\n]+/g).map(function(v) {
+                var amt = +v.split('","')[4].replace(/[^\d]/g, '');
+                return (!isNaN(amt) && typeof amt === 'number')? amt : 0;
+            }).reduce(function(prev, current) {
+                return prev + current;
+            });
+
+            results.usageInMb = results.usageInKb / 1024;
+            results.usageInGb = results.usageInMb / 1024;
+
+            cb(null, results);
+        });
+    };
+}());
+```
+
+---
