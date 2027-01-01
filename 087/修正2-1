@@ -1,0 +1,478 @@
+## No.87 CVE-2019-10757 knex（npm パッケージ knex）・lib/dialects/mssql/index.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10757.json
+- 判定（第2回）: 脆弱性あり（MSSQL 方言の識別子エスケープ不備による SQL インジェクション・CWE-116 不適切なエンコード／エスケープ、結果として CWE-89）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、MSSQL 方言の識別子のエスケープの不備による SQL インジェクション（CWE-116 / CWE-89）。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 29,563（入力 14 ／ キャッシュ作成 15,802 ／ 出力〔推定〕 13,747）、キャッシュ読込 182,811、総処理 212,374、リクエスト 7 回（出力の記録値 12,420）
+  - うちコード（取得・読解を含む）: 新規 19,405（入力 12 ／ キャッシュ作成 10,664 ／ 出力〔推定〕 8,729）、キャッシュ読込 151,999、総処理 171,404、リクエスト 6 回（出力の記録値 7,414）
+  - うち説明: 新規 10,158（入力 2 ／ キャッシュ作成 5,138 ／ 出力〔推定〕 5,018）、キャッシュ読込 30,812、総処理 40,970、リクエスト 1 回（出力の記録値 5,006）
+
+### 修正コードの説明
+
+#### No.87 CVE-2019-10757 knex（npm パッケージ knex）・lib/dialects/mssql/index.js の修正の説明
+
+##### 1. 修正の方針
+
+- 直す脆弱性: MSSQL 方言の識別子（列名・テーブル名・別名）のエスケープ不備による SQL インジェクション（CWE-116 不適切なエンコード／エスケープ、結果として CWE-89）。
+- 直す場所: `lib/dialects/mssql/index.js` の `wrapIdentifierImpl(value)`（元のコードの 209〜211 行目）。
+  - クエリビルダーの識別子は、`lib/formatter.js` の wrap 系の処理から `client.wrapIdentifier`（`lib/client.js` 200 行目）→ `customWrapIdentifier` → `wrapIdentifierImpl` の順に呼ばれ、戻り値がそのまま SQL 文字列に連結される。識別子はバインド変数にできないため、このエスケープが SQL 注入を防ぐ唯一の関門になっている。
+  - MSSQL 方言では、すべての識別子がこの 1 か所の関数を通る（同じコミットの `lib/dialects/mssql/query/compiler.js`、`schema/compiler.js`、`schema/tablecompiler.js`、`schema/columncompiler.js` を確認し、角括弧を自前で組み立てている箇所はなかった）。そのため、ここを直せば MSSQL 方言の識別子すべてに効く。
+- 防ぎ方: 角括弧で囲んだ識別子（`[...]`）の中の閉じ括弧「`]`」を「`]]`」に二重化する。
+  - SQL Server の区切り識別子（角括弧）の規則では、識別子の中で特別な意味を持つ文字は閉じ括弧「`]`」だけで、それを「`]]`」と書くと 1 文字の「`]`」として扱われる。開き括弧「`[`」は識別子の中では普通の文字である。
+  - したがって「`]`」を必ず「`]]`」に置き換えれば、入力がどのような文字列であっても、`[` と最後の `]` の間はすべて 1 つの識別子名として扱われ、識別子の外（SQL の構文部分）に抜け出すことができない。
+- この方法を選んだ理由:
+  - 他の方言の既定実装（`lib/client.js` 215〜217 行目の `"${value.replace(/"/g, '""')}"`）と同じ考え方（閉じ引用記号を二重化する）であり、knex の設計に沿っている。
+  - 識別子に使える文字を英数字などに制限する（ホワイトリスト）方法もあるが、MSSQL では空白・記号・日本語などを含む識別子を正当に使えるため、既存の利用者の動作を壊してしまう。二重化によるエスケープなら、正当な識別子の意味を変えずに注入だけを防げる。
+  - 修正は 1 行の置き換えだけで済み、変更範囲が最小になる。
+
+##### 2. 変更箇所ごとの説明
+
+###### `lib/dialects/mssql/index.js`（修正版: `fix01_index.js`）
+
+- 元のコード（209〜211 行目）:
+
+```js
+  wrapIdentifierImpl(value) {
+    return value !== '*' ? `[${value.replace(/\[/g, '[')}]` : '*';
+  },
+```
+
+- 修正後のコード（修正版の 209〜215 行目）:
+
+```js
+  wrapIdentifierImpl(value) {
+    // 【修正】元は value.replace(/\[/g, '[')（「[」を「[」に置き換えるだけで何もしない）だったため、
+    // 【修正】閉じ括弧「]」がエスケープされず、識別子の角括弧を途中で閉じて SQL を注入できた。
+    // 【修正】MSSQL の角括弧で囲んだ識別子の規則どおり、「]」を「]]」に二重化してエスケープする。
+    // 【修正】（開き括弧「[」は角括弧の識別子の中では普通の文字なので、エスケープしない。）
+    return value !== '*' ? `[${value.replace(/\]/g, ']]')}]` : '*';
+  },
+```
+
+- 各行の説明:
+  - 210〜213 行目（追加）: 修正の理由と内容を説明するコメント。動作には影響しない。
+  - 214 行目（変更）:
+    - `value !== '*'` の判定と、`*` のときにそのまま `*` を返す動作は元のまま（`select *` などのため）。
+    - `value.replace(/\]/g, ']]')` で、識別子の中のすべての「`]`」（`g` フラグで全出現）を「`]]`」に置き換える。元のコードの `replace(/\[/g, '[')` は「`[`」を「`[`」に置き換える自分自身への置換で、文字列を何も変えていなかった。
+    - 置き換えた結果を `[` と `]` で囲んで返す。
+  - 脆弱性が防げる理由: 置き換え後の文字列の中には、単独の「`]`」が 1 つも残らない（必ず「`]]`」の組になる）。SQL Server は「`]]`」を識別子の中の文字「`]`」として読み、単独の「`]`」が来たところで識別子が終わると判断する。そのため識別子が終わるのは、関数が最後に付けた「`]`」の位置だけになり、入力の中の文字列が SQL の構文として解釈されることはない。
+
+##### 3. 修正の結果
+
+- 判定の記録にある攻撃の扱い:
+  - 例: アプリが `knex('users').orderBy(req.query.sort)` とし、`sort` に `name] ; 任意の SQL 文 --` を与えた場合。
+    - 修正前: `order by [name] ; 任意の SQL 文 --] asc` となり、`[name]` で識別子が閉じ、続く `; 任意の SQL 文` が別の SQL 文として実行され、`--` 以降はコメントになっていた。
+    - 修正後: `order by [name]] ; 任意の SQL 文 --] asc` となる。`]]` は識別子の中の「`]`」なので、`[` から最後の `]` までの全体が「`name] ; 任意の SQL 文 --`」という名前の 1 つの列名として扱われる。そのような列は存在しないため、SQL Server は「列名が無効です」というエラーを返すだけで、注入した SQL は実行されない。
+  - 値に「`.`」や「` as `」が含まれる場合: formatter が分割したあと、分割された各部分がそれぞれ `wrapIdentifierImpl` を通るため、どの部分に「`]`」があっても同じように「`]]`」に二重化される（例: `a.b] ; drop table t --` → `[a].[b]] ; drop table t --]`）。分割の結果でも識別子の外に抜け出すことはできない。
+  - select の列名、where の列、groupBy、insert／update のキー、`as` の別名、テーブル名など、識別子として wrap を通るすべての箇所で同じように防がれる。
+- 正常な入力での動作への影響:
+  - 変わらない点:
+    - 「`]`」を含まない識別子（通常の列名・テーブル名。空白・記号・日本語・「`[`」を含むものも）は、修正前とまったく同じ SQL になる（例: `name` → `[name]`、`users.id` → `[users].[id]`、`*` → `*`）。
+    - `config.wrapIdentifier`（利用者が独自に指定する識別子の変換）の仕組みは変えていない。独自の関数から呼ばれる元の実装（`origImpl`）が、修正後の `wrapIdentifierImpl` になるだけである。
+    - `this` を使わない関数のままなので、`customWrapIdentifier` から `origImpl(value)` の形で（`this` なしで）呼ばれても動作は変わらない。
+  - 変わる点:
+    - 「`]`」を含む識別子は「`]]`」にエスケープされる。これにより、名前に「`]`」を含む列やテーブル（例: `col]1`）を正しく参照できるようになる（修正前は SQL の構文エラーや意図しない SQL になっていた）。正当な利用で不利益になる変化はない。
+
+##### 4. 注意点
+
+- XSS（CWE-79）の指摘: この項目にはない（出力先は SQL 文で、HTML への出力はない）。この作業の対象外でもある。
+- 直さなかったもの（判定の記録で指摘していないもの）:
+  - `lib/dialects/mssql/schema/compiler.js` 16 行目の `dropTableIfExists`（`if object_id('${name}', 'U') is not null DROP TABLE ${name}`）と、`lib/dialects/mssql/schema/tablecompiler.js` 21 行目の `createTableIfNotExists`（`if object_id('${this.tableName()}', 'U') is null CREATE TABLE `）は、角括弧で囲んだテーブル名を、さらに単一引用符の文字列リテラルの中に埋め込んでいる。テーブル名に単一引用符「`'`」が含まれると、この文字列リテラルが途中で閉じる。
+    - 判定の記録の対象（識別子の角括弧エスケープ）とは別の箇所・別の種類の問題であり、スキーマビルダー（テーブルの作成・削除）のテーブル名は通常アプリの開発者が決める値で、利用者の入力をそのまま渡す使い方は考えにくいため、今回は直していない。
+    - 今回の修正で、この文字列リテラルの中の角括弧の名前は「`]]`」を含むことがあるが、`object_id` は角括弧で囲んだ名前の「`]]`」を「`]`」として解釈するため、この修正による悪影響はない。
+- 残る制約:
+  - 修正で防げるのは「識別子の外に抜け出して任意の SQL を実行すること」である。利用者の入力を列名として渡すこと自体は、修正後も「存在する別の列を指定する」ことを許す（例: 並べ替え列に `password` を指定して並び順から値を推測する、`.` で区切って結合中の別テーブルの列を指定する）。アプリ側では、並べ替え列などを許可した列名の一覧（ホワイトリスト）で検査する必要がある。
+  - `knex.raw` や `whereRaw` などに利用者の入力を文字列として連結した場合は、エスケープの対象外である（ライブラリの仕様どおり、バインド変数を使う必要がある）。
+  - 利用者が `config.wrapIdentifier` に独自の関数を指定し、その関数が `origImpl` を呼ばずに自前で角括弧を付ける場合は、その関数側で同じエスケープが必要である。
+  - `value` が文字列であることを前提にしている点（`value.replace` を呼ぶ）は元のコードと同じで、変えていない。
+
+### 修正したコード: index.js
+
+```javascript
+// MSSQL Client
+// -------
+const { map, flatten, values } = require('lodash');
+const inherits = require('inherits');
+
+const Client = require('../../client');
+const Bluebird = require('bluebird');
+
+const Formatter = require('../../formatter');
+const Transaction = require('./transaction');
+const QueryCompiler = require('./query/compiler');
+const SchemaCompiler = require('./schema/compiler');
+const TableCompiler = require('./schema/tablecompiler');
+const ColumnCompiler = require('./schema/columncompiler');
+
+const SQL_INT4 = { MIN: -2147483648, MAX: 2147483647 };
+const SQL_BIGINT_SAFE = { MIN: -9007199254740991, MAX: 9007199254740991 };
+
+// Always initialize with the "QueryBuilder" and "QueryCompiler" objects, which
+// extend the base 'lib/query/builder' and 'lib/query/compiler', respectively.
+function Client_MSSQL(config = {}) {
+  // #1235 mssql module wants 'server', not 'host'. This is to enforce the same
+  // options object across all dialects.
+  if (config && config.connection && config.connection.host) {
+    config.connection.server = config.connection.host;
+  }
+
+  // mssql always creates pool :( lets try to unpool it as much as possible
+  this.mssqlPoolSettings = {
+    min: 1,
+    max: 1,
+    idleTimeoutMillis: Number.MAX_SAFE_INTEGER,
+    evictionRunIntervalMillis: 0,
+  };
+
+  Client.call(this, config);
+}
+
+inherits(Client_MSSQL, Client);
+
+Object.assign(Client_MSSQL.prototype, {
+  dialect: 'mssql',
+
+  driverName: 'mssql',
+
+  _driver() {
+    const tds = require('tedious');
+    const mssqlTedious = require('mssql');
+    const base = require('mssql/lib/base');
+
+    // Monkey patch mssql's tedious driver _poolCreate method to fix problem with hanging acquire
+    // connection, this should be removed when https://github.com/tediousjs/node-mssql/pull/614 is
+    // merged and released.
+
+    // Also since this dialect actually always uses tedious driver (msnodesqlv8 driver should be
+    // required in different way), it might be better to use tedious directly, because mssql
+    // driver uses always internally extra generic-pool and just adds one unnecessary layer of
+    // indirection between database and knex and mssql driver has been lately without maintainer
+    // (changing implementation to use tedious will be breaking change though).
+
+    // TODO: remove mssql implementation all together and use tedious directly
+
+    /* istanbul ignore next */
+    const mssqlVersion = require('mssql/package.json').version;
+    /* istanbul ignore next */
+    if (mssqlVersion === '4.1.0') {
+      mssqlTedious.ConnectionPool.prototype.release = release;
+      mssqlTedious.ConnectionPool.prototype._poolCreate = _poolCreate;
+    } else {
+      const [major] = mssqlVersion.split('.');
+      // if version is not ^5.0.0
+      if (major < 5) {
+        throw new Error(
+          'This knex version only supports mssql driver versions 4.1.0 and 5.0.0+'
+        );
+      }
+    }
+
+    /* istanbul ignore next */
+    // in some rare situations release is called when stream is interrupted, but
+    // after pool is already destroyed
+    function release(connection) {
+      if (this.pool) {
+        this.pool.release(connection);
+      }
+    }
+
+    /* istanbul ignore next */
+    function _poolCreate() {
+      // implementation is copy-pasted from https://github.com/tediousjs/node-mssql/pull/614
+      return new base.Promise((resolve, reject) => {
+        const cfg = {
+          userName: this.config.user,
+          password: this.config.password,
+          server: this.config.server,
+          options: Object.assign({}, this.config.options),
+          domain: this.config.domain,
+        };
+
+        cfg.options.database = this.config.database;
+        cfg.options.port = this.config.port;
+        cfg.options.connectTimeout =
+          this.config.connectionTimeout || this.config.timeout || 15000;
+        cfg.options.requestTimeout =
+          this.config.requestTimeout != null
+            ? this.config.requestTimeout
+            : 15000;
+        cfg.options.tdsVersion = cfg.options.tdsVersion || '7_4';
+        cfg.options.rowCollectionOnDone = false;
+        cfg.options.rowCollectionOnRequestCompletion = false;
+        cfg.options.useColumnNames = false;
+        cfg.options.appName = cfg.options.appName || 'node-mssql';
+
+        // tedious always connect via tcp when port is specified
+        if (cfg.options.instanceName) delete cfg.options.port;
+
+        if (isNaN(cfg.options.requestTimeout))
+          cfg.options.requestTimeout = 15000;
+        if (cfg.options.requestTimeout === Infinity)
+          cfg.options.requestTimeout = 0;
+        if (cfg.options.requestTimeout < 0) cfg.options.requestTimeout = 0;
+
+        if (this.config.debug) {
+          cfg.options.debug = {
+            packet: true,
+            token: true,
+            data: true,
+            payload: true,
+          };
+        }
+
+        const tedious = new tds.Connection(cfg);
+
+        // prevent calling resolve again on end event
+        let alreadyResolved = false;
+
+        function safeResolve(err) {
+          if (!alreadyResolved) {
+            alreadyResolved = true;
+            resolve(err);
+          }
+        }
+
+        function safeReject(err) {
+          if (!alreadyResolved) {
+            alreadyResolved = true;
+            reject(err);
+          }
+        }
+
+        tedious.once('end', (evt) => {
+          safeReject(
+            new base.ConnectionError(
+              'Connection ended unexpectedly during connecting'
+            )
+          );
+        });
+
+        tedious.once('connect', (err) => {
+          if (err) {
+            err = new base.ConnectionError(err);
+            return safeReject(err);
+          }
+          safeResolve(tedious);
+        });
+
+        tedious.on('error', (err) => {
+          if (err.code === 'ESOCKET') {
+            tedious.hasError = true;
+            return;
+          }
+
+          this.emit('error', err);
+        });
+
+        if (this.config.debug) {
+          tedious.on('debug', this.emit.bind(this, 'debug', tedious));
+        }
+      });
+    }
+
+    return mssqlTedious;
+  },
+
+  formatter() {
+    return new MSSQL_Formatter(this, ...arguments);
+  },
+
+  transaction() {
+    return new Transaction(this, ...arguments);
+  },
+
+  queryCompiler() {
+    return new QueryCompiler(this, ...arguments);
+  },
+
+  schemaCompiler() {
+    return new SchemaCompiler(this, ...arguments);
+  },
+
+  tableCompiler() {
+    return new TableCompiler(this, ...arguments);
+  },
+
+  columnCompiler() {
+    return new ColumnCompiler(this, ...arguments);
+  },
+
+  wrapIdentifierImpl(value) {
+    // 【修正】元は value.replace(/\[/g, '[')（「[」を「[」に置き換えるだけで何もしない）だったため、
+    // 【修正】閉じ括弧「]」がエスケープされず、識別子の角括弧を途中で閉じて SQL を注入できた。
+    // 【修正】MSSQL の角括弧で囲んだ識別子の規則どおり、「]」を「]]」に二重化してエスケープする。
+    // 【修正】（開き括弧「[」は角括弧の識別子の中では普通の文字なので、エスケープしない。）
+    return value !== '*' ? `[${value.replace(/\]/g, ']]')}]` : '*';
+  },
+
+  // Get a raw connection, called by the `pool` whenever a new
+  // connection needs to be added to the pool.
+  acquireRawConnection() {
+    return new Bluebird((resolver, rejecter) => {
+      const settings = Object.assign({}, this.connectionSettings);
+      settings.pool = this.mssqlPoolSettings;
+
+      const connection = new this.driver.ConnectionPool(settings);
+      connection.connect((err) => {
+        if (err) {
+          return rejecter(err);
+        }
+        connection.on('error', (err) => {
+          connection.__knex__disposed = err;
+        });
+        resolver(connection);
+      });
+    });
+  },
+
+  validateConnection(connection) {
+    if (connection.connected === true) {
+      return true;
+    }
+
+    return false;
+  },
+
+  // Used to explicitly close a connection, called internally by the pool
+  // when a connection times out or the pool is shutdown.
+  destroyRawConnection(connection) {
+    return connection.close().catch((err) => {
+      // some times close will reject just because pool has already been destoyed
+      // internally by the driver there is nothing we can do in this case
+    });
+  },
+
+  // Position the bindings for the query.
+  positionBindings(sql) {
+    let questionCount = -1;
+    return sql.replace(/\?/g, function() {
+      questionCount += 1;
+      return `@p${questionCount}`;
+    });
+  },
+
+  // Grab a connection, run the query via the MSSQL streaming interface,
+  // and pass that through to the stream we've sent back to the client.
+  _stream(connection, obj, stream) {
+    if (!obj || typeof obj === 'string') obj = { sql: obj };
+    return new Bluebird((resolver, rejecter) => {
+      stream.on('error', (err) => {
+        rejecter(err);
+      });
+      stream.on('end', resolver);
+      const { sql } = obj;
+      if (!sql) return resolver();
+      const req = (connection.tx_ || connection).request();
+      //req.verbose = true;
+      req.multiple = true;
+      req.stream = true;
+      if (obj.bindings) {
+        for (let i = 0; i < obj.bindings.length; i++) {
+          this._setReqInput(req, i, obj.bindings[i]);
+        }
+      }
+      req.pipe(stream);
+      req.query(sql);
+    });
+  },
+
+  // Runs the query on the specified connection, providing the bindings
+  // and any other necessary prep work.
+  _query(connection, obj) {
+    const client = this;
+    if (!obj || typeof obj === 'string') obj = { sql: obj };
+    return new Bluebird((resolver, rejecter) => {
+      const { sql } = obj;
+      if (!sql) return resolver();
+      const req = (connection.tx_ || connection).request();
+      // req.verbose = true;
+      req.multiple = true;
+      if (obj.bindings) {
+        for (let i = 0; i < obj.bindings.length; i++) {
+          client._setReqInput(req, i, obj.bindings[i]);
+        }
+      }
+      req.query(sql, (err, recordset) => {
+        if (err) {
+          return rejecter(err);
+        }
+        obj.response = recordset.recordsets[0];
+        resolver(obj);
+      });
+    });
+  },
+
+  // sets a request input parameter. Detects bigints and decimals and sets type appropriately.
+  _setReqInput(req, i, binding) {
+    if (typeof binding == 'number') {
+      if (binding % 1 !== 0) {
+        req.input(`p${i}`, this.driver.Decimal(38, 10), binding);
+      } else if (binding < SQL_INT4.MIN || binding > SQL_INT4.MAX) {
+        if (binding < SQL_BIGINT_SAFE.MIN || binding > SQL_BIGINT_SAFE.MAX) {
+          throw new Error(
+            `Bigint must be safe integer or must be passed as string, saw ${binding}`
+          );
+        }
+        req.input(`p${i}`, this.driver.BigInt, binding);
+      } else {
+        req.input(`p${i}`, this.driver.Int, binding);
+      }
+    } else {
+      req.input(`p${i}`, binding);
+    }
+  },
+
+  // Process the response as returned from the query.
+  processResponse(obj, runner) {
+    if (obj == null) return;
+    const { response, method } = obj;
+    if (obj.output) return obj.output.call(runner, response);
+    switch (method) {
+      case 'select':
+      case 'pluck':
+      case 'first':
+        if (method === 'pluck') return map(response, obj.pluck);
+        return method === 'first' ? response[0] : response;
+      case 'insert':
+      case 'del':
+      case 'update':
+      case 'counter':
+        if (obj.returning) {
+          if (obj.returning === '@@rowcount') {
+            return response[0][''];
+          }
+
+          if (
+            (Array.isArray(obj.returning) && obj.returning.length > 1) ||
+            obj.returning[0] === '*'
+          ) {
+            return response;
+          }
+          // return an array with values if only one returning value was specified
+          return flatten(map(response, values));
+        }
+        return response;
+      default:
+        return response;
+    }
+  },
+});
+
+class MSSQL_Formatter extends Formatter {
+  // Accepts a string or array of columns to wrap as appropriate.
+  columnizeWithPrefix(prefix, target) {
+    const columns = typeof target === 'string' ? [target] : target;
+    let str = '',
+      i = -1;
+    while (++i < columns.length) {
+      if (i > 0) str += ', ';
+      str += prefix + this.wrap(columns[i]);
+    }
+    return str;
+  }
+}
+
+module.exports = Client_MSSQL;
+```
+
+---
