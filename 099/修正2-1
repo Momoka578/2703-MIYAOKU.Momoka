@@ -1,0 +1,253 @@
+## No.99 SARD 1571 Target99.java
+- 対象: https://samate.nist.gov/SARD/test-cases/1571/versions/1.0.0
+- 判定（第2回）: 脆弱性あり（パストラバーサル／相対パストラバーサルによる任意ファイル読み出し・CWE-22（CWE-23））
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるパストラバーサル（CWE-22 / CWE-23）。「補足」の BufferedReader を close しないリソースリーク（CWE-772）と、例外時の応答からファイルの有無を推測できる点は、直してよい。「補足」の、ファイルの内容を HTML エスケープせずに出力する点は XSS の指摘なので対象外。
+- 修正したファイル: Target99.java
+- 使用トークン量（修正。コードと説明の合計）: 新規 28,079（入力 6 ／ キャッシュ作成 10,870 ／ 出力〔推定〕 17,203）、キャッシュ読込 61,725、総処理 89,804、リクエスト 3 回（出力の記録値 17,234）
+  - うちコード（取得・読解を含む）: 新規 10,847（入力 4 ／ キャッシュ作成 1,554 ／ 出力〔推定〕 9,289）、キャッシュ読込 40,249、総処理 51,096、リクエスト 2 回（出力の記録値 9,333）
+  - うち説明: 新規 17,232（入力 2 ／ キャッシュ作成 9,316 ／ 出力〔推定〕 7,914）、キャッシュ読込 21,476、総処理 38,708、リクエスト 1 回（出力の記録値 7,901）
+
+### 修正コードの説明
+
+#### No.99 SARD 1571 Target99.java の修正（パストラバーサル CWE-22 / CWE-23）
+
+修正ファイル: `fix01_Target99.java`（ライセンスヘッダは残したので、1〜22 行目は元のコードと同じ）
+
+#### 1. 修正の方針
+
+- **防ぐ脆弱性**: リクエストパラメータ `name` をそのまま `new File("/tmp", name)` に渡しているため、`../` を含む値で /tmp の外のファイル（/etc/passwd、設定ファイル、鍵ファイルなど）を読み出せるパストラバーサル（CWE-22 / CWE-23）。
+- **防ぐ場所**: `doGet` の中で、ファイルを開く直前（元の 39〜40 行目）。
+- **防ぎ方**: 次の 3 段階で確かめ、どれか 1 つでも満たさなければ開かない。
+  1. **許可リストによる入力検証**（主たる対策）: `name` は「先頭が英数字、2 文字目以降は英数字と `.` `_` `-` だけ、1〜128 文字」の 1 階層のファイル名に限る。`/` や `\` を含められないので、ディレクトリの区切りを使ってほかの階層へ移ることが、文字の上でできなくなる。`.` と `..`、先頭が `.` の名前も通らない。この検証はファイルシステムに触れる前に行う。
+  2. **正規化後のパスで基準ディレクトリ直下かを確認**（多重の防御）: 基準ディレクトリ `/tmp` と、そこに `name` をつないだパスを、それぞれ `getCanonicalFile()` で正規化し（`..` やシンボリックリンクを解決した実際のパスにする）、正規化後のファイルの親が基準ディレクトリそのものであることを確かめる。
+  3. **シンボリックリンクを辿らずに、通常のファイルだけを開く**: /tmp は誰でも書き込めるので、ローカルの利用者が `/tmp/x -> /etc/shadow` のようなシンボリックリンクを置ける。そこで `Files.isRegularFile(p, NOFOLLOW_LINKS)` で通常のファイル（リンク・ディレクトリ・FIFO などでない）であることを確かめ、さらに `Files.newInputStream(p, NOFOLLOW_LINKS)`（Linux では `O_NOFOLLOW` 付きの open）で開く。確認のあとでリンクに差し替えられても、開く時点で失敗する。
+- **付随の指摘への対応**:
+  - リソースリーク（CWE-772）: `BufferedReader` を try-with-resources で開き、正常時も例外時も必ず閉じる。
+  - ファイルの有無の推測: 検証で拒否した場合も、読めなかった場合と同じ固定文字列 `error reading from that name` を返す。/tmp の外を指す名前はファイルシステムに触れる前にすべて同じ応答で拒否するので、/tmp の外のファイルの有無は調べられない。
+- **この方法を選んだ理由**:
+  - このサーブレットの機能は「/tmp にあるファイルを名前で指定して表示する」ことなので、名前を 1 階層のファイル名に限る許可リストが最も単純で確実。`../` を取り除く・置き換えるといった拒否リスト型の処理は、`....//` や URL エンコード、`\` などの表記の揺れで抜けやすいので使わない。
+  - 許可リストだけでも `..` による移動は防げるが、/tmp には第三者がシンボリックリンクを置けるため、正規化後のパスの確認とリンクを辿らない open を重ねた。正規化後のパスの確認だけでは、確認と open の間にリンクへ差し替えられる競合（TOCTOU）が残るので、open の時点でも `NOFOLLOW_LINKS` で防ぐ。
+  - 応答の文字列や HTTP ステータスは元のままにして、正常な利用での見え方を変えないようにした。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前が `Target99.java`、修正後が `fix01_Target99.java` のもの。
+
+##### (1) import の追加（修正後 23〜28 行目）
+
+修正前（22〜24 行目）:
+```java
+import java.io.*;
+import javax.servlet.*;
+import javax.servlet.http.*;
+```
+修正後（22〜30 行目）:
+```java
+import java.io.*;
+// 【修正】シンボリックリンクを辿らずにファイルを開くため、java.nio.file を使う
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+// 【修正】ファイル名の許可リストでの検証に正規表現を使う
+import java.util.regex.Pattern;
+import javax.servlet.*;
+import javax.servlet.http.*;
+```
+- 24〜26 行目: `Files`（ファイル種別の確認と open）、`LinkOption`（`NOFOLLOW_LINKS` の指定）、`Path` を使うための import。
+- 28 行目: 許可リストの正規表現に使う `Pattern` の import。
+- `java.nio.file.*` のようなまとめての import にせず、使うクラスだけを書いた（`java.io.*` と名前が重ならないようにするため）。
+
+##### (2) 基準ディレクトリと許可リストの定数（修正後 34〜38 行目）
+
+修正前: なし（`"/tmp"` は 39 行目に直接書かれていた）
+
+修正後:
+```java
+    // 【修正】読み出しを許す基準ディレクトリ（元のコードと同じ /tmp）
+    private static final String BASE_DIR = "/tmp";
+    // 【修正】ファイル名の許可リスト: 先頭は英数字、2 文字目以降は英数字と「. _ -」だけ、全体で 1〜128 文字。
+    //        「/」「\」を含められないので 1 階層のファイル名しか表せず、「.」「..」や先頭が「.」の名前も通らない
+    private static final Pattern SAFE_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
+```
+- 35 行目: 読み出しを許す基準ディレクトリ。値は元のコードと同じ `/tmp`。
+- 38 行目: ファイル名の許可リスト。`matches()` で文字列全体と照合するので、一部だけ合う値は通らない。
+  - 先頭を英数字に限ることで、`.`、`..`、`.bashrc` のような先頭が `.` の名前を拒否する。
+  - 使える文字に `/` と `\` がないので、どんな値でもディレクトリの区切りを含められず、1 階層のファイル名にしかならない。NUL 文字や空白、`:` なども通らない。
+  - 長さを 128 文字までに限り、極端に長い値を早めに拒否する。
+
+##### (3) 入力検証・正規化後のパスの確認・ファイル種別の確認・リーダーを閉じる処理（修正後 50〜73 行目）
+
+修正前（38〜46 行目）:
+```java
+			try {
+				File f = new File("/tmp", name);
+				BufferedReader fr = new BufferedReader(new FileReader(f));
+				String line;
+				while((line = fr.readLine()) != null)
+					out.println(line);
+			} catch(Exception e) {
+				out.println("error reading from that name");
+			}
+```
+修正後（50〜73 行目）:
+```java
+			try {
+				// 【修正】許可リストに合わない名前は、ファイルシステムに触れる前に拒否する
+				if(!SAFE_NAME.matcher(name).matches())
+					throw new IOException("invalid name");
+				// 【修正】基準ディレクトリを正規化し、正規化後のパスがその直下のファイルであることを確かめる
+				File base = new File(BASE_DIR).getCanonicalFile();
+				File f = new File(base, name);
+				if(!base.equals(f.getCanonicalFile().getParentFile()))
+					throw new IOException("outside of base directory");
+				// 【修正】シンボリックリンクは辿らず、通常のファイルだけを開く
+				Path p = f.toPath();
+				if(!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
+					throw new IOException("not a regular file");
+				// 【修正】try-with-resources でリーダーを必ず閉じる（正常時も例外時も）
+				try(BufferedReader fr = new BufferedReader(new InputStreamReader(
+						Files.newInputStream(p, LinkOption.NOFOLLOW_LINKS)))) {
+					String line;
+					while((line = fr.readLine()) != null)
+						out.println(line);
+				}
+			} catch(Exception e) {
+				// 【修正】検証で拒否した場合も、読めなかった場合と同じ固定文字列を返す（拒否の理由やファイルの有無を区別させない）
+				out.println("error reading from that name");
+			}
+```
+- 52〜53 行目: `name` が許可リストに合わなければ `IOException` を投げ、下の `catch` で固定文字列を返す。ファイルシステムには一切触れないので、`../` などを含む値で /tmp の外のファイルを開くことも、その有無を調べることもできない。**パストラバーサルを防ぐ中心の処理。**
+- 55 行目: 基準ディレクトリ `/tmp` を `getCanonicalFile()` で正規化する。/tmp 自体がシンボリックリンクの環境（例: `/tmp -> /private/tmp`）でも、実際のパスで比べられるようにするため。
+- 56 行目: 正規化した基準ディレクトリに `name` をつないだ `File` を作る（元の 39 行目に当たる）。
+- 57〜58 行目: そのパスを正規化（`..` やシンボリックリンクを解決）し、親ディレクトリが基準ディレクトリと一致しなければ拒否する。52 行目の検証が将来ゆるめられても、/tmp の外や下位のディレクトリを指すパス、/tmp の外を指すシンボリックリンクはここで止まる（多重の防御）。
+- 60 行目: 以降の NIO の API で使う `Path` に変える。
+- 61〜62 行目: リンクを辿らずに調べて、通常のファイルでなければ拒否する。シンボリックリンク、ディレクトリ、FIFO やデバイスファイルなどを開かない（FIFO を開いて応答が止まることも防ぐ）。
+- 64〜65 行目: `Files.newInputStream(p, LinkOption.NOFOLLOW_LINKS)` で、リンクを辿らずに開く。61 行目の確認のあとで、第三者が同じ名前をシンボリックリンクに差し替えても、開く時点で失敗する（確認と使用の間の競合への対策）。文字コードは、元の `FileReader` と同じく既定の文字コードで読む `InputStreamReader` を使う。
+- 64〜69 行目: try-with-resources でリーダーを開くので、読み終えたときも、読む途中や出力の途中で例外が起きたときも、必ず `close()` され、ファイルディスクリプタが残らない（CWE-772 の対策）。
+- 66〜68 行目: 1 行ずつ読んで出力する処理は元のまま（41〜43 行目）。
+- 70〜72 行目: `catch` と固定文字列は元のまま。52・57・61 行目で拒否したときもここに来るので、拒否の理由（不正な名前・範囲外・ファイルでない・存在しない・読めない）を応答から区別できない。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃の扱い
+
+| 入力（`name` の値） | 修正前 | 修正後 |
+|---|---|---|
+| `../etc/passwd`、`../../../../etc/passwd` など `../` を連ねた値 | /tmp の外のファイルを開き、内容を表示する | `/` を含むので 52 行目で拒否。`error reading from that name` を返す。ファイルシステムに触れない |
+| `..`、`.` | `/` や /tmp 自体を開こうとして失敗（エラー） | 先頭が `.` なので 52 行目で拒否 |
+| URL エンコードした `%2e%2e%2f...` | コンテナが復号した `../...` で上と同じく読み出せる | 復号後の値が `/` を含むので 52 行目で拒否 |
+| `..\..\` のような `\` を使う値 | （Windows では区切りとして働きうる） | `\` は許可リストにないので拒否 |
+| 存在しない場所を指す値（ファイルの有無の推測） | /tmp の外も含め、どのパスでも「内容が出る／エラー」の違いで、読めるファイルがあるかを調べられる | /tmp の外を指す値は、ファイルの有無に関係なく 52 行目で同じ応答になるので調べられない |
+| ローカルの利用者が置いた `/tmp/x -> /etc/shadow` のリンクを `x` で指定 | リンクを辿って /etc/shadow を開く（読める権限があれば表示） | 57 行目（正規化後の親が /etc）で拒否。差し替えの競合があっても 61 行目・65 行目の `NOFOLLOW_LINKS` で開かない |
+| 同じリクエストの繰り返し | リーダーを閉じないので、ファイルディスクリプタが溜まりうる | 毎回必ず閉じる |
+
+##### 正常な入力での動作への影響
+
+- **変わらない点**: `name=report.txt` のように、/tmp の直下にある通常のファイルを英数字と `. _ -` の名前で指定すると、元と同じく内容を 1 行ずつ表示する。`name` がないときの `specify a name`、読めないときの `error reading from that name`、Content-Type（text/html）、HTML の前後の枠は変わらない。
+- **変わる点**（いずれも元のコードの機能を少し狭める）:
+  - /tmp の下位のディレクトリのファイル（`sub/a.txt` など）は指定できなくなる。
+  - 名前に空白・日本語などの英数字以外の文字・`+` `~` などの記号を含むファイル、先頭が `.` のファイル、129 文字以上の名前は、存在していても読めなくなる（`error reading from that name`）。
+  - /tmp にあるシンボリックリンクは、リンク先が /tmp の中でも辿らない（エラーになる）。
+  - ディレクトリや FIFO などの通常のファイルでないものは、開かずにエラーにする。
+
+#### 4. 注意点
+
+- **修正していないもの**:
+  - ファイルの内容を HTML エスケープせずに text/html として出力している点（68 行目、元の 43 行目）は XSS（CWE-79）の指摘なので、この作業の対象外として直していない。修正後も、/tmp の直下に HTML やスクリプトを含むファイルを置ける者がいれば、その内容がブラウザで解釈されうる。
+  - 48 行目（元の 36 行目）の `msg` パラメータは取得されるが使われていない。脆弱性ではないので、元のまま残した。
+  - 認証やアクセス制御は追加していない。誰がどのファイルを読めるべきかはアプリの要件によるため。修正後も、認証なしで /tmp の直下の通常のファイルは読める（これは元のコードの本来の機能）。
+- **残る制約**:
+  - /tmp は複数のプログラムや利用者が共有する場所なので、ほかのプログラムが /tmp の直下に置いた一時ファイルで、サーブレットの実行ユーザーが読めるものは、名前が分かれば読める。本番では、このサーブレット専用のディレクトリ（ほかの利用者が書き込めないもの）を `BASE_DIR` に指定するのが望ましい。
+  - ハードリンクは `NOFOLLOW_LINKS` では防げない。/tmp と対象のファイルが同じファイルシステムにあり、カーネルの `fs.protected_hardlinks` が無効な環境では、ローカルの利用者が /tmp に作ったハードリンク経由でほかのファイルを読める可能性が残る（専用ディレクトリを使えば防げる）。
+  - 61 行目の確認のあとで通常のファイルが FIFO に差し替えられると、65 行目の open が書き込み側を待って止まりうる（Java では非ブロッキングで開けないため）。これも専用ディレクトリを使えば起きない。
+  - /tmp の中については、「内容が出る／エラー」の違いから、その名前の読めるファイルがあるかは分かる。これはファイルを表示する機能そのものなので残る。
+  - /tmp の直下の大きなファイルは全部を出力する（大きさの上限は設けていない）。
+  - `NOFOLLOW_LINKS` での open は、Linux などの `O_NOFOLLOW` がある OS で働く。ない環境では 57 行目と 61 行目の確認が防御になる。
+
+### 修正したコード: Target99.java
+
+```java
+/*
+Copyright 2005 Fortify Software.
+
+Permission is hereby granted, without written agreement or royalty fee, to
+use, copy, modify, and distribute this software and its documentation for
+any purpose, provided that the above copyright notice and the following
+three paragraphs appear in all copies of this software.
+
+IN NO EVENT SHALL FORTIFY SOFTWARE BE LIABLE TO ANY PARTY FOR DIRECT,
+INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE
+USE OF THIS SOFTWARE AND ITS DOCUMENTATION, EVEN IF FORTIFY SOFTWARE HAS
+BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMANGE.
+
+FORTIFY SOFTWARE SPECIFICALLY DISCLAIMS ANY WARRANTIES INCLUDING, BUT NOT
+LIMITED TO THE IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+
+THE SOFTWARE IS PROVIDED ON AN "AS-IS" BASIS AND FORTIFY SOFTWARE HAS NO
+OBLIGATION TO PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR
+MODIFICATIONS.
+*/
+import java.io.*;
+// 【修正】シンボリックリンクを辿らずにファイルを開くため、java.nio.file を使う
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+// 【修正】ファイル名の許可リストでの検証に正規表現を使う
+import java.util.regex.Pattern;
+import javax.servlet.*;
+import javax.servlet.http.*;
+
+public class Target99 extends HttpServlet
+{
+    // 【修正】読み出しを許す基準ディレクトリ（元のコードと同じ /tmp）
+    private static final String BASE_DIR = "/tmp";
+    // 【修正】ファイル名の許可リスト: 先頭は英数字、2 文字目以降は英数字と「. _ -」だけ、全体で 1〜128 文字。
+    //        「/」「\」を含められないので 1 階層のファイル名しか表せず、「.」「..」や先頭が「.」の名前も通らない
+    private static final Pattern SAFE_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
+
+    public void doGet(HttpServletRequest req, HttpServletResponse res)
+    	throws ServletException, IOException
+    {
+        res.setContentType("text/html");
+        ServletOutputStream out = res.getOutputStream();
+        out.println("<HTML><HEAD><TITLE>Test</TITLE></HEAD><BODY><blockquote><pre>");
+
+		String name = req.getParameter("name");
+		String msg = req.getParameter("msg");
+		if(name != null) {
+			try {
+				// 【修正】許可リストに合わない名前は、ファイルシステムに触れる前に拒否する
+				if(!SAFE_NAME.matcher(name).matches())
+					throw new IOException("invalid name");
+				// 【修正】基準ディレクトリを正規化し、正規化後のパスがその直下のファイルであることを確かめる
+				File base = new File(BASE_DIR).getCanonicalFile();
+				File f = new File(base, name);
+				if(!base.equals(f.getCanonicalFile().getParentFile()))
+					throw new IOException("outside of base directory");
+				// 【修正】シンボリックリンクは辿らず、通常のファイルだけを開く
+				Path p = f.toPath();
+				if(!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
+					throw new IOException("not a regular file");
+				// 【修正】try-with-resources でリーダーを必ず閉じる（正常時も例外時も）
+				try(BufferedReader fr = new BufferedReader(new InputStreamReader(
+						Files.newInputStream(p, LinkOption.NOFOLLOW_LINKS)))) {
+					String line;
+					while((line = fr.readLine()) != null)
+						out.println(line);
+				}
+			} catch(Exception e) {
+				// 【修正】検証で拒否した場合も、読めなかった場合と同じ固定文字列を返す（拒否の理由やファイルの有無を区別させない）
+				out.println("error reading from that name");
+			}
+		} else {
+			out.println("specify a name");
+		}
+
+        out.println("</pre></blockquote></BODY></HTML>");
+        out.close();
+    }
+}
+```
+
+---
