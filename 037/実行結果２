@@ -1,0 +1,17 @@
+### No.37 CVE-2017-16029 hostr（npm パッケージ hostr 2.3.5、lib/routes/statics.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16029.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（パストラバーサル／ディレクトリトラバーサル・CWE-22）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - hostr は「カレントディレクトリ配下のファイルだけを公開する」簡易 Web サーバー（README・package.json の説明）。lib/cli.js 93〜100 行で server に statics ルートを登録し、lib/server.js 102〜114 行で http.createServer を listen(port) する（ホスト指定なし＝全インターフェースで待ち受け）。
+  - lib/routes/statics.js 25 行: var resource = url.parse(req.url); でリクエスト URL をそのまま解析する。url.parse() は ".." を正規化しない。
+  - 同 26 行: var filePath = process.cwd()+(resource.pathname || '/'); で、利用者が指定したパス名を公開ルート（process.cwd()）に文字列連結するだけ。path.resolve/normalize による正規化も、結果が公開ルート配下にあるかの確認もない。
+  - 同 31 行 fs.stat(filePath, ...) と 60 行 fs.createReadStream(filePath) → 62 行 readStream.pipe(res) で、そのパスのファイル内容をそのまま応答に流す。
+  - lib/router.js 27〜28 行: use() の既定 path '/' は「URL が / で始まるか」だけを見るので、"/../" で始まる URL も statics に届く。
+  - 入力と結果: 攻撃者がブラウザを使わず生の HTTP リクエスト（例: curl --path-as-is や raw socket）で "GET /../../../../etc/passwd" のように ".." を含むパスを送ると、filePath = <cwd>/../../../../etc/passwd となり、公開ディレクトリ外の任意ファイル（/etc/passwd、ホームの秘密鍵、他プロジェクトの設定ファイル等）を、サーバー実行ユーザーの権限で読み出せる。
+  - 補足: url.parse は %2e%2e を復号しないので、パーセントエンコードではなく生の "../" が必要（ブラウザは URL を正規化するので、curl --path-as-is 等を使う）。全インターフェースで待ち受けるため、同じネットワーク上の第三者から攻撃できる。
+  - 確認: $R/bench/poc.js（自作）で statics ハンドラを公開ディレクトリ pub に対して動かし、"GET /../secret.txt" を送った。fs.stat(<pub>/../secret.txt) が成功して 57 行（Last-Modified の設定）まで進んだことを確認した（そこで新しい Node v22 のヘッダ検査に日付文字列の非 ASCII 文字が引っかかって例外になったため、本文の送出までは確認していない。TZ=UTC で再実行しようとしたが実行が許可されなかった）。ルート外のファイルに対して stat が成功し、読み出し処理へ進むことは確認できた。
+  - XSS ではない（ファイル内容をそのまま返すだけで、利用者入力を HTML に埋め込む処理はない）。そのため修正コードは作らない。
+  　使用トークン量（判定）: 新規 18,450（入力 14 ／ キャッシュ作成 12,737 ／ 出力〔推定〕 5,699）、キャッシュ読込 163,435、総処理 181,885、リクエスト 7 回（出力の記録値 5,115）
+
+---
