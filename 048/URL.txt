@@ -1,0 +1,3 @@
+https://github.com/skoranga/node-dns-sync/blob/b748fe77a87749d95876028eda8e759109be4c73/lib/dns-sync.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16100.json
