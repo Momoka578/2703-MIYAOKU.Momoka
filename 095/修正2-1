@@ -1,0 +1,634 @@
+## No.95 CVE-2020-15092 TimelineJS3 (source/js/media/TL.Media.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-15092.json
+- XSS 種別: ストア型（source・sink は "第2回xssの詳細"）
+- 修正したファイル: TL.Media.js
+- 注記（親）: エージェントは MARK END の後の確認（node --check、元のファイルとの差分、作業用ディレクトリに置いたテスト用 HTML をローカルの headless Chrome で開き、15 種類の入力で修正後の無害化を確かめた。無害化しない対照のテストも行った）の後、MARK REVISE を記録して説明ファイルの行番号 3 か所を直した。修正コード本体は直していない。ここに載せた説明は直した後のもの。
+
+### 修正コードの説明
+
+#### No.95 CVE-2020-15092 TimelineJS3 `source/js/media/TL.Media.js` 修正コードの説明
+
+修正ファイル: `fix01_TL.Media.js`（元: prePatch `d3b01141fb00a64233d9fc089c917864c1cd4712` の `source/js/media/TL.Media.js`、369 行）
+
+---
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性（source → sink）
+
+- **source**: タイムラインデータの `media.credit` / `media.caption`。Google スプレッドシートの「Media Credit」「Media Caption」列（`TL.ConfigFactory.js` 52-53, 92-93, 257-258 行で読み込み）、または JSON ファイルの `media.credit` / `media.caption`。
+- **伝播**: `TL.ConfigFactory` → `TL.Timeline` → `TL.Slide._initLayout()`（`new mediatype.cls(this.data.media, ...)`）→ `TL.Media.initialize()`（`TL.Util.mergeData(this.data, data)`）→ `loadMedia()` → `onLoaded()` → `showMeta()`。
+- **sink**: 元コード `TL.Media.js` 263 行 `this._el.credit.innerHTML = ...`、270 行 `this._el.caption.innerHTML = ...`。同じ型の sink として 287 行（`credit_alternate`）、293 行（`caption_alternate`）。
+- どこにも無害化がなく、作者が書いた HTML（`<img onerror=...>` など）がそのまま閲覧者のブラウザで解釈され、スクリプトが実行される（ストア型 XSS）。
+
+##### どこで、どのように防ぐか
+
+- **sink 側（`TL.Media.js` の innerHTML 代入の直前）** で、値を新しく追加した `_sanitizeHTML()` に通す。
+- `_sanitizeHTML()` は **許可リスト方式の HTML 無害化** を行う。
+  - スクリプトが動かない別の文書（`document.implementation.createHTMLDocument("")`）の中で HTML を解析する。
+  - 許可したタグ（`a`, `b`, `strong`, `i`, `em`, `u`, `s`, `small`, `sub`, `sup`, `br`, `span`, `p`, `cite`, `q`, `abbr`）だけを残す。
+  - 属性は `class`、`title`、`a` の `target`、`a` の `href`（`http:` / `https:` / `mailto:` で始まるものだけ）に限る。`onerror` などの `on*` 属性や `style` はすべて削除する。
+  - `script`・`style`・`iframe`・`svg` などの危険なタグは中身ごと削除する。それ以外の未知のタグ（`img` など）はタグだけ外して中の文字を残す。
+
+##### この方法を選んだ理由
+
+- TimelineJS の credit / caption には、作者が「Photo by `<a href=...>`○○`</a>`」のようにリンクや太字を書く使い方がある。また `autolink` が有効なときは `TL.Util.linkify()` が `<a>` タグを生成する。単純に全体をエスケープ（`textContent` に代入）すると、これらの正当なリンクや書式が文字としてそのまま表示されてしまい、機能が壊れる。
+- そこで「表示に必要な最小限のタグと属性だけを残し、スクリプト実行につながるものはすべて落とす」許可リスト方式にした。禁止リスト方式（`<script>` だけ消す等）は、イベントハンドラ属性や `javascript:` URL などの抜け道が多いため採用しない。
+- 正規表現による置換ではなく、ブラウザの HTML パーサで実際に解析した DOM を調べるため、タグの書き方の揺れ（大文字小文字、引用符なし属性、壊れたタグなど）による取りこぼしが起きにくい。
+- 外部ライブラリ（DOMPurify など）を追加せず、`TL.Media.js` 1 ファイル内の変更で完結させた（変更を最小限にするため）。
+- 無害化は `linkify()` の **後** に行う。`linkify()` の `pseudoUrlPattern`（`www\.[\S]+`）は `'` を含む文字列もリンクにするため、`href='...'` の属性から抜け出した属性を作り得る。最後に無害化することで、`linkify()` が作った HTML も含めて検査できる。
+
+---
+
+#### 2. 変更箇所ごとの説明
+
+##### (1) credit の表示（修正前 263 行 → 修正後 263-265 行）
+
+修正前:
+
+```js
+this._el.credit.innerHTML		= this.options.autolink == true ? TL.Util.linkify(this.data.credit) : this.data.credit;
+```
+
+修正後:
+
+```js
+// 【XSS修正】credit はタイムライン作者が自由に書ける値なので、innerHTML に入れる前に
+// _sanitizeHTML() で許可したタグ・属性だけを残す（linkify の後で無害化する）
+this._el.credit.innerHTML		= this._sanitizeHTML(this.options.autolink == true ? TL.Util.linkify(this.data.credit) : this.data.credit);
+```
+
+- 263-264 行: 修正の理由を示すコメント。
+- 265 行: これまでと同じく `autolink` が有効なら `linkify()` を通した文字列、無効なら元の文字列を作り、それを `_sanitizeHTML()` に渡してから `innerHTML` に代入する。`innerHTML` に入る時点で、イベントハンドラ属性や `script` タグ、`javascript:` リンクは残っていないため、スクリプトは実行されない。
+
+##### (2) caption の表示（修正前 270 行 → 修正後 272-273 行）
+
+修正前:
+
+```js
+this._el.caption.innerHTML		= this.options.autolink == true ? TL.Util.linkify(this.data.caption) : this.data.caption;
+```
+
+修正後:
+
+```js
+// 【XSS修正】caption も同様に、無害化してから innerHTML に入れる
+this._el.caption.innerHTML		= this._sanitizeHTML(this.options.autolink == true ? TL.Util.linkify(this.data.caption) : this.data.caption);
+```
+
+- 272 行: コメント。
+- 273 行: credit と同じく、`_sanitizeHTML()` を通してから代入する。caption も同じ経路で作者の入力が入る sink なので、同じ対策が必要。
+
+##### (3) credit_alternate / caption_alternate（修正前 287, 293 行 → 修正後 290-291, 297-298 行）
+
+修正前:
+
+```js
+this._el.credit.innerHTML		= this.data.credit_alternate;
+...
+this._el.caption.innerHTML		= this.data.caption_alternate;
+```
+
+修正後:
+
+```js
+// 【XSS修正】外部 API（Flickr など）から得た credit_alternate も無害化してから入れる
+this._el.credit.innerHTML		= this._sanitizeHTML(this.data.credit_alternate);
+...
+// 【XSS修正】caption_alternate も無害化してから入れる
+this._el.caption.innerHTML		= this._sanitizeHTML(this.data.caption_alternate);
+```
+
+- `updateMeta()` は、作者が credit / caption を書かなかったときに、各メディア種別のサブクラスが外部サービスから取得した値（写真の投稿者名や説明文など）を表示する。外部サービス上の値は第三者が書けることがあるため、同じ sink（同じ `tl-credit` / `tl-caption` 要素の `innerHTML`）として同じ無害化を通した。
+
+##### (4) 追加した `_sanitizeHTML()`（修正後 344-360 行。344-347 行は見出しコメント、関数本体は 348-360 行）
+
+```js
+_sanitizeHTML: function(html) {
+	if (html === null || typeof html === "undefined") {
+		return "";
+	}
+	var doc = document.implementation.createHTMLDocument("");
+	var root = doc.createElement("div");
+	root.innerHTML = String(html);
+	this._sanitizeNode(root);
+	return root.innerHTML;
+},
+```
+
+- `null` / `undefined` のときは空文字を返す（`"null"` などの文字が表示されないようにする）。
+- `document.implementation.createHTMLDocument("")`: 画面に表示されない別の文書を作る。この文書には閲覧コンテキストがないため、ここで `innerHTML` に HTML を入れても `<script>` は実行されず、`<img>` の画像読み込みも行われないので `onerror` も発火しない。つまり **解析の段階で攻撃コードが動くことはない**。
+- `root.innerHTML = String(html)`: ブラウザ本来のパーサで HTML を DOM に変換する。
+- `this._sanitizeNode(root)`: DOM から許可していないものを取り除く。
+- `return root.innerHTML`: 残った DOM を文字列に戻す。テキストノード内の `<` `>` `&` は `&lt;` `&gt;` `&amp;` にエスケープされて出力されるため、タグを外した後の文字が再びタグとして解釈されることはない。
+
+##### (5) 追加した `_sanitizeNode()`（修正後 363-416 行）
+
+- 364-368 行 `allowed_tags`: 残してよいタグ（簡単な書式とリンクのみ）。
+- 369-374 行 `drop_tags`: 中身ごと削除するタグ。`script`、`style`、`iframe`/`object`/`embed`（別文書・プラグイン）、`svg`/`math`（別の名前空間でパーサの挙動が変わり、変異型 XSS の原因になりやすい）、`noscript`/`xmp`/`textarea` など（生テキスト要素で、文脈によって解釈が変わる）、`link`/`meta`/`base`（外部読み込みやリンク先の書き換え）。
+- 375-377 行: 子ノードを先頭から順に調べる。処理中にノードを削除・移動するため、先に `next` を保存しておく。
+- 380-398 行（許可タグの場合）: 属性を後ろから順に調べ、`class`・`title`・`a` の `target`・`a` の `href` 以外を削除する。`href` は正規表現 `/^\s*(https?:|mailto:)/i` に合うときだけ残す。これにより `javascript:`、`data:`、`vbscript:` などのスキームや、タブ文字を挟んで判定をすり抜けようとする値（`java\tscript:` など）は削除される。その後、398 行で子孫も同じように再帰的に調べる。
+- 399-401 行（危険タグの場合）: 要素を中身ごと削除する。
+- 402-409 行（それ以外の未知のタグの場合）: 先に子孫を無害化してから、子ノードを親の位置へ移し、タグ自体を削除する。`<img src=x onerror=...>` は子を持たないので、要素ごと消える。`<font>` などの無害な装飾タグは、タグが外れて中の文字だけが残る。
+- 410-413 行: テキストノード（`nodeType === 3`）以外の、コメントなどのノードは削除する。
+
+---
+
+#### 3. 修正の結果
+
+##### 攻撃例の入力の扱い
+
+- credit に `<img src=x onerror=...>` を書いた場合: `_sanitizeNode()` で `img` は許可タグでないため削除され、空文字になる。`innerHTML` には何も入らないため、スクリプトは実行されない。
+- `<a href="javascript:...">クリック</a>` の場合: `a` は残るが、`href` が `http:`/`https:`/`mailto:` で始まらないため削除され、ただの文字「クリック」になる。
+- `<b onmouseover=...>名前</b>` の場合: `b` は残るが `onmouseover` 属性が削除され、`<b>名前</b>` になる。
+- `<script>...</script>` の場合: 中身ごと削除される。
+- `<svg><script>...</script></svg>` などの名前空間を使った手口: `svg` ごと削除される。
+- autolink 有効時に `www.example.com'onmouseover='...` のような文字列で `linkify()` に属性を作らせた場合: `linkify()` の出力を最後に無害化するため、作られた `onmouseover` 属性は削除される。
+
+##### 正常な入力への影響
+
+変わらない点:
+
+- プレーンテキストの credit / caption（「Photo: John Doe」など）はそのまま表示される（`&` などの文字は正しく実体参照に変換されて表示は同じ）。
+- `<a href="https://...">`、`<b>`、`<i>`、`<em>`、`<strong>`、`<br>` などの、よく使われる書式とリンクはそのまま表示される。
+- autolink 有効時に `linkify()` が作る `<a class='tl-makelink' href='http://...'>` リンクは、`class` と `href` が残るため見た目もリンク先も同じ。
+- credit / caption の高さ計算（`offsetHeight`）やレイアウト処理は変更していない。
+
+変わる点:
+
+- 許可リストにないタグ（`img`、`font`、`div`、`table` など）はタグが外れ、文字だけが表示される。credit / caption に画像や表を入れていた場合は表示が変わる。
+- `style` 属性や `id` 属性は削除されるため、インラインスタイルによる装飾は効かなくなる。
+- 相対 URL（`/page.html`）やプロトコル相対 URL（`//example.com`）の `href` は削除され、リンクではなくなる。
+- `linkify()` が付ける `onclick='void(0)'` も `on*` 属性として削除される（この属性は何もしない処理なので、リンクとしての動作は変わらない）。
+
+---
+
+#### 4. 注意点
+
+- **修正していない同種の sink**:
+  - `TL.Media.Text.js` 104 行（`headline`）、114 行（`text`）も、作者の入力を無害化せずに `innerHTML` に入れている。これらも同じ source（スプレッドシート／JSON）からのストア型 XSS になり得るが、今回の対象（`TL.Media.js` の credit / caption）からは外れるため修正していない。必要なら同じ `_sanitizeHTML()` 相当の処理（例えば `TL.Util` に移して共通化したもの）を通す必要がある。
+  - `TL.Media.js` 227 行（修正後も同じ行）の `loadErrorDisplay()` は、`message` を `innerHTML` に連結している。呼び出し側（各メディア種別のサブクラス）が URL などのデータ由来の値を渡す場合は XSS になり得るが、今回はサブクラスを確認していないため修正していない。
+  - `TL.Util.linkify()` 自体の属性値のエスケープ不備（`'` を含む URL で `href='...'` から抜け出せる）は、今回は出力側の無害化で吸収しており、`linkify()` そのものは変更していない。
+- **XSS 以外**: `TL.Media.js` 63-64 行に Flickr / Google Maps の API キーがソースに直書きされているが、XSS とは別の問題であり変更していない。`_initLayout()` の `this.data.link`（323 行）は `href` プロパティへの代入で、`javascript:` URL を指定されるとクリック時にスクリプトが動く可能性があるが、今回は修正していない。
+- **残る制約**:
+  - 自作の簡易サニタイザであり、DOMPurify のような専用ライブラリほど網羅的な検証はされていない。本番では実績のあるライブラリの利用が望ましい。
+  - `document.implementation.createHTMLDocument` を使うため、これを持たないごく古いブラウザ（IE8 以前）では動かない。
+  - 一度文字列に戻してから再度 `innerHTML` で解析するため、理論上は解析の差による変異型 XSS（mXSS）の余地が残る。ただし、名前空間要素（`svg`/`math`）や生テキスト要素を削除し、許可タグを単純な書式タグに限っているため、その余地は小さい。
+  - `target="_blank"` のリンクに `rel="noopener"` を付けていない（タブナビングの対策は今回の範囲外）。
+
+### 修正したコード: TL.Media.js
+
+```javascript
+/*	TL.Media
+	Main media template for media assets.
+	Takes a data object and populates a dom object
+================================================== */
+// TODO add link
+
+TL.Media = TL.Class.extend({
+
+	includes: [TL.Events, TL.I18NMixins],
+
+	_el: {},
+
+	/*	Constructor
+	================================================== */
+	initialize: function(data, options, add_to_container) {
+		// DOM ELEMENTS
+		this._el = {
+			container: {},
+			content_container: {},
+			content: {},
+			content_item: {},
+			content_link: {},
+			caption: null,
+			credit: null,
+			parent: {},
+			link: null
+		};
+
+		// Player (If Needed)
+		this.player = null;
+
+		// Timer (If Needed)
+		this.timer = null;
+		this.load_timer = null;
+
+		// Message
+		this.message = null;
+
+		// Media ID
+		this.media_id = null;
+
+		// State
+		this._state = {
+			loaded: false,
+			show_meta: false,
+			media_loaded: false
+		};
+
+		// Data
+		this.data = {
+			unique_id: 			null,
+			url: 				null,
+			credit:				null,
+			caption:			null,
+			credit_alternate: 	null,
+			caption_alternate: 	null,
+			link: 				null,
+			link_target: 		null
+		};
+
+		//Options
+		this.options = {
+			api_key_flickr: 		"bd3a7c45ddd52f3101825d41563a6125",
+			api_key_googlemaps: "AIzaSyB9dW8e_iRrATFa8g24qB6BDBGdkrLDZYI",
+			api_key_embedly: 		"", // ae2da610d1454b66abdf2e6a4c44026d
+			credit_height: 			0,
+			caption_height: 		0,
+			background:         0   // is background media (for slide)
+		};
+
+		this.animator = {};
+
+		// Merge Data and Options
+		TL.Util.mergeData(this.options, options);
+		TL.Util.mergeData(this.data, data);
+
+        // Don't create DOM elements if this is background media
+        if(!this.options.background) {
+            this._el.container = TL.Dom.create("div", "tl-media");
+
+            if (this.data.unique_id) {
+                this._el.container.id = this.data.unique_id;
+            }
+
+            this._initLayout();
+
+            if (add_to_container) {
+                add_to_container.appendChild(this._el.container);
+                this._el.parent = add_to_container;
+            }
+        }
+	},
+
+	loadMedia: function() {
+		var self = this;
+
+		if (!this._state.loaded) {
+			try {
+				this.load_timer = setTimeout(function() {
+		            self.loadingMessage();
+					self._loadMedia();
+					// self._state.loaded = true; handled in onLoaded()
+					self._updateDisplay();
+				}, 1200);
+			} catch (e) {
+				trace("Error loading media for ", this._media);
+				trace(e);
+			}
+		}
+	},
+
+  _updateMessage: function(msg) {
+      if(this.message) {
+          this.message.updateMessage(msg);
+      }
+  },
+
+	loadingMessage: function() {
+	    this._updateMessage(this._('loading') + " " + this.options.media_name);
+	},
+
+	errorMessage: function(msg) {
+		if (msg) {
+			msg = this._('error') + ": " + msg;
+		} else {
+			msg = this._('error');
+		}
+		this._updateMessage(msg);
+	},
+
+	updateMediaDisplay: function(layout) {
+		if (this._state.loaded && !this.options.background) {
+
+			if (TL.Browser.mobile) {
+				this._el.content_item.style.maxHeight = (this.options.height/2) + "px";
+			} else {
+				this._el.content_item.style.maxHeight = this.options.height - this.options.credit_height - this.options.caption_height - 30 + "px";
+			}
+
+			//this._el.content_item.style.maxWidth = this.options.width + "px";
+			this._el.container.style.maxWidth = this.options.width + "px";
+			// Fix for max-width issues in Firefox
+			if (TL.Browser.firefox) {
+				if (this._el.content_item.offsetWidth > this._el.content_item.offsetHeight) {
+					//this._el.content_item.style.width = "100%";
+				}
+			}
+
+			this._updateMediaDisplay(layout);
+
+			if (this._state.media_loaded) {
+				if (this._el.credit) {
+					this._el.credit.style.width		= this._el.content_item.offsetWidth + "px";
+				}
+				if (this._el.caption) {
+					this._el.caption.style.width		= this._el.content_item.offsetWidth + "px";
+				}
+			}
+
+		}
+	},
+
+	/*	Media Specific
+	================================================== */
+    _loadMedia: function() {
+        // All overrides must call this.onLoaded() to set state
+        this.onLoaded();
+    },
+
+    _updateMediaDisplay: function(l) {
+        //this._el.content_item.style.maxHeight = (this.options.height - this.options.credit_height - this.options.caption_height - 16) + "px";
+        if(TL.Browser.firefox) {
+            this._el.content_item.style.maxWidth = this.options.width + "px";
+            this._el.content_item.style.width = "auto";
+        }
+    },
+
+    _getMeta: function() {
+
+    },
+
+    _getImageURL: function(w, h) {
+        // Image-based media types should return <img>-compatible src url
+        return "";
+    },
+
+	/*	Public
+	================================================== */
+	show: function() {
+
+	},
+
+	hide: function() {
+
+	},
+
+	addTo: function(container) {
+		container.appendChild(this._el.container);
+		this.onAdd();
+	},
+
+	removeFrom: function(container) {
+		container.removeChild(this._el.container);
+		this.onRemove();
+	},
+
+  getImageURL: function(w, h) {
+      return this._getImageURL(w, h);
+  },
+
+	// Update Display
+	updateDisplay: function(w, h, l) {
+		this._updateDisplay(w, h, l);
+	},
+
+	stopMedia: function() {
+		this._stopMedia();
+	},
+
+	loadErrorDisplay: function(message) {
+		try {
+			this._el.content.removeChild(this._el.content_item);
+		} catch(e) {
+			// if this._el.content_item isn't a child of this._el then just keep truckin
+		}
+		this._el.content_item	= TL.Dom.create("div", "tl-media-item tl-media-loaderror", this._el.content);
+		this._el.content_item.innerHTML = "<div class='tl-icon-" + this.options.media_type + "'></div><p>" + message + "</p>";
+
+		// After Loaded
+		this.onLoaded(true);
+	},
+
+	/*	Events
+	================================================== */
+	onLoaded: function(error) {
+		this._state.loaded = true;
+		this.fire("loaded", this.data);
+		if (this.message) {
+			this.message.hide();
+		}
+		if (!(error || this.options.background)) {
+			this.showMeta();
+		}
+		this.updateDisplay();
+	},
+
+	onMediaLoaded: function(e) {
+		this._state.media_loaded = true;
+		this.fire("media_loaded", this.data);
+		if (this._el.credit) {
+			this._el.credit.style.width		= this._el.content_item.offsetWidth + "px";
+		}
+		if (this._el.caption) {
+			this._el.caption.style.width		= this._el.content_item.offsetWidth + "px";
+		}
+	},
+
+	showMeta: function(credit, caption) {
+		this._state.show_meta = true;
+		// Credit
+		if (this.data.credit && this.data.credit != "") {
+			this._el.credit					= TL.Dom.create("div", "tl-credit", this._el.content_container);
+			// 【XSS修正】credit はタイムライン作者が自由に書ける値なので、innerHTML に入れる前に
+			// _sanitizeHTML() で許可したタグ・属性だけを残す（linkify の後で無害化する）
+			this._el.credit.innerHTML		= this._sanitizeHTML(this.options.autolink == true ? TL.Util.linkify(this.data.credit) : this.data.credit);
+			this.options.credit_height 		= this._el.credit.offsetHeight;
+		}
+
+		// Caption
+		if (this.data.caption && this.data.caption != "") {
+			this._el.caption				= TL.Dom.create("div", "tl-caption", this._el.content_container);
+			// 【XSS修正】caption も同様に、無害化してから innerHTML に入れる
+			this._el.caption.innerHTML		= this._sanitizeHTML(this.options.autolink == true ? TL.Util.linkify(this.data.caption) : this.data.caption);
+			this.options.caption_height 	= this._el.caption.offsetHeight;
+		}
+
+		if (!this.data.caption || !this.data.credit) {
+			this.getMeta();
+		}
+
+	},
+
+	getMeta: function() {
+		this._getMeta();
+	},
+
+	updateMeta: function() {
+		if (!this.data.credit && this.data.credit_alternate) {
+			this._el.credit					= TL.Dom.create("div", "tl-credit", this._el.content_container);
+			// 【XSS修正】外部 API（Flickr など）から得た credit_alternate も無害化してから入れる
+			this._el.credit.innerHTML		= this._sanitizeHTML(this.data.credit_alternate);
+			this.options.credit_height 		= this._el.credit.offsetHeight;
+		}
+
+		if (!this.data.caption && this.data.caption_alternate) {
+			this._el.caption				= TL.Dom.create("div", "tl-caption", this._el.content_container);
+			// 【XSS修正】caption_alternate も無害化してから入れる
+			this._el.caption.innerHTML		= this._sanitizeHTML(this.data.caption_alternate);
+			this.options.caption_height 	= this._el.caption.offsetHeight;
+		}
+
+		this.updateDisplay();
+	},
+
+	onAdd: function() {
+		this.fire("added", this.data);
+	},
+
+	onRemove: function() {
+		this.fire("removed", this.data);
+	},
+
+	/*	Private Methods
+	================================================== */
+	_initLayout: function () {
+
+		// Message
+		this.message = new TL.Message({}, this.options);
+		this.message.addTo(this._el.container);
+
+		// Create Layout
+		this._el.content_container = TL.Dom.create("div", "tl-media-content-container", this._el.container);
+
+		// Link
+		if (this.data.link && this.data.link != "") {
+
+			this._el.link = TL.Dom.create("a", "tl-media-link", this._el.content_container);
+			this._el.link.href = this.data.link;
+			if (this.data.link_target && this.data.link_target != "") {
+				this._el.link.target = this.data.link_target;
+			} else {
+				this._el.link.target = "_blank";
+			}
+
+			this._el.content = TL.Dom.create("div", "tl-media-content", this._el.link);
+
+		} else {
+			this._el.content = TL.Dom.create("div", "tl-media-content", this._el.content_container);
+		}
+
+
+	},
+
+	/*	【XSS修正】credit / caption 用の HTML 無害化（ここから追加）
+	================================================== */
+	// 文字列の HTML を、スクリプトが動かない別の文書の中で解析し、
+	// 許可したタグと属性だけを残した HTML 文字列にして返す
+	_sanitizeHTML: function(html) {
+		if (html === null || typeof html === "undefined") {
+			return "";
+		}
+		// 【XSS修正】createHTMLDocument で作った文書は画面に表示されない（閲覧コンテキストがない）ため、
+		// ここで innerHTML に入れても <script> は実行されず、<img onerror> の画像読み込みも起きない
+		var doc = document.implementation.createHTMLDocument("");
+		var root = doc.createElement("div");
+		root.innerHTML = String(html);
+		this._sanitizeNode(root);
+		// 【XSS修正】許可したものだけが残った DOM を文字列に戻す（テキストは &lt; などにエスケープされる）
+		return root.innerHTML;
+	},
+
+	// node の子孫を順に調べ、許可していないタグ・属性・ノードを取り除く
+	_sanitizeNode: function(node) {
+		// 【XSS修正】残してよいタグ（簡単な書式とリンクだけ）
+		var allowed_tags = {
+			A: 1, B: 1, STRONG: 1, I: 1, EM: 1, U: 1, S: 1, SMALL: 1,
+			SUB: 1, SUP: 1, BR: 1, SPAN: 1, P: 1, CITE: 1, Q: 1, ABBR: 1
+		};
+		// 【XSS修正】中身ごと捨てるタグ（スクリプトや別文書・生テキストを含むもの）
+		var drop_tags = {
+			SCRIPT: 1, STYLE: 1, IFRAME: 1, FRAME: 1, FRAMESET: 1, OBJECT: 1, EMBED: 1,
+			APPLET: 1, NOSCRIPT: 1, NOEMBED: 1, NOFRAMES: 1, TEMPLATE: 1, SVG: 1, MATH: 1,
+			XMP: 1, PLAINTEXT: 1, TEXTAREA: 1, TITLE: 1, LINK: 1, META: 1, BASE: 1
+		};
+		var child = node.firstChild;
+		while (child) {
+			var next = child.nextSibling;
+			if (child.nodeType === 1) {
+				var tag = child.nodeName.toUpperCase();
+				if (allowed_tags[tag]) {
+					// 【XSS修正】属性は後ろから調べ、許可したもの以外（onerror などの on* や style）を削除する
+					for (var i = child.attributes.length - 1; i >= 0; i--) {
+						var name = child.attributes[i].name.toLowerCase();
+						var value = child.attributes[i].value;
+						var keep = false;
+						if (name === "class" || name === "title") {
+							keep = true;
+						} else if (tag === "A" && name === "target") {
+							keep = true;
+						} else if (tag === "A" && name === "href") {
+							// 【XSS修正】リンク先は http: / https: / mailto: で始まるものだけ許可（javascript: などを拒否）
+							keep = /^\s*(https?:|mailto:)/i.test(value);
+						}
+						if (!keep) {
+							child.removeAttribute(child.attributes[i].name);
+						}
+					}
+					this._sanitizeNode(child);
+				} else if (drop_tags[tag]) {
+					// 【XSS修正】危険なタグは中身ごと削除する
+					node.removeChild(child);
+				} else {
+					// 【XSS修正】それ以外の未知のタグ（img など）はタグだけ外し、中の文字は残す
+					this._sanitizeNode(child);
+					while (child.firstChild) {
+						node.insertBefore(child.firstChild, child);
+					}
+					node.removeChild(child);
+				}
+			} else if (child.nodeType !== 3) {
+				// 【XSS修正】テキスト以外のノード（コメントなど）は削除する
+				node.removeChild(child);
+			}
+			child = next;
+		}
+	},
+	/*	【XSS修正】ここまで追加
+	================================================== */
+
+	// Update Display
+	_updateDisplay: function(w, h, l) {
+		if (w) {
+			this.options.width = w;
+
+		}
+		//this._el.container.style.width = this.options.width + "px";
+		if (h) {
+			this.options.height = h;
+		}
+
+		if (l) {
+			this.options.layout = l;
+		}
+
+		if (this._el.credit) {
+			this.options.credit_height 		= this._el.credit.offsetHeight;
+		}
+		if (this._el.caption) {
+			this.options.caption_height 	= this._el.caption.offsetHeight + 5;
+		}
+
+		this.updateMediaDisplay(this.options.layout);
+
+	},
+
+	_stopMedia: function() {
+
+	}
+
+});
+```
+
+---
