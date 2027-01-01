@@ -1,0 +1,254 @@
+#### No.66（SARD 501367）修正コードの説明
+
+対象: `dspace-jspui/src/main/webapp/mydspace/subscriptions.jsp`
+修正ファイル: `fix01_subscriptions.jsp`（ライセンスヘッダの 9 行を省略したため、修正後ファイルの行番号は元より 9 行ずれる）
+
+---
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性（source → sink）
+- **source**: `EditCommunitiesServlet.java` 543行目 `request.getParameter("name")`（コミュニティ名）。680行目のコレクション名も同じ。
+  - コミュニティ管理者やコレクション管理者が `/tools/edit-communities` から入力し、エスケープされないまま DB に保存される。
+- **伝播**: 保存された名前 → `SubscribeServlet.showSubscriptions()` が購読一覧を request 属性 `subscriptions` に設定 → `subscriptions.jsp` が受け取る → `CollectionDropDown.collectionPath()` が「親コミュニティ名 > … > コレクション名」の文字列を作る（エスケープはしない）。
+- **sink**: `subscriptions.jsp` 117行目 `<%= CollectionDropDown.collectionPath(context, subscriptions.get(i).getCollection(),0) %>`。`<a>` 要素の中に HTML テキストとして、エスケープせずに出力している。
+
+##### どこで、どう防ぐか
+- **sink 側（subscriptions.jsp 117行目）** で、出力の直前に `org.dspace.core.Utils.addEntities()` を使って HTML エスケープする。
+
+##### この方法を選んだ理由
+- DSpace は、メタデータ（名前など）を生の文字列で保存し、**出力するときにエスケープする**設計である。
+  - 例: 同じファイルの 79行目（購読できるコレクションのドロップダウン）や、`edit-community.jsp` の 147〜168行目は、どれも `Utils.addEntities()` を使っている。
+  - 問題は 117行目だけエスケープが抜けていることである。そこを同じ方法でそろえるのが最小で確実な修正になる。
+- 入力側（`EditCommunitiesServlet`）で名前を書き換える方法はとらない。理由は次の 2 つ。
+  - 正当な名前（例: `R&D` や `<` を含む名前）が DB 上で変わってしまう。
+  - OAI-PMH・REST・XMLUI など、HTML 以外の出力にも影響が出る。
+- `CollectionDropDown.collectionPath()` 自体にエスケープを入れる方法もとらない。
+  - このメソッドは 79行目などで呼び出し側がすでにエスケープしているので、二重エスケープ（`&amp;lt;` のように表示される）が起きる。
+  - HTML 以外の用途で呼ぶ箇所にも影響する。
+- `Utils` はこの JSP ですでに import 済み（元の 35行目）なので、import を追加する必要もない。
+
+---
+
+#### 2. 変更箇所ごとの説明
+
+##### 変更箇所: `subscriptions.jsp` 元の 117行目（修正後ファイルでは 108〜110行目）
+
+修正前（元の 116〜118行目）:
+```jsp
+                      <a href="<%= request.getContextPath() %>/handle/<%= subscriptions.get(i).getCollection().getHandle() %>">
+                          <%= CollectionDropDown.collectionPath(context, subscriptions.get(i).getCollection(),0) %>
+                      </a>
+```
+
+修正後:
+```jsp
+                      <a href="<%= request.getContextPath() %>/handle/<%= subscriptions.get(i).getCollection().getHandle() %>">
+                          <%-- 【XSS 修正】コミュニティ名・コレクション名をつないだパス文字列を、出力前に Utils.addEntities で HTML エスケープする。
+                               （修正前はエスケープせずにそのまま出力しており、名前に入れた HTML/スクリプトが実行されていた。上の購読可能コレクションのドロップダウン（元ファイル79行目、このファイル70行目）と同じ処理にそろえた） --%>
+                          <%= Utils.addEntities(CollectionDropDown.collectionPath(context, subscriptions.get(i).getCollection(),0)) %>
+                      </a>
+```
+
+各行の説明:
+- **追加した 2 行（`<%-- ... --%>`）**: JSP コメント。修正の理由を書いた。JSP コメントはサーバ側で取り除かれるので、HTML には出力されない。
+- **変更した 1 行**: `CollectionDropDown.collectionPath(...)` の戻り値を `Utils.addEntities(...)` で囲んだ。
+  - `Utils.addEntities()` は DSpace 6.2 では `com.coverity.security.Escape.html()` を呼ぶ。
+  - HTML の特殊文字 `<` `>` `&` `"` `'` を、それぞれ文字参照（`&lt;` `&gt;` `&amp;` `&quot;` `&#39;` など）に置き換える。
+
+XSS が防げる理由:
+- 名前に `<` が入っていても `&lt;` として出力される。そのため、ブラウザはタグの始まりと解釈しない。
+- `<script>` 要素や、イベントハンドラ属性付きの要素（`<img onerror=...>` など）が作られない。
+- 出力先は `<a>` 要素の中のテキスト（HTML 本文）なので、HTML エスケープで十分である。JavaScript 文字列や URL 属性の中ではないため、別の種類のエスケープはいらない。
+
+##### 変更していない箇所（確認のみ）
+- 元の 116行目 `href` の `getHandle()`: ハンドルはシステムが採番する値（`123456789/5` のような形式）で、利用者が自由に入力するものではない。そのため変更していない。
+- 元の 78行目・122行目の `getID()`: UUID なので変更していない。
+- `edit-community.jsp`、`SubscribeServlet.java`、`CollectionDropDown.java`、`EditCommunitiesServlet.java` は変更していない（修正は sink の 1 箇所だけで足りる）。
+
+---
+
+#### 3. 修正の結果
+
+##### 攻撃例の入力の扱い
+- コミュニティ管理者が、コミュニティ名やコレクション名にスクリプトを含む HTML（`<script>` 要素や `onerror` 付きの `<img>` 要素など）を入れて保存したとする。
+- 修正後、購読者が「マイDSpace → 購読」ページを開くと、その名前は `&lt;script&gt;…` のように文字参照に変換されて出力される。
+- ブラウザには、入力した文字列が**そのまま文字として表示される**だけで、スクリプトは実行されない。
+
+##### 正常な入力への影響
+- **変わらない点**:
+  - 普通の名前（英数字・日本語など）は、そのまま同じように表示される。
+  - リンク先（`href`）、購読解除ボタン、ドロップダウンの動作も変わらない。
+  - DB に保存されている名前も変わらない。
+- **変わる点**:
+  - `&` `<` `>` `"` `'` を含む名前（例: `R&D Community`）は、HTML ソース上では `R&amp;D Community` になる。ただし、ブラウザでの表示は `R&D Community` のままで、見た目は変わらない。
+  - 修正前に `<b>` などの HTML タグを名前に入れて装飾していた場合、その装飾は効かなくなり、タグが文字として表示される。これは、79行目のドロップダウンや他のページと同じ表示である。
+
+---
+
+#### 4. 注意点
+
+- **修正範囲**: 今回のテストケースで見つかった sink（`subscriptions.jsp` 元の 117行目）だけを直した。
+  - DSpace JSPUI の他の JSP で `collectionPath()` やコミュニティ名・コレクション名をエスケープせずに出力している箇所があれば、同じ方法で直す必要がある。今回の zip に含まれない JSP は確認していない。
+- **入力側の検証はしていない**:
+  - `EditCommunitiesServlet` は、名前などのメタデータを検証せずに保存する。
+  - これは出力時にエスケープする設計の前提なので、変更していない。
+- **XSS 以外の点**:
+  - 次の 2 点は今回の XSS とは関係ないので、修正していない。
+    - `EditCommunitiesServlet` 547・554・561行目は、`intro.equals("")` などのパラメータを null 確認せずに使っている（パラメータがないと NullPointerException になる、堅牢性の問題）。
+    - `subscriptions.jsp` の購読解除フォームには CSRF トークンがない。
+- **二重エスケープに注意**:
+  - 将来 `CollectionDropDown.collectionPath()` の中でエスケープするように変える場合は、この JSP の `Utils.addEntities()` を外す必要がある。外さないと二重エスケープになる。
+
+### 修正したコード: subscriptions.jsp
+
+```jsp
+<%--
+  - Show a user's subscriptions and allow them to be modified
+  -
+  - Attributes:
+  -   avail          - List<Collection> - collections available to this user for subscription.
+  -   subscriptions  - List<Subscription> - collections user is subscribed to.
+  -   updated        - Boolean - if true, subscriptions have just been updated.
+  --%>
+
+<%@ page contentType="text/html;charset=UTF-8" %>
+
+<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt"
+           prefix="fmt" %>
+
+<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
+
+<%@ page import="javax.servlet.jsp.jstl.fmt.LocaleSupport" %>
+
+<%@ page import="org.dspace.content.Community" %>
+<%@ page import="org.dspace.content.Collection" %>
+<%@ page import="org.dspace.app.util.CollectionDropDown" %>
+<%@ page import="org.dspace.eperson.Subscription" %>
+<%@ page import="java.util.List" %>
+<%@ page import="org.dspace.app.webui.util.UIUtil" %>
+<%@ page import="org.dspace.core.Context" %>
+<%@ page import="org.dspace.core.Utils" %>
+
+<%
+    List<Collection> availableSubscriptions =
+        (List<Collection>) request.getAttribute("availableSubscriptions");
+    List<Subscription> subscriptions =
+        (List<Subscription>) request.getAttribute("subscriptions");
+    boolean updated =
+        ((Boolean) request.getAttribute("updated")).booleanValue();
+    Context context = UIUtil.obtainContext(request);
+%>
+
+<dspace:layout style="submission" locbar="link"
+               parentlink="/mydspace"
+               parenttitlekey="jsp.mydspace"
+               titlekey="jsp.mydspace.subscriptions.title">
+
+    <%-- <h1>Your Subscriptions</h1> --%>
+    <h1>
+        <fmt:message key="jsp.mydspace.subscriptions.title"/>
+        <dspace:popup page='<%= LocaleSupport.getLocalizedMessage(pageContext, "help.index") +"#subscribe" %>'>
+            <fmt:message key="jsp.help"/>
+        </dspace:popup>
+    </h1>
+<%
+    if (updated)
+    {
+%>
+	<p><strong><fmt:message key="jsp.mydspace.subscriptions.info1"/></strong></p>
+	<p><fmt:message key="jsp.mydspace.subscriptions.info2"/></p>
+<%
+    }
+%>
+    <form class="form-group" action="<%= request.getContextPath() %>/subscribe" method="post">
+        <div class="col-md-6">
+            <select id="available-subscriptions" class="form-control" name="collection">
+                <option value="-1">
+                    <fmt:message key="jsp.mydspace.subscriptions.select_collection" />
+                </option>
+<%
+for (int i = 0; i < availableSubscriptions.size(); i++)
+{
+%>
+                <option value="<%= availableSubscriptions.get(i).getID() %>">
+                    <%= Utils.addEntities(CollectionDropDown.collectionPath(context, availableSubscriptions.get(i), 0)) %>
+                </option>
+<%
+}
+%>
+            </select>
+        </div>
+        <input class="btn btn-success"
+               type="submit"
+               name="submit_subscribe"
+               value="<fmt:message key="jsp.collection-home.subscribe"/>" />
+        <input class="btn btn-danger"
+               type="submit"
+               name="submit_clear"
+               value="<fmt:message key="jsp.mydspace.subscriptions.remove.button"/>" />
+	</form>
+
+<%
+    if (subscriptions.size() > 0)
+    {
+%>
+	<p><fmt:message key="jsp.mydspace.subscriptions.info3"/></p>
+
+        <table class="table" summary="Table displaying your subscriptions">
+<%
+        String row = "odd";
+
+        for (int i = 0; i < subscriptions.size(); i++)
+        {
+%>
+            <tr>
+                <%--
+                  -  HACK: form shouldn't open here, but IE adds a carraige
+                  -  return where </form> is placed, breaking our nice layout.
+                  --%>
+
+                 <td class="<%= row %>RowOddCol">
+                      <a href="<%= request.getContextPath() %>/handle/<%= subscriptions.get(i).getCollection().getHandle() %>">
+                          <%-- 【XSS 修正】コミュニティ名・コレクション名をつないだパス文字列を、出力前に Utils.addEntities で HTML エスケープする。
+                               （修正前はエスケープせずにそのまま出力しており、名前に入れた HTML/スクリプトが実行されていた。上の購読可能コレクションのドロップダウン（元ファイル79行目、このファイル70行目）と同じ処理にそろえた） --%>
+                          <%= Utils.addEntities(CollectionDropDown.collectionPath(context, subscriptions.get(i).getCollection(),0)) %>
+                      </a>
+                 </td>
+                 <td class="<%= row %>RowEvenCol">
+                    <form method="post" action="">
+                        <input type="hidden" name="collection" value="<%= subscriptions.get(i).getCollection().getID() %>" />
+                        <input class="btn btn-warning"
+                               type="submit"
+                               name="submit_unsubscribe"
+                               value="<fmt:message key="jsp.mydspace.subscriptions.unsub.button"/>" />
+                    </form>
+                 </td>
+            </tr>
+<%
+            row = (row.equals("even") ? "odd" : "even" );
+        }
+%>
+        </table>
+
+    <br/>
+
+<%
+    }
+    else
+    {
+%>
+	<p><fmt:message key="jsp.mydspace.subscriptions.info4"/></p>
+<%
+    }
+%>
+    <p align="center">
+        <a href="<%= request.getContextPath() %>/mydspace">
+            <fmt:message key="jsp.mydspace.general.goto-mydspace"/>
+        </a>
+    </p>
+
+</dspace:layout>
+```
+
+---
