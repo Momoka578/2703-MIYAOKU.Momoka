@@ -1,0 +1,425 @@
+## No.60 CVE-2018-16460 ps (npm パッケージ ps 0.0.2, lib/index.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-16460.json
+- 判定（第2回）: 脆弱性あり（OS コマンドインジェクション・CWE-78 / 引数インジェクション CWE-88）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある OS コマンドインジェクション（CWE-78）と引数インジェクション（CWE-88）。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 54,619（入力 12 ／ キャッシュ作成 29,399 ／ 出力〔推定〕 25,208）、キャッシュ読込 160,796、総処理 215,415、リクエスト 6 回（出力の記録値 24,707）
+  - うちコード（取得・読解を含む）: 新規 17,077（入力 6 ／ キャッシュ作成 2,934 ／ 出力〔推定〕 14,137）、キャッシュ読込 62,396、総処理 79,473、リクエスト 3 回（出力の記録値 13,754）
+  - うち説明: 新規 37,542（入力 6 ／ キャッシュ作成 26,465 ／ 出力〔推定〕 11,071）、キャッシュ読込 98,400、総処理 135,942、リクエスト 3 回（出力の記録値 10,953）
+- 注記（親）: MARK END（16:07）の後の確認の途中で、API の使用量の上限（5 時間）でエージェントが止まった。修正の区間は止まる前に終わっていたので、この実行の結果を使った（No.31 と同じ扱い）。No.31 と違い、上限の解除（20:30）の後はセッションが変わっていて同じエージェントを再開できなかったため、MARK END の後の確認は途中まで（構文確認と、通常の入力 9 通りで元と同じ結果になること、攻撃の入力で ps が実行されずコマンドも実行されないことまで）で、最終報告はない。記録の model に <synthetic> とあるのは、上限のエラーのときに Claude Code が記録した行で、モデルの切り替えではない（修正の区間はすべて claude-opus-5-5）。
+
+### 修正コードの説明
+
+#### No.60 CVE-2018-16460 ps（npm パッケージ ps 0.0.2, lib/index.js）の修正の説明
+
+修正ファイル: `fix01_index.js`（元のファイル: `lib/index.js`、コミット facfbce）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性
+- **OS コマンドインジェクション（CWE-78）**: 元の 8 行目 `cp.exec('ps ' + args, ...)` が、呼び出し元から来た値（`lookup` の `query.pid` / `query.ppid` / `query.format`、エクスポート関数の `args`）を文字列連結して `/bin/sh -c` に渡していた。`;`、`$(...)`、バッククォート、`|`、`&&` などで任意のコマンドが実行できた。
+- **引数インジェクション（CWE-88）**: シェルのメタ文字を使わなくても、空白で区切るだけで ps に任意のオプション（例: `-e`、`-A`、`e`（環境変数の表示）など）を追加できた。
+
+##### どこで、どう防ぐか（二重の対策）
+1. **シェルを使わない（根本対策）**: `cp.exec`（シェル経由）をやめて `cp.execFile('ps', 引数の配列, ...)` にした。シェルが起動しないので、引数の中に `;` や `$(...)` があっても、ただの文字として ps に渡るだけになる。コマンドインジェクション（CWE-78）はこれで成立しなくなる。
+   - あわせて、エクスポート関数は「配列」だけ受け付けるようにした。配列の 1 要素が ps の引数 1 つになる。文字列を受け付けると、呼び出し側が利用者の入力を連結しがちで、空白区切りでオプションが増える（CWE-88）ため、文字列は拒否する。
+2. **`lookup` の入力を許可リストで検証する（CWE-88 対策）**: シェルを使わなくても、値がそのまま ps の引数になるとオプションを足される余地がある。そこで、`lookup` が組み立てる引数の材料をすべて検証する。
+   - `pid` / `ppid`: 0 以上の整数（数値、または数字だけの文字列）、その配列、カンマ区切りの文字列（`'123,234'`）だけ受け付ける。結果は「数字をカンマでつないだ文字列」になり、`-` で始まることも空白を含むこともない。
+   - `format` の各列名: `/^%?[A-Za-z0-9_]+$/`（英数字と `_`、先頭の `%` だけ）に合うものだけ受け付ける。`-`、`=`、`,`、空白、シェルのメタ文字を含むものや空の列名は拒否する。
+   - 検証に通らなければ ps を実行せず、エラーをコールバックに返す。
+
+##### この方法を選んだ理由
+- シェルのエスケープ（クォート処理）で防ぐ方法は、シェルごとの規則に依存して漏れが起きやすい。`execFile` で引数を配列で渡せば、シェルの解釈そのものがなくなるので、確実で単純。
+- ただし `execFile` だけでは CWE-88（オプションの追加）は防げない。pid は数字、列名は決まった文字種しかありえないので、「危ない文字を除く」のではなく「正しい形だけ通す」許可リストにした。
+- エラーを `throw` ではなくコールバックで返すのは、元のコードが ps の失敗をコールバックで返している（呼び出し側はコールバックでエラーを処理している）ため。`process.nextTick` で非同期にして、ps 実行時と同じく「コールバックは必ず後で呼ばれる」性質を保った。
+- 使う機能は ES5 と `process.nextTick` だけなので、古い Node.js でも動く（元のコードの書き方に合わせた）。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は「元」が `lib/index.js`、「修正後」が `fix01_index.js`。
+
+##### (1) エクスポート関数: 配列だけ受け付け、execFile で起動する（元 4〜8 行目 → 修正後 4〜18 行目）
+
+修正前:
+```js
+module.exports = exports = function(args, callback) {
+	if (Array.isArray(args)) {
+		args = args.join(' ');
+	}
+	cp.exec('ps ' + args, function(err, stdout, stderr) {
+```
+
+修正後:
+```js
+module.exports = exports = function(args, callback) {
+	if (! Array.isArray(args)) {
+		return failLater(callback, 'arguments must be given as an array');
+	}
+	for (var i = 0; i < args.length; i++) {
+		if ((typeof args[i] !== 'string' && typeof args[i] !== 'number') || String(args[i]).indexOf('\0') !== -1) {
+			return failLater(callback, 'each argument must be a string or a number');
+		}
+	}
+	cp.execFile('ps', args.map(String), function(err, stdout, stderr) {
+```
+
+- 8〜10 行目: `args` が配列でなければ（文字列など）、ps を実行せずにエラーを返す。元の 5〜7 行目の「配列を空白で結合して 1 つの文字列にする」処理は削除した。結合すると要素の区切りが失われ、シェル（またはその後の空白分割）で別の引数に分かれてしまうため。
+- 12〜16 行目: 各要素が文字列か数値であることを確かめる。オブジェクトなどは `toString` の結果が予測できないので拒否する。NUL 文字（`\0`）を含む引数は、新しい Node.js の `execFile` が同期的に例外を投げるので、先に拒否してコールバックでエラーを返す。
+- 18 行目: `cp.execFile('ps', args.map(String), ...)` で、ps を直接起動する。`/bin/sh -c` を経由しないので、`;`、`|`、`&&`、`$(...)`、バッククォート、リダイレクトなどはシェルに解釈されず、そのままの文字として ps に渡る。これで CWE-78 が防げる。`map(String)` で数値も文字列にそろえる。
+- 19〜24 行目（コールバックの中身）は変更していない。`execFile` のコールバックの引数（err, stdout, stderr）は `exec` と同じ形。
+
+##### (2) `lookup` の pid 検索（元 22〜29 行目 → 修正後 32〜48 行目）
+
+修正前:
+```js
+	if (query.pid) {
+		format = parseFormat(format || 'comm pid');
+
+		var pid = Array.isArray(pid)
+			? pid.join(',')
+			: query.pid;
+
+		return exports([ '-p', pid, '-o', format ], function(err, output) {
+```
+
+修正後:
+```js
+	if (query.pid) {
+		var columns = parseColumns(format || 'comm pid');
+		if (! columns) {
+			return failLater(callback, 'invalid `format` option');
+		}
+		format = parseFormat(columns);
+
+		var pid = normalizePidList(query.pid);
+		if (pid === null) {
+			return failLater(callback, 'invalid `pid` option');
+		}
+
+		return exports([ '-p', pid ].concat(format), function(err, output) {
+```
+
+- 34〜37 行目: `format`（省略時は `'comm pid'`）を `parseColumns` で検証し、列名の配列にする。不正な列名があれば ps を実行せずにエラーを返す。
+- 38 行目: 検証済みの列名から、`parseFormat` で `[ '-o', 'comm=', '-o', 'pid=' ]` のような引数の配列を作る。
+- 42〜45 行目: `normalizePidList(query.pid)` で pid を検証し、`'123'` や `'123,234,345'` の形にする。不正なら `null` が返るので、ps を実行せずにエラーを返す。元の 25 行目 `Array.isArray(pid)` は未初期化の `pid`（常に undefined）を見ていて常に false になる誤りだったが、`normalizePidList` が `query.pid` 自体を判定するので、この誤りも直る。
+- 48 行目: `[ '-p', pid ].concat(format)` で、`[ '-p', '123', '-o', 'comm=', '-o', 'pid=' ]` という配列を作り、そのまま (1) のエクスポート関数に渡す。配列の 1 要素が ps の引数 1 つになるので、pid の値が別の引数に分かれることはない。元のコードは `format` が `'comm= -o pid='` という 1 つの文字列で、空白で分かれることに頼っていたが、それをやめた。
+- 49〜56 行目（コールバックの中身）は変更していない。
+
+##### (3) `lookup` の ppid 検索（元 41〜44 行目、54〜58 行目 → 修正後 60〜67 行目、77〜84 行目）
+
+修正前:
+```js
+		format = format || 'comm pid ppid';
+		columns = format.split(' ');
+		format = parseFormat(format);
+		...
+		var ppid = Array.isArray(query.ppid)
+			? query.ppid.join(',')
+			: query.ppid;
+
+		return exports([ '-p', ppid, '-o', format ], function(err, output) {
+```
+
+修正後:
+```js
+		format = format || 'comm pid ppid';
+		var columns = parseColumns(format);
+		if (! columns) {
+			return failLater(callback, 'invalid `format` option');
+		}
+		format = parseFormat(columns);
+		...
+		var ppid = normalizePidList(query.ppid);
+		if (ppid === null) {
+			return failLater(callback, 'invalid `ppid` option');
+		}
+
+		return exports([ '-p', ppid ].concat(format), function(err, output) {
+```
+
+- 63〜66 行目: 列名を `parseColumns` で検証する（pid のときと同じ）。元の 43 行目 `columns = format.split(' ')` は `var` がなくグローバル変数 `columns` に代入していた。`var` を付けて関数内の変数にした。グローバルのままだと、ppid 検索を同時に 2 つ走らせたとき、後の呼び出しが `columns` を上書きし、先の呼び出しのコールバック（90 行目 `columns.indexOf('ppid')`）が別の列の並びを見てしまう。
+- 67 行目: 引数の配列を作る（pid のときと同じ）。
+- 78〜81 行目: `normalizePidList(query.ppid)` で ppid を検証する。不正なら ps を実行せずにエラーを返す。
+- 84 行目: 引数を配列のまま渡す（pid のときと同じ）。
+- 69〜75 行目（parse の確認）と、85〜106 行目（結果の絞り込み）は変更していない。絞り込みは `query.ppid` を使うが、78 行目で検証済みなので、ここに来るのは正しい形の値だけ。
+
+##### (4) `parseColumns` の追加（修正後 125〜141 行目）
+
+- 129〜131 行目: 文字列なら `' '` で分割する（元の `parseFormat` / 43 行目と同じ分割方法）。配列ならそのまま使う。
+- 132〜134 行目: 配列でない値（数値やオブジェクトなど）や空の配列は拒否する。
+- 135〜139 行目: 各列名が文字列で、`/^%?[A-Za-z0-9_]+$/` に合うことを確かめる。ps の列名（`pid`、`ppid`、`comm`、`args`、`etime`、`%cpu`、`%mem` など）はこの形なので、正しい列名は通る。`-` で始まるもの（オプション）、`=`（見出しの指定）、`,`（列の追加）、空白、`$`、`;`、`` ` ``、`(` などは通らない。連続した空白や末尾の空白で生じる空の列名も通らない。
+- 140 行目: 検証済みの列名の配列を返す。
+
+##### (5) `parseFormat` の変更（元 99〜107 行目 → 修正後 143〜151 行目）
+
+修正前:
+```js
+function parseFormat(format) {
+	if (typeof format === 'string') {
+		format = format.split(' ');
+	}
+	format = format.map(function(item) {
+		return item + '=';
+	});
+	return format.join(' -o ');
+}
+```
+
+修正後:
+```js
+function parseFormat(columns) {
+	var args = [ ];
+	columns.forEach(function(item) {
+		args.push('-o', item + '=');
+	});
+	return args;
+}
+```
+
+- 元は `'comm= -o pid='` という文字列を返し、シェルの空白分割で複数の引数になることに頼っていた。修正後は `[ '-o', 'comm=', '-o', 'pid=' ]` という配列を返す。列名の後ろに `=` を付けて見出し行を消す点は元と同じ。
+- 文字列の分割は `parseColumns` に移した。`parseFormat` は検証済みの列名だけを受け取る。
+
+##### (6) `normalizePidList` の追加（修正後 153〜174 行目）
+
+- 158〜164 行目: 配列ならそのまま、文字列ならカンマで分割（元の 68 行目の絞り込みと同じ解釈）、それ以外（数値など）は 1 要素の配列にする。
+- 165〜167 行目: 空の配列は拒否する。
+- 168〜172 行目: 各要素が数値か文字列で、`String()` にした結果が数字だけ（`/^[0-9]+$/`）であることを確かめる。`String()` の結果で見るので、負の数（`-1`）、小数（`1.5`）、`NaN`、`Infinity`、指数表記になる大きな数（`1e+21`）も拒否される。オブジェクトは型の確認で拒否される。
+- 173 行目: 要素を文字列にしてカンマでつなぐ。結果は数字とカンマだけの文字列なので、`-` で始まらず、空白も含まない。ps の `-p` の値としてだけ解釈される。
+
+##### (7) `failLater` の追加（修正後 176〜182 行目）
+
+- 検証エラーを `Error('ps: ...')` にして、`process.nextTick` で非同期にコールバックに渡す。元のコードではコールバックは常に ps の終了後（非同期）に呼ばれていたので、その性質を保つ。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃の扱い
+
+| 入力例 | 元のコード | 修正後 |
+|---|---|---|
+| `ps.lookup({ pid: '1; <任意のコマンド>' }, cb)` | `ps -p 1; <任意のコマンド> -o comm= -o pid=` がシェルで実行され、任意のコマンドが動く | `normalizePidList` で `'1; <任意のコマンド>'` が数字だけでないため拒否。ps は実行されず、`cb(Error('ps: invalid \`pid\` option'))` が呼ばれる |
+| `pid` に `$(...)`、バッククォート、`\|`、`&&` を含む値 | コマンド置換やパイプが効く | 同じく pid の検証で拒否 |
+| `ps.lookup({ ppid: '1 && <任意のコマンド>' }, cb)` | 任意のコマンドが動く | ppid の検証で拒否（`invalid \`ppid\` option`） |
+| `format: 'comm $(<任意のコマンド>)'` | `$(<任意のコマンド>)=` がコマンド置換される | `parseColumns` で `'$(<任意のコマンド>)'` が許可リストに合わないため拒否（`invalid \`format\` option`） |
+| 引数インジェクション（例: `pid: '1 -A'`、`pid: '-e'`、`format: 'pid -e'`） | 空白区切りで ps のオプションが増え、全プロセスなどが表示される | pid は数字とカンマだけ、列名は英数字と `_`（先頭の `%`）だけに制限されるので、`-` で始まるオプションは追加できない。`format: 'pid e'` のように列名の形をした値は、`-o` の直後の値（`e=`）として ps に渡るだけで、オプションにはならない（ps は不明な列名としてエラーを返す） |
+| `ps('aux; <任意のコマンド>', cb)`（エクスポート関数に文字列） | 任意のコマンドが動く | 文字列は拒否（`arguments must be given as an array`） |
+| `ps([ 'aux; <任意のコマンド>' ], cb)`（配列の要素にメタ文字） | 結合されてシェルで実行される | `execFile` でシェルを使わないので、`'aux; <任意のコマンド>'` が 1 つの引数として ps に渡るだけ。ps が不正な引数としてエラーを返す。コマンドは実行されない |
+
+仮に検証をすり抜ける値があっても、`execFile` によってシェルを使わないので、コマンドインジェクション（CWE-78）は成立しない。
+
+##### 正常な入力での動作
+
+変わらない点:
+- `ps.lookup({ pid: 12345 }, cb)` は、元と同じ `ps -p 12345 -o comm= -o pid=` の引数で ps を起動する。出力の扱い（trim、空なら false、`parse` で 2 次元配列）も同じ。
+- readme の例 `{ pid: [123, 234, 345], format: 'pid comm', parse: true }` は、`ps -p 123,234,345 -o pid= -o comm=` で起動され、結果も同じ。
+- pid / ppid に数値、数字の文字列、カンマ区切りの文字列、それらの配列を渡す使い方はそのまま動く。
+- ppid 検索の既定の列（`comm pid ppid`）、`parse` を自動で true にする動作、`parse: false` で例外を投げる動作、結果の絞り込みは同じ。
+- ps の実行エラー（ps の終了コードが 0 以外、stderr への出力）は、元と同じく `callback(stderr || err)` で返す。
+
+変わる点:
+- エクスポート関数（`require('ps')(args, cb)`）は、文字列の `args` を受け付けなくなった（エラーを返す）。配列で渡す必要がある。また、配列の要素は空白で分割されなくなり、1 要素が 1 引数になる（例: `[ 'aux' ]` は動くが、`[ '-p 1' ]` は `-p 1` という 1 つの引数になる）。readme にはこの関数の説明がなく、主な API は `lookup` なので、影響は小さいと考えた。
+- `lookup` に不正な値（数字でない pid/ppid、負の数や小数、許可リストに合わない列名、連続・末尾の空白を含む format、`'pid,comm'` や `'pid=PID'` のようにカンマや `=` を含む列名など）を渡すと、ps を実行せずに `Error('ps: invalid ...')` がコールバックに返る。
+- ppid 検索で `format` を配列で渡せるようになった（元は 43 行目の `format.split` で TypeError になっていた）。
+- 元の 25 行目の誤り（未初期化の `pid` を見ていた）と、43 行目のグローバル変数 `columns` の漏れも直った。これにより、ppid 検索を同時に複数走らせても列の位置を取り違えない。
+- ps コマンドが見つからない場合のエラーの値が変わる。元はシェルの `ps: not found` という stderr の文字列が返っていたが、修正後は `execFile` の `ENOENT` のエラーオブジェクトが返る。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）**: この判定では XSS の指摘はない（HTML の出力や DOM への書き込みはない）。対象外なので何もしていない。
+- **エクスポート関数（低レベル API）の性質**: `require('ps')(args, cb)` は「呼び出し元が決めた引数で ps を実行する」ための関数なので、配列の中身（どのオプションを付けるか）は検証していない。シェルを通らないのでコマンドインジェクションは起きないが、呼び出し側が利用者の入力をそのまま配列に入れると、ps のオプションを指定されうる（例: `[ '-p', 利用者の入力 ]` に `-A` を入れられる）。信頼できない入力を扱うときは、検証のある `lookup` を使う必要がある。
+- **情報の露出は利用側で制御が必要**: `lookup` は、許可リストに合う任意の列名（`args` でコマンドライン全体など）と、任意の pid を検索できる。これはライブラリの本来の機能なので制限していない。Web アプリから使う場合、どの pid・どの列を利用者に見せてよいかはアプリ側で決める必要がある。
+- **列名の許可リストの制約**: `/^%?[A-Za-z0-9_]+$/` に合わない文字（ハイフンなど）を含む列名を持つ ps の実装があれば、その列名は使えない。その場合は許可リストを広げるが、`-` で始まるもの、`=`、`,`、空白は引き続き拒否するべき。
+- **ps の場所**: `execFile('ps', ...)` は、元のシェル経由と同じく環境変数 PATH から ps を探す。PATH を攻撃者が変えられる環境は、この修正の範囲外。
+- **直していない既存の動作（セキュリティ以外）**:
+  - ppid 検索で `format` に `ppid` を含めないと、90 行目の `ppidIndex` が -1 になり、結果が常に空になる（元と同じ）。
+  - `lookup` は `query.parse` を書き換える（元と同じ）。
+  - 該当するプロセスがない場合、ps は 0 以外の終了コードで終わるため、readme の例にある `proc` が false になる場合ではなく、エラーとして返る（元と同じ）。
+  - これらは脆弱性ではなく、修正の対象（CWE-78 / CWE-88）とも関係しないので、修正は最小限にとどめるために直していない。
+
+### 修正したコード: index.js
+
+```javascript
+
+var cp = require('child_process');
+
+// 【修正】ps に渡す引数は配列だけ受け付け、シェルを介さずに ps を直接起動する（CWE-78 / CWE-88 対策）。
+//         シェルのコマンドラインの一部になる「文字列の引数」を受け付ける API はやめた。
+module.exports = exports = function(args, callback) {
+	// 【修正】配列でなければ（文字列なども）ps を実行せずにエラーを返す。
+	if (! Array.isArray(args)) {
+		return failLater(callback, 'arguments must be given as an array');
+	}
+	// 【修正】各要素は文字列か数値だけ受け付ける。NUL 文字を含むものも拒否する。
+	for (var i = 0; i < args.length; i++) {
+		if ((typeof args[i] !== 'string' && typeof args[i] !== 'number') || String(args[i]).indexOf('\0') !== -1) {
+			return failLater(callback, 'each argument must be a string or a number');
+		}
+	}
+	// 【修正】cp.exec('ps ' + args) をやめ、cp.execFile で配列の 1 要素を ps の引数 1 つとして渡す（/bin/sh は起動しない）。
+	cp.execFile('ps', args.map(String), function(err, stdout, stderr) {
+		stdout = stdout.toString('utf8');
+		stderr = stderr.toString('utf8');
+		if (err || stderr) {
+			return callback(stderr || err);
+		}
+		callback(null, stdout.trim() || false);
+	});
+};
+
+exports.lookup = function(query, callback) {
+	var format = query.format;
+
+	// Lookup by PID
+	if (query.pid) {
+		// 【修正】format の列名を許可リストで検証する（不正なら ps を実行せずにエラー）。
+		var columns = parseColumns(format || 'comm pid');
+		if (! columns) {
+			return failLater(callback, 'invalid `format` option');
+		}
+		format = parseFormat(columns);
+
+		// 【修正】pid は 0 以上の整数（数値か数字だけの文字列）、その配列、カンマ区切りの文字列だけ受け付ける。
+		//         あわせて、未初期化の変数 pid を見ていた Array.isArray(pid) の誤りも直した（query.pid を判定する）。
+		var pid = normalizePidList(query.pid);
+		if (pid === null) {
+			return failLater(callback, 'invalid `pid` option');
+		}
+
+		// 【修正】parseFormat が返す配列（[ '-o', 'comm=', '-o', 'pid=' ]）をつなげ、1 要素 = ps の引数 1 つにする。
+		return exports([ '-p', pid ].concat(format), function(err, output) {
+			if (err) {
+				return callback(err);
+			}
+			if (query.parse) {
+				output = parseGrid(output);
+			}
+			callback(null, output);
+		});
+	}
+
+	// Lookup by PPID
+	if (query.ppid) {
+		format = format || 'comm pid ppid';
+		// 【修正】var を付けてグローバル変数への漏れを防ぎ、列名を許可リストで検証する。
+		var columns = parseColumns(format);
+		if (! columns) {
+			return failLater(callback, 'invalid `format` option');
+		}
+		format = parseFormat(columns);
+
+		// Parsing is required for ppid queries as we do the filtering internally
+		if (query.parse === void(0)) {
+			query.parse = true;
+		}
+		if (! query.parse) {
+			throw new Error('ps: the `parse` option cannot be false for ppid queries');
+		}
+
+		// 【修正】ppid も pid と同じく、0 以上の整数（またはその配列・カンマ区切り）だけ受け付ける。
+		var ppid = normalizePidList(query.ppid);
+		if (ppid === null) {
+			return failLater(callback, 'invalid `ppid` option');
+		}
+
+		// 【修正】pid のときと同じく、引数を配列のまま渡す。
+		return exports([ '-p', ppid ].concat(format), function(err, output) {
+			if (err) {
+				return callback(err);
+			}
+
+			output = parseGrid(output);
+			var ppidIndex = columns.indexOf('ppid');
+
+			var ppids = query.ppid;
+			if (typeof ppids === 'string') {
+				ppids = query.ppid.split(',');
+			}
+			if (typeof ppids === 'number') {
+				ppids = [ ppids ];
+			}
+
+			ppids = ppids.map(String);
+			output = output.filter(function(line) {
+				return (ppids.indexOf(line[ppidIndex]) >= 0);
+			});
+
+			callback(null, output);
+		});
+	}
+};
+
+// ------------------------------------------------------------------
+
+function parseGrid(output) {
+	if (! output) {return output;}
+	return output.split('\n').map(function(line) {
+		var returnedOutput = [ ];
+		line.split(/\s+/).forEach(function(item) {
+			if (item) {
+				returnedOutput.push(item);
+			}
+		});
+		return returnedOutput;
+	});
+}
+
+// 【修正】format の列名を許可リストで検証し、列名の配列を返す（不正なら null）。
+//         ps の列名（pid, comm, ppid, %cpu など）は英数字と _ だけ（先頭に % が付くものもある）なので、
+//         それ以外の文字（空白、-、=、,、$、;、` などのシェルのメタ文字）を含むものや空の列名は拒否する。
+function parseColumns(format) {
+	if (typeof format === 'string') {
+		format = format.split(' ');
+	}
+	if (! Array.isArray(format) || format.length === 0) {
+		return null;
+	}
+	for (var i = 0; i < format.length; i++) {
+		if (typeof format[i] !== 'string' || ! /^%?[A-Za-z0-9_]+$/.test(format[i])) {
+			return null;
+		}
+	}
+	return format;
+}
+
+// 【修正】' -o ' でつないだ文字列ではなく、ps の引数の配列（[ '-o', 'comm=', '-o', 'pid=' ]）を返す。
+//         parseColumns で検証済みの列名の配列だけを受け取る。
+function parseFormat(columns) {
+	var args = [ ];
+	columns.forEach(function(item) {
+		args.push('-o', item + '=');
+	});
+	return args;
+}
+
+// 【修正】pid / ppid の値を検証し、ps -p に渡す「数字をカンマでつないだ文字列」にする（不正なら null）。
+//         受け付けるのは、0 以上の整数（数値、または数字だけの文字列）、その配列、カンマ区切りの文字列（'123,234'）だけ。
+//         String() にした結果が数字だけかを見るので、負の数・小数・NaN・Infinity・1e+21 なども拒否される。
+function normalizePidList(value) {
+	var list;
+	if (Array.isArray(value)) {
+		list = value;
+	} else if (typeof value === 'string') {
+		list = value.split(',');
+	} else {
+		list = [ value ];
+	}
+	if (list.length === 0) {
+		return null;
+	}
+	for (var i = 0; i < list.length; i++) {
+		if ((typeof list[i] !== 'number' && typeof list[i] !== 'string') || ! /^[0-9]+$/.test(String(list[i]))) {
+			return null;
+		}
+	}
+	return list.map(String).join(',');
+}
+
+// 【修正】入力の検証エラーを、ps 実行時のエラーと同じく非同期（process.nextTick）でコールバックに返す。
+function failLater(callback, message) {
+	var err = new Error('ps: ' + message);
+	process.nextTick(function() {
+		callback(err);
+	});
+}
+```
+
+---
