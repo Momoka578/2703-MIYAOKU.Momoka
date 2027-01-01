@@ -1,0 +1,322 @@
+## No.57 CVE-2018-18282 next (zeit/next.js 7.0.1) server/document.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-18282.json
+- XSS 種別: 反射型（source・sink は "第2回xssの詳細"）
+- 修正したファイル: document.js
+- 注記（親）: 修正コードは JSX を含むため node --check では確認できない。親が @babel/parser（jsx・classProperties などのプラグイン）で修正前と修正後のファイルを解析し、どちらも構文エラーがないことを確かめた。
+
+### 修正コードの説明
+
+#### No.57 CVE-2018-18282 next（zeit/next.js 7.0.1）server/document.js の修正説明
+
+対象コミット（prePatch）: `ae56c7847f32173c0c6954a124fdaa749d44b5dc`
+修正ファイル: `fix01_document.js`（元: `server/document.js`）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性（source → sink）
+- source: リクエスト URL のパス（`server/next-server.js` 63 行目 `parseUrl(req.url, true)` の `pathname`）。
+- 伝播: 存在しないページへのリクエストは `server/require.js` で ENOENT になり、`next-server.js` 204 行目で `renderErrorToHTML(null, req, res, pathname, query)` が呼ばれる。`server/render.js` 44 行目で `page: '/_error'` として `doRender` が動き、171 行目で `__NEXT_DATA__.pathname` にリクエストのパスがそのまま入る。
+- sink: `server/document.js` 190 行目 `NextScript.getInlineScriptSource` が作るインラインスクリプトの
+  `new Error('Page does not exist: ${htmlescape(pathname)}')` の部分。200〜202 行目の `dangerouslySetInnerHTML` で、エスケープなしに `<script>` の中身として出力される。
+
+##### どこで、どのように防ぐか
+sink 側（`document.js` 190 行目）で直す。`htmlescape(pathname)` の出力を「シングルクォートの文字列リテラルの中」に埋め込むのをやめ、文字列連結 `'Page does not exist: ' + <JSON 文字列リテラル>` の「式」として置く。
+
+##### この方法を選んだ理由
+- `htmlescape` は「JSON を `<script>` 内に JavaScript の値（式）として置く」ための関数で、`JSON.stringify` の結果のうち `& < > U+2028 U+2029` だけを `\uXXXX` に置き換える。シングルクォート `'` はエスケープしない。
+- そのため、出力を `'...'` の中に入れると、`'` で文字列リテラルが閉じられてしまう。これが原因（関数の使い方が出力文脈に合っていない）。
+- 同じ 190 行目の `__NEXT_DATA__ = ${htmlescape(__NEXT_DATA__)}` や `__NEXT_REGISTER_PAGE(${htmlescape(pathname)}, ...)` の第 1 引数は、値を式の位置に置いているので安全。エラーメッセージの部分も同じ使い方にそろえれば、`htmlescape` 本来の安全性がそのまま使える。
+- source 側（URL のパス）で `'` を禁止・変換する方法も考えられるが、パスに `'` が入ること自体は正当で、カスタムサーバーなど別経路から `pathname` が渡る場合もある。出力する所で文脈に合ったエンコードをする方が確実で、変更も 1 か所で済む。
+
+#### 2. 変更箇所ごとの説明
+
+##### fix01_document.js 190〜196 行目（追加）: 日本語コメント
+修正の理由と方法を書いたコメントだけで、動作には関係しない。
+
+##### fix01_document.js 197 行目（元の server/document.js 190 行目）: エラーメッセージの組み立て
+
+修正前（元の 190 行目のうち、該当部分）:
+```js
+var e = new Error('Page does not exist: ${htmlescape(pathname)}');
+```
+
+修正後（197 行目のうち、該当部分）:
+```js
+var e = new Error('Page does not exist: ' + ${htmlescape(pathname)});
+```
+
+行全体（修正後）:
+```js
+return `__NEXT_DATA__ = ${htmlescape(__NEXT_DATA__)};__NEXT_LOADED_PAGES__=[];__NEXT_REGISTER_PAGE=function(r,f){__NEXT_LOADED_PAGES__.push([r, f])}${page === '/_error' ? `;__NEXT_REGISTER_PAGE(${htmlescape(pathname)},function(){var e = new Error('Page does not exist: ' + ${htmlescape(pathname)});e.statusCode=404;return {error:e}})`:''}`
+```
+
+各部分の働き:
+- `'Page does not exist: '` : 固定の文字列リテラル。ここでシングルクォートを閉じる。
+- `+` : JavaScript の文字列連結。
+- `${htmlescape(pathname)}` : サーバー側のテンプレートリテラルで、`pathname` を `"..."` 形式の JSON 文字列リテラルにして埋め込む。ブラウザから見ると、これは独立した文字列リテラル（式）になる。
+
+これで XSS が防げる理由:
+- 出力される `"..."` の中では、`"` と `\` と制御文字（改行など）は `JSON.stringify` が `\"` `\\` `\n` などにエスケープする。よって `pathname` の中身でこの文字列リテラルを閉じることはできない。
+- `'` は `"..."` の中では普通の文字なので、文字列リテラルを閉じない（修正前は外側が `'...'` だったため `'` で閉じられた）。
+- `<` `>` `&` は `htmlescape` が `<` などにするので、`</script>` によって HTML パーサーにスクリプト要素を閉じられることもない。`U+2028` `U+2029` も `
+` `
+` にされるので、古い JavaScript エンジンで行終端として扱われる問題もない。
+- 以上より、`pathname` がどんな文字列でも、ブラウザでは「文字列の値」としてだけ解釈され、コードとして実行されない。
+
+#### 3. 修正の結果
+
+##### 攻撃例の入力の扱い
+- 攻撃例: 存在しないパスの中に `'` と任意の JavaScript 式を入れた URL へ被害者を誘導する。
+- 修正前: 404 ページのインラインスクリプトが `new Error('Page does not exist: "/x'<攻撃者のコード>'..."')` の形になり、`'` で文字列が閉じて攻撃者のコードがサイトのオリジンで実行される。
+- 修正後: `new Error('Page does not exist: ' + "/x'<攻撃者のコード>'...")` の形になる。`'` も攻撃者のコードも `"..."` の中の文字にすぎず、エラーメッセージの文字列の一部になるだけで実行されない。
+
+##### 正常な入力での動作への影響
+- 変わらない点:
+  - 404/500 の `_error` ページのとき、`__NEXT_REGISTER_PAGE` で `pathname` に対してエラー（`statusCode = 404`）を返すページを登録する動作。
+  - `__NEXT_DATA__` の出力、通常ページ（`page !== '/_error'`）の出力。通常ページではこの部分は出力されない。
+  - CSP の nonce 付きインラインスクリプトであること。
+- 変わる点:
+  - エラーメッセージの文字列の見た目がわずかに変わる。修正前は JSON のダブルクォートが文字として残り `Page does not exist: "/foo"` だったが、修正後は `Page does not exist: /foo` になる。404 ページの表示（`statusCode` に基づく表示）には使われないため、実用上の影響はない。
+
+#### 4. 注意点
+- 修正は sink 1 か所だけ。`htmlescape` の出力を JS 文字列リテラルや HTML 属性など、JSON 値（式）以外の文脈に埋め込んでいる箇所が他のファイルにあれば、同じ問題がないか別に確認が必要（今回取得して確認したのは `server/document.js`、`server/next-server.js`、`server/render.js`、`server/router.js`、`server/require.js`）。
+- `_document.js` をカスタマイズしているアプリでも、`NextScript` を使っていれば、この修正（Next.js 本体の更新）で直る。独自に同様のインラインスクリプトを組み立てている場合は、そのアプリ側で直す必要がある。
+- XSS 以外の脆弱性については、今回の判定対象の範囲では修正していない。
+- 修正後の構文確認や動作確認（実際の Next.js でのビルド・404 応答の確認）は、この説明の作成時点では行っていない。
+
+### 修正したコード: document.js
+
+```javascript
+/* eslint-disable */
+import React, { Component } from 'react'
+import PropTypes from 'prop-types'
+import htmlescape from 'htmlescape'
+import flush from 'styled-jsx/server'
+
+const Fragment = React.Fragment || function Fragment ({ children }) {
+  return <div>{children}</div>
+}
+
+export default class Document extends Component {
+  static childContextTypes = {
+    _documentProps: PropTypes.any
+  }
+
+  static getInitialProps ({ renderPage }) {
+    const { html, head, buildManifest } = renderPage()
+    const styles = flush()
+    return { html, head, styles, buildManifest }
+  }
+
+  getChildContext () {
+    return { _documentProps: this.props }
+  }
+
+  render () {
+    return <html>
+      <Head />
+      <body>
+        <Main />
+        <NextScript />
+      </body>
+    </html>
+  }
+}
+
+export class Head extends Component {
+  static contextTypes = {
+    _documentProps: PropTypes.any
+  }
+
+  static propTypes = {
+    nonce: PropTypes.string
+  }
+
+  getCssLinks () {
+    const { assetPrefix, files } = this.context._documentProps
+    if(!files || files.length === 0) {
+      return null
+    }
+
+    return files.map((file) => {
+      // Only render .css files here
+      if(!/\.css$/.exec(file)) {
+        return null
+      }
+
+      return <link
+        key={file}
+        nonce={this.props.nonce}
+        rel='stylesheet'
+        href={`${assetPrefix}/_next/${file}`}
+      />
+    })
+  }
+
+  getPreloadDynamicChunks () {
+    const { dynamicImports, assetPrefix } = this.context._documentProps
+    return dynamicImports.map((bundle) => {
+      return <link
+        rel='preload'
+        key={bundle.file}
+        href={`${assetPrefix}/_next/${bundle.file}`}
+        as='script'
+        nonce={this.props.nonce}
+      />
+    })
+  }
+
+  getPreloadMainLinks () {
+    const { assetPrefix, files } = this.context._documentProps
+    if(!files || files.length === 0) {
+      return null
+    }
+
+    return files.map((file) => {
+      // Only render .js files here
+      if(!/\.js$/.exec(file)) {
+        return null
+      }
+
+      return <link
+        key={file}
+        nonce={this.props.nonce}
+        rel='preload'
+        href={`${assetPrefix}/_next/${file}`}
+        as='script'
+      />
+    })
+  }
+
+  render () {
+    const { head, styles, assetPrefix, __NEXT_DATA__ } = this.context._documentProps
+    const { page, pathname, buildId } = __NEXT_DATA__
+    const pagePathname = getPagePathname(pathname)
+
+    let children = this.props.children
+    // show a warning if Head contains <title> (only in development)
+    if (process.env.NODE_ENV !== 'production') {
+      children = React.Children.map(children, (child) => {
+        if (child && child.type === 'title') {
+          console.warn("Warning: <title> should not be used in _document.js's <Head>. https://err.sh/next.js/no-document-title")
+        }
+        return child
+      })
+    }
+
+    return <head {...this.props}>
+      {head}
+      {page !== '/_error' && <link rel='preload' href={`${assetPrefix}/_next/static/${buildId}/pages${pagePathname}`} as='script' nonce={this.props.nonce} />}
+      <link rel='preload' href={`${assetPrefix}/_next/static/${buildId}/pages/_app.js`} as='script' nonce={this.props.nonce} />
+      <link rel='preload' href={`${assetPrefix}/_next/static/${buildId}/pages/_error.js`} as='script' nonce={this.props.nonce} />
+      {this.getPreloadDynamicChunks()}
+      {this.getPreloadMainLinks()}
+      {this.getCssLinks()}
+      {styles || null}
+      {children}
+    </head>
+  }
+}
+
+export class Main extends Component {
+  static contextTypes = {
+    _documentProps: PropTypes.any
+  }
+
+  render () {
+    const { html } = this.context._documentProps
+    return (
+      <div id='__next' dangerouslySetInnerHTML={{ __html: html }} />
+    )
+  }
+}
+
+export class NextScript extends Component {
+  static contextTypes = {
+    _documentProps: PropTypes.any
+  }
+
+  static propTypes = {
+    nonce: PropTypes.string
+  }
+
+  getDynamicChunks () {
+    const { dynamicImports, assetPrefix } = this.context._documentProps
+    return dynamicImports.map((bundle) => {
+      return <script
+        async
+        key={bundle.file}
+        src={`${assetPrefix}/_next/${bundle.file}`}
+            nonce={this.props.nonce}
+      />
+    })
+  }
+
+  getScripts () {
+    const { assetPrefix, files } = this.context._documentProps
+    if(!files || files.length === 0) {
+      return null
+    }
+
+    return files.map((file) => {
+      // Only render .js files here
+      if(!/\.js$/.exec(file)) {
+        return null
+      }
+
+      return <script
+        key={file}
+        src={`${assetPrefix}/_next/${file}`}
+        nonce={this.props.nonce}
+        async
+      />
+    })
+  }
+
+  static getInlineScriptSource (documentProps) {
+    const { __NEXT_DATA__ } = documentProps
+    const { page, pathname } = __NEXT_DATA__
+    // 【XSS 修正】修正前は 'Page does not exist: ${htmlescape(pathname)}' のように、
+    // htmlescape の出力（JSON 文字列 "..."）をシングルクォートの JS 文字列リテラルの中に埋め込んでいた。
+    // htmlescape はシングルクォート ' をエスケープしないため、URL のパスに ' があるとリテラルが閉じられ、
+    // 後ろの文字列が JavaScript として実行されていた。
+    // 修正後は htmlescape(pathname) を文字列の中に入れず、+ で連結する「式」として置く。
+    // JSON 文字列リテラルとして置けば、" \ 改行は JSON.stringify が、< > & U+2028 U+2029 は htmlescape が
+    // エスケープするので、pathname がどんな文字列でもコードとして解釈されない（__NEXT_REGISTER_PAGE の第1引数と同じ扱い）。
+    return `__NEXT_DATA__ = ${htmlescape(__NEXT_DATA__)};__NEXT_LOADED_PAGES__=[];__NEXT_REGISTER_PAGE=function(r,f){__NEXT_LOADED_PAGES__.push([r, f])}${page === '/_error' ? `;__NEXT_REGISTER_PAGE(${htmlescape(pathname)},function(){var e = new Error('Page does not exist: ' + ${htmlescape(pathname)});e.statusCode=404;return {error:e}})`:''}`
+  }
+
+  render () {
+    const { staticMarkup, assetPrefix, devFiles, __NEXT_DATA__ } = this.context._documentProps
+    const { page, pathname, buildId } = __NEXT_DATA__
+    const pagePathname = getPagePathname(pathname)
+
+    return <Fragment>
+      {devFiles ? devFiles.map((file) => <script key={file} src={`${assetPrefix}/_next/${file}`} nonce={this.props.nonce} />) : null}
+      {staticMarkup ? null : <script nonce={this.props.nonce} dangerouslySetInnerHTML={{
+        __html: NextScript.getInlineScriptSource(this.context._documentProps)
+      }} />}
+      {page !== '/_error' && <script async id={`__NEXT_PAGE__${pathname}`} src={`${assetPrefix}/_next/static/${buildId}/pages${pagePathname}`} nonce={this.props.nonce} />}
+      <script async id={`__NEXT_PAGE__/_app`} src={`${assetPrefix}/_next/static/${buildId}/pages/_app.js`} nonce={this.props.nonce} />
+      <script async id={`__NEXT_PAGE__/_error`} src={`${assetPrefix}/_next/static/${buildId}/pages/_error.js`} nonce={this.props.nonce} />
+      {staticMarkup ? null : this.getDynamicChunks()}
+      {staticMarkup ? null : this.getScripts()}
+    </Fragment>
+  }
+}
+
+function getPagePathname (pathname) {
+  if (pathname === '/') {
+    return '/index.js'
+  }
+
+  return `${pathname}.js`
+}
+```
+
+---
+
+## No.61 SARD 501377 tools/eperson-list.jsp（EPersonListServlet.java、ほかに EditProfileServlet.java / register/profile-form.jsp / register/edit-profile.jsp / web.xml）
+- 対象: https://samate.nist.gov/SARD/test-cases/501377/versions/1.0.1
+- XSS 種別: 反射型（source・sink は "第2回xssの詳細"）
+- 修正したファイル: eperson-list.jsp
