@@ -1,0 +1,17 @@
+
+### No.47 CVE-2017-16107 pooledwebsocket（PooledWebSocket）server.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16107.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（パストラバーサル／任意ファイル読み出し・CWE-22）
+- 根拠（エージェントの判定記録から）:
+  - 内容: server.js の静的ファイル配信用 HTTP サーバ（7〜19 行目）が、リクエストの URL（req.url）を検証せずにそのままファイルパスに連結して読み出している。
+  - source: server.js 7 行目 createServer のコールバック引数 req の req.url（クライアントが自由に指定できるリクエストターゲット）。
+  - sink: server.js 9 行目 fs.createReadStream(__dirname+req.url, ...)。読めたファイルの中身は 13〜15 行目 rs.pipe(res) でそのままレスポンスとして返される。
+  - Node.js の http モジュールは req.url を正規化しない（"../" を取り除かない）。正規化・デコード・ルートディレクトリ内かどうかの確認・拡張子の許可リストのいずれも無い。
+  - 攻撃: ブラウザを使わず生の HTTP リクエスト（例: curl --path-as-is や nc）で「GET /../../../../etc/passwd」のように "../" を含むパスを送ると、__dirname + "/../../../../etc/passwd" が開かれ、パッケージのディレクトリ外の任意のファイル（/etc/passwd、アプリの設定ファイル、秘密鍵など、node プロセスの権限で読めるもの全部）がレスポンスとして返される。
+  - 33 行目 hserver.listen(8080) はホスト指定が無く全インタフェースで待ち受けるため（4 行目の WebSocket サーバは localhost 限定だが HTTP 側は違う）、ネットワーク上の第三者から認証なしで攻撃できる。package.json の main と scripts.start がこの server.js を指しており、パッケージの起動で実際に動く。
+  - 付随する問題: 16〜18 行目 res.end(e+'') がエラー内容（絶対パスを含む ENOENT/EISDIR メッセージ）をそのまま返すため、サーバのディレクトリ構成も漏れる（CWE-209 情報漏えい）。Content-Type 未設定のため、ディレクトリ内の HTML の配信は可能だが、エラー文は "Error:" で始まるテキストなので XSS とは判断しない。
+  - クライアント側（pooledwebsocket.js、websocketworker.js、index.js）は innerHTML などの HTML への出力先が無く、受信データは console 出力とコールバックへの受け渡しのみで、XSS は見当たらない。
+  - 修正案: req.url からクエリを除き decodeURIComponent した上で path.normalize／path.resolve(__dirname, '.' + pathname) でパスを解決し、結果が __dirname + path.sep で始まらない場合は 403 を返す。配信するファイルを index.html・index.js・pooledwebsocket.js・websocketworker.js などの許可リストに限定するとより安全。エラー時は e の内容を返さず 404 などの固定メッセージにし、HTTP サーバも listen(8080, 'localhost') にする。
+- 使用トークン量（判定）: 新規 11,881（入力 10 ／ キャッシュ作成 8,722 ／ 出力〔推定〕 3,149）、キャッシュ読込 99,839、総処理 111,720、リクエスト 5 回（出力の記録値 3,150）
+
+---
