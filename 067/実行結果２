@@ -1,0 +1,18 @@
+No.67 SARD 501355 group-edit.jsp / GroupEditServlet.java / GroupServiceImpl.java / web.xml
+- 対象: https://samate.nist.gov/SARD/test-cases/501355/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性なし**（XSS(CWE-79)ほか、テストケースのコードに該当する脆弱性なし）
+- なしと判断した理由（エージェントの判定記録から）:
+  - なしと判断した理由:
+  - 主なデータの流れ: web.xml 609-612行で /tools/group-edit が GroupEditServlet に割り当てられ、/tools/* には registered-only フィルタ（83-86行）が掛かる。GroupEditServlet 92行で request.getParameter("group_name") を取得 → 96行 groupService.setName() → GroupServiceImpl 95-104行で group.setName()（永続グループは改名不可）→ 97行 update で DB に保存 → 214/218行で group-edit.jsp へ転送して表示。
+  - 出力箇所（sink 候補）はすべてエスケープ済み: group-edit.jsp 72行 <%=Utils.addEntities(group.getName())%>（本文）、79行 value="<%= Utils.addEntities(group.getName()) %>"（ダブルクォートの属性値）。Utils.addEntities は上流 6.2 では com.coverity.security.Escape.html() で、& < > " ' を実体参照にするため、本文・属性値のどちらでもタグの挿入や属性の脱出はできない。
+  - その他の出力: 72/85行の group.getID() は UUID、66/69行の naviAdmin/link は固定文字列、73行はロケールのメッセージ、99行は fmt:message の固定文言で、利用者が制御できる値ではない。
+  - 入力の扱い: group_id・eperson_id・group_ids は UIUtil.getUUIDParameter(s) で UUID に変換して groupService.find / personService.find に渡しており、文字列連結による SQL 組み立てはない（SQL インジェクションなし）。
+  - 認可: グループが指定された処理は 69行 authorizeAction(c, group, ADD) で確認し、削除の確定は 230行で WRITE も確認する。グループの新規作成は GroupServiceImpl 76-80行で管理者以外を拒否する。永続グループ（Anonymous/Administrator）の改名・削除は 96-101行・390-394行で拒否する。認可チェックの欠落や迂回は見当たらない。
+  - 気になった点（判定には含めない）:
+    (1) 上流 6.2 の、テストケースに含まれないファイルでは、グループ名がエスケープされずに出力される: SelectGroupTag.java 124行（group-edit.jsp 95行の dspace:selectgroup が、メンバーになっているグループの名前を表示する）と tools/group-list.jsp 97行（GroupEditServlet 310行 showMainPage から転送される）。グループ名を変えられる利用者（コレクション管理者など）が、ほかの管理者にストア型 XSS を仕掛けられる可能性がある。ただし原因はテストケース外の上流のコードにあり、テストケースのファイル自身の出力はエスケープされているため「なし」とした。
+    (2) doDSGet が doDSPost をそのまま呼ぶ（48行）。フォームに CSRF トークンもないため、GET でも更新できる（CSRF の余地）。これは DSpace JSPUI 全体の設計で、テストケース固有の欠陥ではない。
+    (3) 94行 newName.equals(...) は group_name が無いと NullPointerException になる。また showMainPage 285-301行は空のリストを走査するので、コミュニティ／コレクション管理者には一覧が空になる。どちらも機能上の不具合で、セキュリティ上の影響はない（安全側に失敗する）。
+- 使用トークン量（判定）: 新規 77,420（入力 26 ／ キャッシュ作成 52,828 ／ 出力〔推定〕 24,566）、キャッシュ読込 493,743、総処理 571,163、リクエスト 13 回（出力の記録値 24,758）
+- 注記（親）: 判定の途中で、エージェントが cat -n した GroupServiceImpl.java の出力が大きかったため、Claude Code がその出力を自動で ~/.claude/…/tool-results/ に保存した。エージェントはそのファイルを読んでおらず（ツール呼び出しの記録で確認）、sed・awk で分けて読み直した。
+
+---
