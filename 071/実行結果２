@@ -1,0 +1,17 @@
+### No.71 SARD 501377 tools/eperson-list.jsp（+ EPersonListServlet.java）
+- 対象: https://samate.nist.gov/SARD/test-cases/501377/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング（反射型）・CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - EPersonListServlet.java 90行目で request.getParameter("search") を取得し、検証・エスケープせずに 107行目 request.setAttribute("search", search) で JSP に渡している。
+  - eperson-list.jsp 44行目で search を取り出し、187行目 <input ... name="search" value="<%= search %>"/> で HTML 属性値（ダブルクォート囲み）にそのまま出力している。
+    " を含む値を与えると value 属性を閉じて任意の属性（onfocus/autofocus 等のイベントハンドラ）や、> で閉じて任意のタグ（<script> 等）を挿入でき、ページ内で任意の JavaScript が実行される。
+  - さらに 117行目で jumpLink = ... + "&search=" + search + "&offset=" と生の search を連結し、200〜205行目・329〜334行目の <a href="<%= jumpLink %>..."> に出力している（search が空でないとき）。ここも HTML エスケープも URL エンコードもされていないため、同じく属性値を抜け出してスクリプトを挿入できる。
+  - 214行目の検索結果メッセージは Utils.addEntities(search)（= Escape.html）でエスケープ済みで問題なし。307〜315行目の email/姓/名/言語も Utils.addEntities 済み。305行目 onclick の email/fullname は escapeJavaScript → escapeXml の順で正しく二重エスケープ済み、e.getID() は UUID で問題なし。
+  - EditProfileServlet.java / profile-form.jsp / edit-profile.jsp: 入力（first_name, last_name, phone, language）は保存されるが、profile-form.jsp 65/70/74行目は Utils.addEntities で出力、language は選択比較にのみ使い出力しない（96行目の lang はサーバのロケール一覧由来）。eperson-list.jsp 側の出力もエスケープ済みのため、ストア型 XSS は確認できなかった。
+  - web.xml 83〜86行目で /tools/* は registered-only フィルタ（ログイン必須）。被害者はログイン済みユーザー（eperson-list を使う管理者・グループ編集者など）。未ログインでもログイン後に元の要求へ戻る動作のため、攻撃は成立しうる。
+- 使用トークン量（判定）: 新規 32,409（入力 12 ／ キャッシュ作成 25,417 ／ 出力〔推定〕 6,980）、キャッシュ読込 178,194、総処理 210,603、リクエスト 6 回（出力の記録値 6,932）
+- 注記（親）: No.71 は No.61 と同じ SARD のテストケース（501377）。ユーザーの「No.1~101」の指示のとおり、別の番号として別のエージェントで判定した（No.61 の結果は渡していない）。
+
+---
