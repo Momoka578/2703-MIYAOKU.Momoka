@@ -1,3 +1,7 @@
 https://github.com/npm/cli/blob/479e45c03be7b452cbe346e96c750d36597c3eb6/lib/fetch-package-metadata.js
 
+https://github.com/npm/cli/blob/479e45c03be7b452cbe346e96c750d36597c3eb6/lib/utils/error-handler.js
+
+
+
 https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-15095.json
