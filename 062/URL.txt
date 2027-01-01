@@ -1,0 +1,5 @@
+https://samate.nist.gov/SARD/test-cases/501376/versions/1.0.1
+
+https://samate.nist.gov/SARD/downloads/versions/501376-v1.0.1.zip
+  - zip の中のファイル: dspace-jspui/src/main/java/org/dspace/app/webui/servlet/MyDSpaceServlet.java
+  - zip にないファイル（上流の DSpace 6.2）: https://github.com/DSpace/DSpace/blob/dspace-6.2/dspace-jspui/src/main/webapp/dspace-admin/batchimport.jsp
