@@ -1,0 +1,323 @@
+
+## No.47 CVE-2017-16107 pooledwebsocket（PooledWebSocket）server.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16107.json
+- 判定（第2回）: 脆弱性あり（パストラバーサル／任意ファイル読み出し・CWE-22）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるパストラバーサル・任意ファイルの読み出し（CWE-22）と、「付随する問題」の、エラー内容（絶対パスを含む）をそのまま返す情報漏えい（CWE-209）。
+- 修正したファイル: server.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 45,078（入力 14 ／ キャッシュ作成 23,220 ／ 出力〔推定〕 21,844）、キャッシュ読込 171,620、総処理 216,698、リクエスト 7 回（出力の記録値 20,678）
+  - うちコード（取得・読解を含む）: 新規 13,158（入力 8 ／ キャッシュ作成 2,933 ／ 出力〔推定〕 10,217）、キャッシュ読込 84,341、総処理 97,499、リクエスト 4 回（出力の記録値 8,967）
+  - うち説明: 新規 31,920（入力 6 ／ キャッシュ作成 20,287 ／ 出力〔推定〕 11,627）、キャッシュ読込 87,279、総処理 119,199、リクエスト 3 回（出力の記録値 11,711）
+
+### 修正コードの説明
+
+#### No.47 CVE-2017-16107 pooledwebsocket（PooledWebSocket）server.js の修正（XSS 以外）
+
+- 元のコード: Eeems/PooledWebSocket のコミット d51217a の `server.js`（43 行）
+- 修正コード: `fix01_server.js`（78 行）
+- 修正の対象:
+  - パストラバーサル・任意ファイルの読み出し（CWE-22）: 元の 9 行目 `fs.createReadStream(__dirname+req.url, ...)`
+  - エラー内容（絶対パスを含む）をそのまま返す情報漏えい（CWE-209）: 元の 16〜18 行目 `res.end(e+'')`
+  - 補強（多層防御）: 元の 33 行目 `hserver.listen(8080)`（全インタフェースで待ち受け）
+
+#### 1. 修正の方針
+
+##### 1-1. パストラバーサル（CWE-22）: 許可リストで、読み出すファイルを固定する
+
+元のコードは、クライアントが自由に決められる `req.url` を `__dirname` に文字列で連結して、そのまま `fs.createReadStream` に渡していた。Node.js の http モジュールは `req.url` を正規化しないので、`GET /../../../../etc/passwd` のような生のリクエストで、パッケージのディレクトリの外にある任意のファイルが読み出せた。
+
+修正では、HTTP サーバで配信してよいファイルを **許可リスト（`PUBLIC_FILES`）** として固定し、
+
+1. `req.url` からクエリ文字列（`?` 以降）を除いたパス部分を取り出す。
+2. そのパスが許可リストのキー（`'/index.html'` など）と **完全一致** するときだけ配信する。一致しなければ、ファイルシステムに一切触れずに固定の `404 Not Found` を返す。
+3. 読み出すファイルのパスは、リクエストの文字列からではなく、**許可リストの値（固定のファイル名）** と `__dirname` から `path.join` で作る。
+
+これにより、`fs.createReadStream` に渡るパスは、`__dirname` 直下の 5 つの固定ファイルのどれかに限られ、外部からの入力がファイルパスに入り込む経路が無くなる。
+
+この方法を選んだ理由:
+
+- この HTTP サーバの役割は、デモページ（`index.html`）とそこから読み込まれる決まったファイル（`index.js`、`pooledwebsocket.js`、`websocketworker.js`、`index.css`）を配信することだけである（`index.html` の `<script src>`／`<link href>` と、`pooledwebsocket.js` の `new SharedWorker('websocketworker.js')` などから確認）。配信するファイルが決まっているので、許可リストにしても機能は失われない。
+- 判定時のメモにあった「`decodeURIComponent` → `path.resolve(__dirname, '.' + pathname)` → `__dirname + path.sep` で始まるかを確認」という方法（ルートディレクトリ内かどうかの確認）も有効だが、次の弱点がある。許可リストはこれらをまとめて避けられる。
+  - ディレクトリの中にある、配信用でないファイル（`server.js`、`package.json`、`node_modules/` 以下、`.git/` など）は、確認を通ってしまい読み出せる。
+  - デコードの回数、Windows の `\` 区切り、ヌルバイト、大文字小文字を区別しないファイルシステム、ディレクトリ内のシンボリックリンクなど、パスの扱いの細かい違いに注意し続ける必要がある。
+  - `decodeURIComponent` は不正な `%` の並びで例外（URIError）を投げるので、その処理も必要になる。
+- 完全一致の比較なので、パーセントエンコードのデコードは不要であり、行っていない（`/index%2Ehtml` のような表記は単に 404 になる）。
+- 許可リストの検索には `Object.prototype.hasOwnProperty.call` を使い、`/__proto__` や `/constructor` のようなキーで、オブジェクトのプロトタイプ側のプロパティに一致してしまうことを防いでいる。
+
+##### 1-2. エラー内容の漏えい（CWE-209）: 固定のメッセージと状態コードだけを返す
+
+元のコードは、読み出しのエラーで `res.end(e+'')` を実行し、`Error: ENOENT: no such file or directory, open '/home/…/pooledwebsocket/xxx'` のような、サーバの絶対パスを含むエラー文を、状態コード 200 のまま本文として返していた。
+
+修正では、
+
+- エラーの詳細（`e`）は `console.error` でサーバ側のログにだけ出す（運用者は原因を確認できる）。
+- クライアントには、ファイルが無い（`ENOENT`）ときは `404 Not Found`、それ以外は `500 Internal Server Error` の **固定の短い文** だけを `Content-Type: text/plain; charset=utf-8` で返す。
+- 本文をすでに送り始めた後に読み出しエラーが起きた場合は、状態コードを変えられないので `res.destroy()` で接続を切る（途中で切れた本文が正常な応答に見えないようにするため）。
+
+##### 1-3. 補強: HTTP サーバも localhost だけで待ち受ける
+
+元のコードは、WebSocket サーバ（`wserver`）は `host: 'localhost'` だが、HTTP サーバは `hserver.listen(8080)` で全インタフェースで待ち受けていたため、ネットワーク上の第三者から認証なしで攻撃できた。上の 2 つの修正で脆弱性そのものは無くなるが、多層防御として `hserver.listen(8080, 'localhost')` に変えた。
+
+デモページの `index.js` は `ws://localhost:8090/` に接続し、WebSocket サーバも localhost だけで待ち受けているので、デモはもともと同じマシンのブラウザからしか動かない。このため、HTTP 側を localhost に限ってもデモの機能は失われない。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前が元の `server.js`、修正後が `fix01_server.js` のもの。
+
+##### 2-1. path モジュールの読み込みと許可リスト（修正後 2〜13 行目、追加）
+
+修正前（1〜2 行目）:
+
+```js
+var fs = require('fs'),
+	WebSocketServer = require('ws').Server,
+```
+
+修正後（1〜14 行目）:
+
+```js
+var fs = require('fs'),
+	// 【修正】ファイルパスの組み立てに path モジュールを使う
+	path = require('path'),
+	// 【修正】HTTP で配信してよいファイルの許可リスト（URL のパス → __dirname 直下のファイル名）。
+	//         ...
+	PUBLIC_FILES = {
+		'/index.html': 'index.html',
+		'/index.css': 'index.css',
+		'/index.js': 'index.js',
+		'/pooledwebsocket.js': 'pooledwebsocket.js',
+		'/websocketworker.js': 'websocketworker.js'
+	},
+	WebSocketServer = require('ws').Server,
+```
+
+- 3 行目: `path` モジュールを読み込む。ディレクトリとファイル名を OS に合った区切りで連結するために使う。
+- 7〜13 行目: 配信してよいファイルの許可リスト。キーが「リクエストの URL のパス」、値が「`__dirname` 直下の実際のファイル名」。値は開発者が書いた固定の文字列で、外部からは変えられない。
+  - `index.html`・`index.js`・`pooledwebsocket.js`・`websocketworker.js` はリポジトリにあるデモ用のファイル。
+  - `index.css` はリポジトリに無いが、`index.html` が `<link rel='stylesheet' href="index.css"/>` で参照しているので入れた。ファイルが無ければ、後述のエラー処理で固定の 404 になる（パスは漏れない）。
+- 元のコードの 1 つの `var` 文（カンマ区切り）の書き方に合わせて、`fs` の次に追加した。
+
+##### 2-2. URL のパスの取り出しと許可リストの確認（修正後 21〜30 行目、追加）
+
+修正前: 該当するコードは無い（8 行目の `console.log` の直後に、9 行目で `req.url` をそのまま使っていた）。
+
+修正後:
+
+```js
+		// 【修正】クエリ文字列（? 以降）を除いた、URL のパスの部分だけを取り出す
+		var pathname = req.url.split('?')[0];
+		// 【修正】許可リストに無いパスは、ファイルシステムに触れずに固定の 404 を返す。
+		//         ...
+		if(!Object.prototype.hasOwnProperty.call(PUBLIC_FILES, pathname)){
+			res.writeHead(404, {'Content-Type': 'text/plain; charset=utf-8'});
+			res.end('Not Found');
+			return;
+		}
+```
+
+- 22 行目: `req.url`（例: `/index.js?v=1`）を `?` で区切り、前半のパス部分（`/index.js`）だけを取り出す。クエリはファイルの選択に使わないので捨てる。非推奨になっている `url.parse` は使わず、文字列の分割だけで済ませた。
+- 26 行目: 取り出したパスが許可リストのキーとして **自分自身のプロパティに** あるかを、完全一致で調べる。`"../"`、`"..%2f"`、`"..\"` を含むパス、`/index.html/../../etc/passwd` のように許可されたファイル名で始まるパス、`/server.js` や `/package.json` などはどれもキーと一致しない。
+- 27〜29 行目: 一致しなければ、`fs` を一度も呼ばずに、状態コード 404、本文 `Not Found` の固定の応答を返して終了する。存在するファイルか存在しないファイルかで応答が変わらないので、ファイルの有無も外から探れない。
+
+この確認があるので、以降の処理に進むのは、`pathname` が 5 つのキーのどれかに一致した場合だけになる。
+
+##### 2-3. 読み出すファイルのパスの作り方（修正前 9 行目 → 修正後 31〜32 行目）
+
+修正前:
+
+```js
+		var rs = fs.createReadStream(__dirname+req.url,{
+```
+
+修正後:
+
+```js
+		// 【修正】読み出すパスは、リクエストの文字列ではなく、許可リストにある固定のファイル名から作る
+		var rs = fs.createReadStream(path.join(__dirname, PUBLIC_FILES[pathname]),{
+```
+
+- 32 行目: `req.url` を連結するのをやめ、許可リストの値（`'index.html'` などの固定のファイル名）と `__dirname` を `path.join` で連結したパスを開く。開かれるファイルは `__dirname` 直下の 5 つのファイルのどれかに限られ、リクエストの内容はファイルを「選ぶ」ことにしか使われない。これがパストラバーサルを根本から防ぐ部分である。
+- `flags: 'r'`・`autoClose: true` と、`rs.on('open', ...)` で `rs.pipe(res)` する処理（修正後 33〜38 行目）は変えていない。
+
+##### 2-4. エラー時の応答（修正前 16〜18 行目 → 修正後 39〜51 行目）
+
+修正前:
+
+```js
+		rs.on('error',function(e){
+			res.end(e+'');
+		});
+```
+
+修正後:
+
+```js
+		rs.on('error',function(e){
+			// 【修正】エラーの詳細（絶対パスなどを含む）はサーバ側のログにだけ出し、クライアントには返さない
+			console.error(e);
+			// 【修正】すでに応答を送り始めていた場合は、状態コードを変えられないので接続を切る
+			if(res.headersSent){
+				res.destroy();
+				return;
+			}
+			// 【修正】クライアントには固定の短いメッセージだけを返す（ファイルが無ければ 404、それ以外は 500）
+			var notFound = e.code === 'ENOENT';
+			res.writeHead(notFound ? 404 : 500, {'Content-Type': 'text/plain; charset=utf-8'});
+			res.end(notFound ? 'Not Found' : 'Internal Server Error');
+		});
+```
+
+- 41 行目: エラーオブジェクト（エラーの種類、絶対パス、スタックなど）は標準エラー出力（サーバのログ）にだけ出す。クライアントへの応答には使わない。
+- 43〜46 行目: `pipe` で本文を送り始めた後にエラーが起きた場合（`res.headersSent` が真）、状態コードやヘッダはもう変えられないので、`res.destroy()` で接続を切る。クライアント側では応答が途中で切れたことがわかる。
+- 48 行目: エラーコードが `ENOENT`（ファイルが無い）かどうかを調べる。
+- 49〜50 行目: `ENOENT` なら 404 と `Not Found`、それ以外（権限が無い `EACCES`、ディレクトリだった `EISDIR` など）なら 500 と `Internal Server Error` を返す。本文はどちらも固定の文字列で、エラーオブジェクトの内容（絶対パスなど）は一切含まないので、サーバのディレクトリ構成は漏れない。元のコードはエラーでも状態コード 200 だったが、正しい状態コードを返すようにした。
+
+##### 2-5. HTTP サーバの待ち受け先（修正前 33 行目 → 修正後 66〜68 行目）
+
+修正前:
+
+```js
+hserver.listen(8080);
+```
+
+修正後:
+
+```js
+// 【修正】HTTP サーバも WebSocket サーバ（wserver）と同じく localhost だけで待ち受け、
+//         ネットワーク上の第三者から直接接続できないようにする（多層防御）
+hserver.listen(8080, 'localhost');
+```
+
+- 68 行目: 待ち受けるホストに `'localhost'` を指定し、ループバックだけで待ち受ける。WebSocket サーバ（修正後 15〜18 行目）の `host: 'localhost'` と同じ指定にそろえた。万一ほかの不具合があっても、ネットワーク上の第三者からは直接届かない。
+
+上記以外（WebSocket サーバの処理、標準入力からの送信、`uncaughtException` の処理）は変えていない。
+
+#### 3. 修正の結果
+
+##### 3-1. 判定の記録にある攻撃の扱い
+
+| リクエスト（`curl --path-as-is` や nc で送る生のパス） | 修正前 | 修正後 |
+|---|---|---|
+| `GET /../../../../etc/passwd` | `__dirname + "/../../../../etc/passwd"` が開かれ、`/etc/passwd` の中身が返る | 許可リストに無いので、ファイルを開かずに `404 Not Found` |
+| `GET /../../../home/<user>/.ssh/id_rsa` など、ディレクトリ外の任意のファイル | node の権限で読めれば中身が返る | `404 Not Found` |
+| `GET /index.html/../../../../etc/passwd`（許可されたファイル名で始まる） | `index.html` がディレクトリでないので ENOTDIR になり、絶対パスを含むエラー文が返る | 完全一致しないので `404 Not Found` |
+| `GET /..%2f..%2fetc%2fpasswd`（エンコード） | 文字どおりのファイル名として開かれ ENOENT、絶対パスを含むエラー文が返る | `404 Not Found`（デコードせず完全一致で比較） |
+| `GET /index.js?../../../etc/passwd`（クエリに攻撃文字列） | 文字どおりのファイル名として ENOENT、エラー文が返る | パスは `/index.js` として扱われ、`index.js` が返る。クエリはファイルの選択に使わない |
+| `GET /server.js`、`GET /package.json`、`GET /node_modules/ws/package.json` | 中身が返る（サーバのソースや依存関係が見える） | `404 Not Found` |
+| `GET /__proto__`、`GET /constructor` | ENOENT のエラー文が返る | `hasOwnProperty` で調べるので一致せず `404 Not Found` |
+| `GET /no-such-file`（存在しないファイル） | `200` で `Error: ENOENT: no such file or directory, open '/…/no-such-file'`（絶対パスが漏れる） | 許可リストに無いので `404 Not Found`。パスは漏れない |
+| `GET /index.css`（許可リストにあるがファイルが無い） | 同上（絶対パスが漏れる） | 読み出しは試みるが ENOENT になり、`404 Not Found`。詳細はサーバのログにだけ出る |
+| ネットワーク上の別のマシンからの接続 | 全インタフェースで待ち受けているので届く | localhost だけで待ち受けるので届かない |
+
+##### 3-2. 正常な入力での動作への影響
+
+変わらない点:
+
+- `GET /index.html`、`/index.js`、`/pooledwebsocket.js`、`/websocketworker.js` は、修正前と同じく状態コード 200 でファイルの中身がそのまま返る（`pipe` で送る処理も、Content-Type を付けない点も同じ）。
+- 同じマシンのブラウザで `http://localhost:8080/index.html` を開くデモの動作（WebSocket での送受信、標準入力からの送信）は変わらない。
+- WebSocket サーバの処理は一切変えていない。
+
+変わる点:
+
+- 許可リストに無いパスは、すべて `404 Not Found` になる。デモ用のファイルを追加するときは、`PUBLIC_FILES` にも追加する必要がある。
+- `GET /`（ディレクトリ）は、修正前は `Error: EISDIR: …` の文字列が状態コード 200 で返っていたが、修正後は `404 Not Found` になる（どちらもページは表示されない。`/` で `index.html` を返す機能は、最小限の修正にするため追加していない）。
+- エラー時の応答が、状態コード 200 とエラー文から、`404`／`500` と固定の文（`text/plain`）に変わる。詳細はサーバの標準エラー出力に出る。
+- `/index.js?v=1` のようにクエリが付いたリクエストは、修正前は ENOENT のエラーだったが、修正後はクエリを除いて `index.js` を返す。
+- 大文字小文字を区別しないファイルシステム（Windows・macOS の既定）で `/INDEX.HTML` のように書いた場合、修正前は配信されたが、修正後は完全一致しないので 404 になる。
+- HTTP サーバに、ほかのマシンから接続できなくなる（デモはもともと `ws://localhost:8090/` に接続するので、同じマシンでしか動かない）。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）は対象外**: この作業では XSS は直さない。なお、判定の記録でも、`server.js` のエラー文は `Error:` で始まるテキストなので XSS とは判断しておらず、クライアント側（`pooledwebsocket.js`、`websocketworker.js`、`index.js`）にも HTML への出力先が無いとしている。修正後はエラー時に固定の文を `text/plain` で返すので、エラー文が HTML として解釈される余地も無くなった。
+- **Content-Type を付けていない点は変えていない**: 許可リストのファイルを配信するときに Content-Type を付けないのは、修正前と同じである（脆弱性の修正に必要ないため、最小限の修正として残した）。ブラウザの MIME 判定に任せることになり、Service Worker の登録（`pooledwebsocket.js` の `navigator.serviceWorker.register('websocketworker.js', …)`）は JavaScript の MIME タイプを要求するので、その経路が動かない場合がある。必要なら、許可リストの値にファイルごとの Content-Type を持たせ、`X-Content-Type-Options: nosniff` も付けるとよい。
+- **判定時のメモとの違い**: メモの「デコード → `path.resolve` → `__dirname + path.sep` で始まるかの確認 → 403」は採らず、メモで「より安全」とされていた許可リストだけにした。理由は 1-1 に書いたとおりで、許可リストの完全一致なら、読み出すパスに入力が入らず、ディレクトリ内の配信用でないファイルも守れるため。拒否の状態コードは 403 ではなく 404 にし、許可されないパスと存在しないファイルを外から区別できないようにした。
+- **`localhost` の解決**: Node.js 17 以降では `localhost` が `::1`（IPv6）に解決されて、そちらだけで待ち受けることがある（WebSocket サーバの `host: 'localhost'` も同じ）。ブラウザで `http://localhost:8080/` を開く場合は問題ないが、`http://127.0.0.1:8080/` で接続できない場合は、待ち受け先を `'127.0.0.1'` に変える。
+- **残る制約**:
+  - 許可リストのファイル自体を、パッケージのディレクトリに書き込める者がシンボリックリンクなどに差し替えた場合は、その先が配信される。これはパッケージのディレクトリへの書き込み権限が前提で、HTTP からの攻撃ではないので対象外とした。
+  - `res.headersSent` は Node.js 0.9.3 以降で使える。`package.json` の `engines` は `>=0.6` だが、依存する `ws` の現在の版は新しい Node.js を前提にしているので、実用上は問題ない（古い Node.js では `writeHead` の例外になり得るが、既存の `uncaughtException` の処理で捕捉される）。
+  - 8 行目（修正後 20 行目）の `console.log('Serving: %s', req.url)` は、リクエストの URL をそのままログに出す。Node.js の HTTP パーサは URL 中の改行を受け付けないので、ログの偽装の危険は小さく、判定の記録でも指摘していないので変えていない。
+  - WebSocket サーバ（受信したデータをそのまま送り返す・標準入力の内容を全クライアントに送る）は、判定の記録で脆弱性として指摘していないので変えていない。Origin の確認が無いため、同じマシンのブラウザで開いたほかのサイトのページからも `ws://localhost:8090/` に接続できる点は、デモ用サーバとしての仕様の範囲として残している。
+
+### 修正したコード: server.js
+
+```javascript
+var fs = require('fs'),
+	// 【修正】ファイルパスの組み立てに path モジュールを使う
+	path = require('path'),
+	// 【修正】HTTP で配信してよいファイルの許可リスト（URL のパス → __dirname 直下のファイル名）。
+	//         デモページ（index.html）とそこから読み込まれるファイルだけを並べる。
+	//         index.css は index.html から参照されているので入れておく（無ければ 404 になる）。
+	PUBLIC_FILES = {
+		'/index.html': 'index.html',
+		'/index.css': 'index.css',
+		'/index.js': 'index.js',
+		'/pooledwebsocket.js': 'pooledwebsocket.js',
+		'/websocketworker.js': 'websocketworker.js'
+	},
+	WebSocketServer = require('ws').Server,
+	wserver = new WebSocketServer({
+		host: 'localhost',
+		port: 8090
+	}),
+	hserver = require('http').createServer(function(req,res){
+		console.log('Serving: %s',req.url);
+		// 【修正】クエリ文字列（? 以降）を除いた、URL のパスの部分だけを取り出す
+		var pathname = req.url.split('?')[0];
+		// 【修正】許可リストに無いパスは、ファイルシステムに触れずに固定の 404 を返す。
+		//         "../" や "..%2f"、"..\" を含むパス、server.js・package.json などの配信用でない
+		//         ファイルは、許可リストのキーと完全一致しないので、ここで必ず拒否される。
+		if(!Object.prototype.hasOwnProperty.call(PUBLIC_FILES, pathname)){
+			res.writeHead(404, {'Content-Type': 'text/plain; charset=utf-8'});
+			res.end('Not Found');
+			return;
+		}
+		// 【修正】読み出すパスは、リクエストの文字列ではなく、許可リストにある固定のファイル名から作る
+		var rs = fs.createReadStream(path.join(__dirname, PUBLIC_FILES[pathname]),{
+			flags: 'r',
+			autoClose: true
+		});
+		rs.on('open',function(){
+			rs.pipe(res);
+		});
+		rs.on('error',function(e){
+			// 【修正】エラーの詳細（絶対パスなどを含む）はサーバ側のログにだけ出し、クライアントには返さない
+			console.error(e);
+			// 【修正】すでに応答を送り始めていた場合は、状態コードを変えられないので接続を切る
+			if(res.headersSent){
+				res.destroy();
+				return;
+			}
+			// 【修正】クライアントには固定の短いメッセージだけを返す（ファイルが無ければ 404、それ以外は 500）
+			var notFound = e.code === 'ENOENT';
+			res.writeHead(notFound ? 404 : 500, {'Content-Type': 'text/plain; charset=utf-8'});
+			res.end(notFound ? 'Not Found' : 'Internal Server Error');
+		});
+	}),
+	clients = [];
+
+wserver.on('connection', function(ws) {
+	clients.push(ws);
+	ws.on('message', function(data) {
+		console.log('Received: %s', data);
+		console.log('Sent: %s', data);
+		ws.send(data);
+	});
+	ws.on('close',function(){
+		clients.splice(clients.indexOf(ws),1);
+	});
+});
+// 【修正】HTTP サーバも WebSocket サーバ（wserver）と同じく localhost だけで待ち受け、
+//         ネットワーク上の第三者から直接接続できないようにする（多層防御）
+hserver.listen(8080, 'localhost');
+process.stdin.on('data',function(data){
+	clients.forEach(function(ws){
+		console.log('Sent: %s', data);
+		ws.send(data);
+	});
+});
+process.on('uncaughtException',function(e){
+	console.error(e);
+	console.trace(e.stack);
+});
+```
+
+---
