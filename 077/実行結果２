@@ -1,0 +1,14 @@
+### No.77 CVE-2019-10061 node-opencv (npm: opencv 6.0.0) utils/find-opencv.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10061.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（OS コマンドインジェクション・CWE-78 / CWE-88）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - utils/find-opencv.js 5 行目で `var flag = process.argv[2] || "--exists";` とコマンドライン引数をそのまま取り込み、15 行目で `exec("pkg-config " + opencv + " " + flag, ...)` と文字列連結したコマンドを child_process.exec に渡している。exec は /bin/sh -c（Windows では cmd.exe /c）経由で実行するため、flag に含まれるシェルのメタ文字（; && | ` $() など）はシェルに解釈される。
+  - flag に対する検証（"--cflags" / "--libs" / "--exists" などの許可リスト照合やエスケープ）は 15 行目の exec より前に一切ない。printPaths()（48・52 行目）で flag を比較しているのは Windows のフォールバック時だけで、exec の後である。
+  - 入力例: `node utils/find-opencv.js "--cflags; <任意のコマンド>"` のように第 2 引数にメタ文字付きの文字列を渡すと、pkg-config の実行に続いて任意の OS コマンドがスクリプトを実行したユーザーの権限で実行される。このスクリプトを別のツールやラッパーが外部由来の値を引数にして呼ぶと、その値の送り主がコマンドを実行できる（間接的な制御されないコマンドライン）。また、引数の分割を前提にしないため、空白入りの値で pkg-config に余計なオプションを注入することもできる（CWE-88 引数インジェクション）。
+  - 補足: 11 行目の opencv は環境変数 PKG_CONFIG_OPENCV3 が "1" かどうかで固定の 2 つの文字列から選ぶだけなので汚染されない。33 行目の `exec("echo %OPENCV_DIR%")` も固定文字列で注入はない。
+  - 現実の影響範囲: 通常は binding.gyp（29・34・44・69・109・114・125・150 行目）から固定の引数 --libs / --cflags で呼ばれるだけなので、ビルド時の通常利用では悪用しにくい。ただし、コード自体は外部入力を検証せずにシェルへ渡す構造であり、コマンドインジェクションの脆弱性があると判定する。
+  - 修正案: flag を ["--exists","--cflags","--libs"] の許可リストで検証する、または exec をやめて execFile("pkg-config", [opencvName, flag]) のように引数配列で渡し、シェルを介さないようにする。
+- 使用トークン量（判定）: 新規 8,522（入力 10 ／ キャッシュ作成 4,962 ／ 出力〔推定〕 3,550）、キャッシュ読込 101,791、総処理 110,313、リクエスト 5 回（出力の記録値 3,052）
+
+---
