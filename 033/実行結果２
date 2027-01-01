@@ -1,0 +1,15 @@
+### No.33 CVE-2017-16018 restify (node-restify 4.0.3, lib/server.js・lib/router.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16018.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（反射型クロスサイトスクリプティング・CWE-79 / 出力の不適切なエンコード CWE-116）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - ルートが見つからないとき、lib/router.js 607 行目で new ResourceNotFoundError('%s does not exist', req.url) を作る。req.url はリクエスト行のパスとクエリそのもので、エスケープも検証もしない。lib/server.js 760 行目の ResourceNotFoundError(req.path()) も同じ。ほかに router.js 532-535 行目の InvalidVersionError は Accept-Version ヘッダと req.path()、527 行目の UnsupportedMediaTypeError は Content-Type ヘッダを、そのままメッセージに入れる。
+  - これらのエラーは server.js 746-754 行目（_route の onRoute）から emitRouteError（184-205 行目）に渡る。'NotFound' などのリスナーがなければ、202 行目の res.send(err) で既定のエラー応答として返る。
+  - response.js の send（282-358 行目）→ format（107-164 行目）で、Accept ヘッダから formatter を選ぶ。どの組み込み formatter もメッセージを HTML エスケープしない。json.js 23-34 行目は err.body（{code, message}）を JSON.stringify するだけで、< > はそのまま残る。text.js 20 行目は body.message をそのまま返す。binary.js 23 行目は toString() の結果を返す。response.js 341 行目の self.write(self._data) で、URL がそのままの形で応答本文に入る。
+  - X-Content-Type-Options: nosniff も付けていない。そのため、次の場合に本文の <script> 等が HTML として解釈される。(1) Content-Type を内容から推測するブラウザ（旧 IE は < > を URL エンコードせずに送り、JSON・text の本文も推測で HTML として描画する）。(2) アプリが formatters オプションで text/html などの formatter を追加し、Accept: text/html でそれが選ばれた場合。
+  - 補足（XSS 以外・副次）: formatters/jsonp.js 37-42 行目は、queryParser 使用時の req.query.callback/jsonp を検証せずに JS に連結している（JSONP コールバック注入）。ただし application/javascript（q=0.1）が選ばれる場合だけなので、今回の主な判定対象ではない。
+- 使用トークン量（判定）: 新規 49,507（入力 26 ／ キャッシュ作成 36,282 ／ 出力〔推定〕 13,199）、キャッシュ読込 439,900、総処理 489,407、リクエスト 13 回（出力の記録値 12,378）
+
+
+---
