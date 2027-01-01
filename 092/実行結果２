@@ -1,0 +1,14 @@
+### No.92 CVE-2020-11059 aegir (ipfs/aegir 21.10.0, src/config/webpack.config.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-11059.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（ビルド成果物への環境変数・秘密情報の平文埋め込みによる情報漏えい。CWE-312 / CWE-315 / CWE-359 系。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - src/config/webpack.config.js 111 行目で `new webpack.DefinePlugin({ 'process.env': JSON.stringify(process.env) })` としている。DefinePlugin はバンドル対象コード中の `process.env` という式を、ビルドを実行したマシンの環境変数をすべて含んだ JSON オブジェクトのリテラルに置き換える。
+  - src/build/index.js 24〜38 行目で webpack-cli を execa で起動している。execa は既定で親プロセスの環境変数を引き継ぐので、`aegir build` を実行した人や CI の環境変数（NPM_TOKEN、GH_TOKEN/GITHUB_TOKEN、クラウドの認証キー、ユーザー名やホームディレクトリのパスなど）がすべて webpack.config.js の `process.env` に入る。
+  - 利用者のライブラリ本体や依存モジュール（readable-stream など多くの npm パッケージ）は `process.env.NODE_ENV` や `process.env.DEBUG` のように `process.env` を参照している。この参照がある所ごとに、環境変数全体が dist/index.js（minimize: false、176〜188 行目・196〜208 行目）や dist/index.min.js に平文で書き込まれる。
+  - src/release/index.js では Build → Publish to npm の順に処理するので、秘密情報入りの dist が npm（さらに unpkg / jsDelivr などの CDN）に公開される。誰でもバンドルを取得してトークンを読み出せ、パッケージの乗っ取りやリポジトリの改ざんにつながる。src/config/karma.conf.js 20 行目もこの設定を merge するので、ブラウザテスト用のバンドルにも同じ情報が入る。
+  - 攻撃の筋書き: aegir でビルド・公開された npm パッケージの dist/index.js を取得し、埋め込まれた JSON から NPM_TOKEN などを抜き出して悪用する（攻撃者が入力を送る必要はなく、成果物を読むだけでよい）。
+  - 修正案: `process.env` 全体を埋め込まず、必要なキーだけをホワイトリストで定義する。例: `new webpack.DefinePlugin({ 'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV) })` とし、ほかに必要な値は利用者が明示的に指定した変数だけを渡す。
+- 使用トークン量（判定）: 新規 12,079（入力 10 ／ キャッシュ作成 8,836 ／ 出力〔推定〕 3,233）、キャッシュ読込 108,119、総処理 120,198、リクエスト 5 回（出力の記録値 3,276）
+
+---
