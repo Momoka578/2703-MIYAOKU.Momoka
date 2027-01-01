@@ -1,0 +1,18 @@
+### No.94 CVE-2020-14000 scratch-vm (LLK/scratch-vm, src/extension-support/extension-worker.js, extension-manager.js, virtual-machine.js, serialization/sb3.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-14000.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（XSS: プロジェクトデータ由来の任意 URL のスクリプトを importScripts で読み込み実行する／CWE-79、関連 CWE-601・CWE-116）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 内容: Scratch 3 のプロジェクトファイル（sb3 の project.json）に書かれたブロックの opcode から「拡張機能 ID」を取り出し、それを検証せずに拡張機能の URL として扱い、拡張機能用 Web Worker の importScripts() に渡している。攻撃者が作ったプロジェクトを開くだけで、攻撃者が指定した外部（または data:）URL の JavaScript が Scratch のオリジンで実行される。
+  - 流れ:
+  - sb3.js 280-286 getExtensionIdForOpcode(): opcode の最初の '_' より前を「拡張機能 ID」として返す。CORE_EXTENSIONS 以外なら何でも返し、文字種の制限がない（':' '/' '.' を含む URL もそのまま通る）。
+  - sb3.js 946-949（ターゲットのブロック）、1182-1185（モニターのブロック）: プロジェクト JSON の opcode から得た ID を extensions.extensionIDs に追加する。
+  - virtual-machine.js 474-493 deserializeProject() → 503-510 installTargets(): 読み込まれていない ID ごとに extensionURL = extensionURLs.get(id) || id とし（sb3 では extensionURLs は空なので ID そのもの）、extensionManager.loadExtensionURL(extensionURL) を呼ぶ。
+  - virtual-machine.js 1226-1235 shareBlocksToTarget(): ブロック共有（バックパック・スプライト間ドラッグ）でも opcode 由来の ID をそのまま loadExtensionURL() に渡す（別経路）。
+  - extension-manager.js 142-165 loadExtensionURL(): builtinExtensions に無い値はすべて「URL」とみなし、検証なしで pendingExtensions に積んで ExtensionWorker（同一オリジンの extension-worker.js）を起動する。185-190 allocateWorker() がその URL を worker に返す。
+  - extension-worker.js 15-20: dispatch.call('extensions','allocateWorker') で受け取った URL を importScripts(extension) で読み込み実行する（ここが sink）。
+  - 起きること: 例えば opcode を「<攻撃者のスクリプトの URL>_任意」とした（URL 部分に '_' を含めない）ブロックを入れたプロジェクトを共有すると、閲覧者のブラウザが Scratch のオリジンの Worker でそのスクリプトを実行する。Worker は同一オリジンなので、Cookie 付きで同一オリジンの API に fetch してレスポンスを読める（ログイン中ユーザーの情報取得・なりすまし操作）。さらに central-dispatch 経由で main スレッドのサービス（'extensions' や 'runtime' など）の任意メソッドを呼べる（central-dispatch.js の警告どおり）。DOM は直接触れないが、オリジン内で任意コードが動くため XSS と同等。
+  - 修正案: 外部拡張機能 URL を読み込む前に、許可リスト（builtin のみ、または信頼済みの https オリジン）で検証する。最小修正としては、プロジェクト由来の ID が拡張機能 ID の形式（英数字のみ。_prepareExtensionInfo の /^[a-z0-9]+$/i と同じ）でなければ URL として読み込まない。importScripts 直前でも同様に検証する（多層防御）。
+- 使用トークン量（判定）: 新規 29,903（入力 20 ／ キャッシュ作成 22,259 ／ 出力〔推定〕 7,624）、キャッシュ読込 268,655、総処理 298,558、リクエスト 10 回（出力の記録値 7,627）
+
+---
