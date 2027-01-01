@@ -1,0 +1,507 @@
+## No.73 SARD 501366 eperson-list.jsp（EPersonListServlet.java 経由）
+- 対象: https://samate.nist.gov/SARD/test-cases/501366/versions/1.0.1
+- XSS 種別: 反射型（source・sink は "第2回xssの詳細"）
+- 修正したファイル: eperson-list.jsp
+- 注記（親）: エージェントは MARK END の後の確認（元のファイルとの差分、JSP のコメントの確認、説明の行番号の照合）の後、MARK REVISE を記録して、説明ファイルの「変更していない出力箇所」の項目に修正後の行番号を書き足した（修正前の行番号だけで紛らわしかったため）。修正コード本体は直していない。ここに載せた説明は直した後のもの。
+
+### 修正コードの説明
+
+#### No.73（SARD 501366）eperson-list.jsp の反射型 XSS の修正説明
+
+対象: `dspace-jspui/src/main/webapp/tools/eperson-list.jsp`
+修正ファイル: `fix01_eperson-list.jsp`（修正したのはこの 1 ファイルだけ。`EPersonListServlet.java` は変更していない）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性（source → sink）
+
+- source: `EPersonListServlet.java` 90 行目 `request.getParameter("search")`
+- 伝播: 同 107 行目 `request.setAttribute("search", search)` → JSP 44 行目 `String search = (String) request.getAttribute("search")`
+- sink 1: JSP 187 行目 `<input ... name="search" value="<%= search %>"/>`（HTML 属性値に生のまま出力）
+- sink 2: JSP 117 行目で `"&search=" + search` を `jumpLink` に連結し、200〜205 行目と 329〜334 行目の `<a href="<%= jumpLink %>...">` で出力（URL エンコードも HTML エスケープもなし）
+
+どちらの sink でも、検索語に `"` を入れると属性値を閉じられる。その後ろにイベントハンドラ属性を足したり、`>` でタグを閉じて `<script>` 要素を入れたりできる。
+
+##### どこで、どう防ぐか
+
+出力する側（sink 側）で、出力先の文脈に合ったエンコードをする。
+
+| sink | 出力の文脈 | 対策 |
+|---|---|---|
+| 187 行目 `value="..."` | HTML の引用符付き属性値 | `Utils.addEntities(search)` で HTML エスケープしてから出力 |
+| 117 行目 `jumpLink`（→ href） | URL のクエリパラメータの値（それを HTML 属性に入れる） | `URLEncoder.encode(search, "UTF-8")` で URL エンコードしてから連結 |
+
+##### この方法を選んだ理由
+
+- サーブレット側（source 側）で `search` を書き換えると、その値は `personService.search(context, search)`（93 行目）の検索条件にも使われるため、検索結果が変わってしまう。また、同じ JSP の 214 行目はすでに `Utils.addEntities(search)` でエスケープしているので、サーブレットでもエスケープすると二重エスケープになる。だから、出力するときに出力先ごとにエスケープする方法にした。
+- `Utils.addEntities` は、この JSP の 214 行目や 307〜315 行目ですでに使っている HTML エスケープ関数である。上流 DSpace 6.2 の `org.dspace.core.Utils.addEntities` は `com.coverity.security.Escape.html` を呼ぶだけの関数で、HTML の本文と引用符付き属性値に使うためのもの（`& < > " '` などを文字参照に置き換える）。新しいライブラリを足さずに、既存のコードの書き方に合わせられる。
+- href 属性に入る値は「URL のクエリ部分」なので、HTML エスケープだけでは `&` `#` `+` などが URL として正しく渡らない。URL エンコードすれば、属性を閉じる文字を消せるうえに、検索語がリンク先にそのまま渡るようにもなる。`URLEncoder.encode` の結果に含まれる文字は英数字、`.` `-` `*` `_`、`+`、`%xx` だけなので、HTML 属性値の中に入れても安全である（HTML の特殊文字が残らない）。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は「修正前（元のファイル）→ 修正後（`fix01_eperson-list.jsp`）」の順に書く。
+
+##### 変更 1: `java.net.URLEncoder` の import を追加（修正後 35〜36 行目）
+
+修正前（34 行目まで）:
+
+```jsp
+<%@ page import="java.util.List" %>
+```
+
+修正後:
+
+```jsp
+<%@ page import="java.util.List" %>
+<%-- 修正: 検索語 search をリンク URL に入れる前に URL エンコードするため、URLEncoder を import する --%>
+<%@ page import="java.net.URLEncoder" %>
+```
+
+- 35 行目: 修正の理由を書いた JSP コメント（`<%-- --%>` なので HTML には出力されない）。
+- 36 行目: 変更 2 で使う `URLEncoder` を、パッケージ名を書かずに使えるようにする page ディレクティブ。
+
+##### 変更 2: `jumpLink` に入れる `search` を URL エンコード（修正前 117 行目 → 修正後 119〜123 行目）
+
+修正前:
+
+```java
+jumpLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first="+first+"&search="+search+"&offset=";
+```
+
+修正後:
+
+```java
+// 修正: 元は search を生のまま URL に連結しており、「"」や「<」を含む検索語で
+// href 属性（200〜205 行目・329〜334 行目に相当する箇所）の外に抜け出せた。
+// URLEncoder.encode で UTF-8 の URL エンコードをかけ、英数字・「.-*_」・「+」・「%xx」だけの
+// 文字列にしてから連結する。これで「" < > ' &」などは %22 %3C %3E %27 %26 になり、属性を閉じられない。
+jumpLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first="+first+"&search="+URLEncoder.encode(search, "UTF-8")+"&offset=";
+```
+
+- 119〜122 行目: 修正の理由と内容を書いた Java のコメント。
+- 123 行目: `"&search="+search` を `"&search="+URLEncoder.encode(search, "UTF-8")` に変えた。変えたのはここだけで、ほかの部分（コンテキストパス、`multiple`（boolean）、`sortByParam`（固定の 4 種類の文字列）、`first`（int））はもともとユーザーが任意の文字列を入れられないので、そのままにした。
+- `URLEncoder.encode` は `UnsupportedEncodingException`（`IOException` のサブクラス）を投げると宣言されている。JSP の `_jspService` は `IOException` を投げてよいので、try/catch を書かなくてもコンパイルできる。`"UTF-8"` は Java で必ず使える文字コードなので、実際にこの例外が起きることはない。
+
+XSS を防げる理由: `jumpLink` は 208〜213 行目と 337〜342 行目（修正前 200〜205・329〜334 行目）の `href="..."` にそのまま出力される。修正後は、`search` 由来の部分に `"` `<` `>` `'` `&` `空白` などが生のまま残らない。そのため、検索語で href 属性を閉じることも、新しい属性やタグを作ることもできない。
+
+##### 変更 3: 検索ボックスの `value` を HTML エスケープ（修正前 187 行目 → 修正後 193〜195 行目）
+
+修正前:
+
+```jsp
+<input class="form-control" style="width:200px;"type="text" name="search" value="<%= search %>"/>
+```
+
+修正後:
+
+```jsp
+<%-- 修正: 元は value="<%= search %>" で検索語を生のまま属性値に出力しており、「"」で属性を閉じて
+     イベントハンドラや script 要素を挿入できた。Utils.addEntities（HTML エスケープ）を通してから出力する。 --%>
+<input class="form-control" style="width:200px;"type="text" name="search" value="<%= Utils.addEntities(search) %>"/>
+```
+
+- 193〜194 行目: 修正の理由を書いた JSP コメント（HTML には出力されない）。
+- 195 行目: `<%= search %>` を `<%= Utils.addEntities(search) %>` に変えた。`search` は 45 行目で null を `""` に置き換えているので、`addEntities` に null が渡ることはない。
+
+XSS を防げる理由: `"` は `&quot;`、`<` は `&lt;`、`>` は `&gt;`、`'` は文字参照、`&` は `&amp;` になる。ブラウザはこれらを属性値の中の「文字」として扱うので、属性値は閉じられず、新しい属性やタグも作られない。
+
+##### 変更していない出力箇所（確認済み）
+
+- 214 行目（修正後 222 行目）: `Utils.addEntities(search)` でエスケープ済み。
+- 298〜299 行目・305 行目（修正後 306〜307・313 行目）: 氏名とメールアドレスは `escapeJavaScript` の後に `escapeXml` をかけてから onclick 内の JavaScript 文字列に入れている。
+- 307〜315 行目（修正後 315〜323 行目）: メール・姓・名・言語は `Utils.addEntities` でエスケープ済み。
+- 183〜185 行目の hidden 値（修正後 189〜191 行目）、191 行目のリンク（修正後 199 行目）、123 行目の `sortLink`（修正後 129 行目）: int・boolean・固定文字列とコンテキストパスだけで、`search` は入っていない。
+
+#### 3. 修正の結果
+
+##### 攻撃例の入力の扱い
+
+攻撃例: ログイン中の管理者に、`search` に「`"` で属性を閉じてイベントハンドラや `<script>` を足す文字列」を入れた `/tools/eperson-list?search=...` を開かせる。
+
+- 検索ボックス（修正後 195 行目）: 攻撃文字列の `"` `<` `>` は `&quot;` `&lt;` `&gt;` として出力される。ブラウザは入力欄に攻撃文字列を「ただの文字」として表示するだけで、属性もタグも増えず、スクリプトは実行されない。
+- ページ送りリンク（修正後 208〜213・337〜342 行目）: 攻撃文字列は `%22` `%3C` `%3E` `+` などに URL エンコードされて href の中に入る。href 属性は閉じられないので、スクリプトは実行されない。リンクを押すと、攻撃文字列はそのまま検索語としてサーバーに送られるだけである。
+- 検索語の表示（修正後 222 行目）: もとからエスケープ済みなので、変わらない。
+- 検索そのもの（サーブレット 93 行目）: サーブレットは変更していないので、攻撃文字列はただの検索語として DB 検索に使われる。結果はふつう 0 件になる。
+
+##### 正常な入力での動作への影響
+
+変わらない点:
+- `smith` や `taro@example.com` のように、英数字と `@ . - _` だけの検索語では、画面の表示もリンク先も修正前と同じ（`@` は `%40` にエンコードされるが、サーバーでは `@` に戻るので結果は同じ）。
+- 日本語の検索語も、ブラウザが送るときに UTF-8 で % エンコードしていたので、リンク先で受け取る値は同じ（DSpace の推奨どおり、サーブレットコンテナの URI 文字コードを UTF-8 にしている場合）。
+- 検索結果の一覧、ページ送りの番号、ソート、「選択」「追加」ボタンの動きは変えていない。
+
+変わる点（改善）:
+- 検索ボックスの初期値: 修正前は `a&amp;b` のような検索語が `a&b` に化けて表示されていたが、修正後は入力したとおりに表示される。
+- ページ送りリンク: 修正前は `&` `#` `+` `%` や空白を含む検索語が URL の区切りとして解釈され、2 ページ目以降で検索語が壊れていた（例: `a&b` は `search=a` と `b=` に分かれる）。修正後は正しく引き継がれる。
+
+#### 4. 注意点
+
+- 修正したのは、検索パラメータ `search` による反射型 XSS（2 種類の sink）だけである。
+- 修正していないもの（XSS 以外）:
+  - `first` / `offset` に負の数（例: `offset=-5`）を与えると、`epeople.get(負の値)` で例外になり 500 エラーが返る（入力値の範囲チェックがない）。セキュリティ上の影響は小さいので、今回は直していない。直すなら、サーブレットで `first` と `offset` が 0 未満のときは 0 にする。
+  - `/tools/*` には registered-only フィルタしかなく、このサーブレットは管理者かどうかを確認していない。ログインしたユーザーなら誰でも e-person 一覧（メールアドレスなど）を見られる。これは権限設計の問題で、XSS とは別なので扱っていない。
+- 残る制約:
+  - `jumpLink` 全体（コンテキストパスを含む）は HTML エスケープしていない。コンテキストパスはサーバーの配置で決まる値なので、今回は信頼できる値として扱った。より堅くするなら、href に出すときに `Utils.addEntities(jumpLink)` もかける。
+  - `&` は HTML 上では `&amp;` と書くのが厳密だが、元のコードどおり生の `&` のままにしている（ブラウザは正しく解釈し、XSS には関係しない）。
+  - Content-Security-Policy などの多層防御は入れていない。
+
+### 修正したコード: eperson-list.jsp
+
+```jsp
+<%--
+
+    The contents of this file are subject to the license and copyright
+    detailed in the LICENSE and NOTICE files at the root of the source
+    tree and available online at
+
+    http://www.dspace.org/license/
+
+--%>
+
+<%--
+  - Display list of E-people, with pagination
+  -
+  - Attributes:
+  -
+  -   epeople    - EPerson[] - all epeople to browse
+  -   sortby     - Integer - field to sort by (constant from EPerson.java) (when show all)
+  -   first      - Integer - index of first eperson to display (when show all)
+  -   multiple   - if non-null, this is for selecting multiple epeople
+  -   search     - String - query string for search eperson
+  -   offset     - Integer - offset in a search result set
+  --%>
+
+<%@ page contentType="text/html;charset=UTF-8" %>
+
+<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt"
+    prefix="fmt" %>
+
+<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
+
+<%@page import="org.apache.commons.lang.StringEscapeUtils"%>
+<%@ page import="org.dspace.eperson.EPerson" %>
+<%@ page import="org.dspace.core.Utils" %>
+<%@ page import="java.util.List" %>
+<%-- 修正: 検索語 search をリンク URL に入れる前に URL エンコードするため、URLEncoder を import する --%>
+<%@ page import="java.net.URLEncoder" %>
+
+<%
+	int PAGESIZE = 50;
+
+    List<EPerson> epeople =
+        (List<EPerson>) request.getAttribute("epeople");
+    int sortBy = ((Integer)request.getAttribute("sortby" )).intValue();
+    int first = ((Integer)request.getAttribute("first")).intValue();
+	boolean multiple = (request.getAttribute("multiple") != null);
+	String search = (String) request.getAttribute("search");
+	if (search == null) search = "";
+	int offset = ((Integer)request.getAttribute("offset")).intValue();
+
+	// Make sure we won't run over end of list
+	int last;
+	if (search != null && !search.equals(""))
+	{
+		last = offset + PAGESIZE;
+	}
+	else
+	{
+	  last = first + PAGESIZE;
+	}
+	if (last >= epeople.size()) last = epeople.size() - 1;
+
+	// Index of first eperson on last page
+	int jumpEnd = ((epeople.size() - 1) / PAGESIZE) * PAGESIZE;
+
+	// Now work out values for next/prev page buttons
+	int jumpFiveBack;
+	if (search != null && !search.equals(""))
+	{
+	    jumpFiveBack = offset - PAGESIZE * 5;
+	}
+	else
+	{
+		jumpFiveBack = first - PAGESIZE * 5;
+	}
+	if (jumpFiveBack < 0) jumpFiveBack = 0;
+
+	int jumpOneBack;
+	if (search != null && !search.equals(""))
+	{
+		jumpOneBack = offset - PAGESIZE;
+	}
+	else
+	{
+	   jumpOneBack = first - PAGESIZE;
+	}
+	if (jumpOneBack < 0) jumpOneBack = 0;
+
+	int jumpOneForward;
+	if (search != null && !search.equals(""))
+	{
+		jumpOneForward = offset + PAGESIZE;
+	}
+	else
+	{
+		jumpOneForward = first + PAGESIZE;
+	}
+	if (jumpOneForward > epeople.size()) jumpOneForward = jumpEnd;
+
+	int jumpFiveForward;
+	if (search != null && !search.trim().equals(""))
+	{
+		jumpFiveForward = offset + PAGESIZE * 5;
+	}
+	else
+	{
+		jumpFiveForward = first + PAGESIZE * 5;
+	}
+	if (jumpFiveForward > epeople.size()) jumpFiveForward = jumpEnd;
+
+	// What's the link?
+	String sortByParam = "lastname";
+	if (sortBy == EPerson.EMAIL) sortByParam = "email";
+	if (sortBy == EPerson.ID) sortByParam = "id";
+	if (sortBy == EPerson.LANGUAGE) sortByParam = "language";
+
+	String jumpLink;
+	if (search != null && !search.equals(""))
+	{
+		// 修正: 元は search を生のまま URL に連結しており、「"」や「<」を含む検索語で
+		// href 属性（200〜205 行目・329〜334 行目に相当する箇所）の外に抜け出せた。
+		// URLEncoder.encode で UTF-8 の URL エンコードをかけ、英数字・「.-*_」・「+」・「%xx」だけの
+		// 文字列にしてから連結する。これで「" < > ' &」などは %22 %3C %3E %27 %26 になり、属性を閉じられない。
+		jumpLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first="+first+"&search="+URLEncoder.encode(search, "UTF-8")+"&offset=";
+	}
+	else
+	{
+		jumpLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first=";
+	}
+	String sortLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&first=" + first + "&sortby=";
+%>
+
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html>
+    <head>
+        <%-- <title>Select E-people</title> --%>
+        <title><fmt:message key="jsp.tools.eperson-list.title"/></title>
+        <meta http-equiv="Content-Type" content="text/html; charset=UTF-8"/>
+        <link rel="stylesheet" href="<%= request.getContextPath() %>/styles.css" type="text/css"/>
+        <link rel="shortcut icon" href="<%= request.getContextPath() %>/favicon.ico" type="image/x-icon"/>
+        <link rel="stylesheet" href="<%= request.getContextPath() %>/static/css/jquery-ui-1.10.3.custom/redmond/jquery-ui-1.10.3.custom.css" type="text/css" />
+        <link rel="stylesheet" href="<%= request.getContextPath() %>/static/css/bootstrap/bootstrap.min.css" type="text/css" />
+        <link rel="stylesheet" href="<%= request.getContextPath() %>/static/css/bootstrap/bootstrap-theme.min.css" type="text/css" />
+        <link rel="stylesheet" href="<%= request.getContextPath() %>/static/css/bootstrap/dspace-theme.css" type="text/css" />
+        <script type='text/javascript' src="<%= request.getContextPath() %>/static/js/jquery/jquery-1.10.2.min.js"></script>
+        <script type='text/javascript' src='<%= request.getContextPath() %>/static/js/jquery/jquery-ui-1.10.3.custom.min.js'></script>
+        <script type='text/javascript' src='<%= request.getContextPath() %>/static/js/bootstrap/bootstrap.min.js'></script>
+        <script type='text/javascript' src='<%= request.getContextPath() %>/static/js/holder.js'></script>
+        <script type="text/javascript" src="<%= request.getContextPath() %>/utils.js"></script>
+
+<script type="text/javascript">
+<!-- Begin
+
+// Add the selected items to main e-people list by calling method of parent
+function addEPerson(id, email, name)
+{
+	self.opener.addEPerson(id, email, name);
+}
+
+// Clear selected items from main e-people list
+function clearEPeople()
+{
+	var list = self.opener.document.epersongroup.eperson_id;
+	while (list.options.length > 0)
+	{
+		list.options[0] = null;
+	}
+}
+
+// End -->
+</script>
+	</head>
+	<body class="pageContents">
+    <%-- <h3>E-people <%= first + 1 %>-<%= last + 1 %> of <%= epeople.length %></h3> --%>
+	<h3><fmt:message key="jsp.tools.eperson-list.heading">
+        <fmt:param><%= ((search != null && !search.equals(""))?offset:first) + 1 %></fmt:param>
+        <fmt:param><%= last + 1 %></fmt:param>
+        <fmt:param><%= epeople.size() %></fmt:param>
+    </fmt:message></h3>
+
+<%
+	if (multiple)
+	{ %>
+	<%-- <p class="submitFormHelp">Clicking on the 'Add' button next to an e-person will add that
+	e-person to the list on the main form. </p> --%>
+	<p class="submitFormHelp"><fmt:message key="jsp.tools.eperson-list.info1"/></p>
+<%  } %>
+<center>
+	<form method="get">
+	    <input type="hidden" name="first" value="<%= first %>" />
+	    <input type="hidden" name="sortby" value="<%= sortBy %>" />
+	    <input type="hidden" name="multiple" value="<%= multiple %>" />
+	    <label for="search"><fmt:message key="jsp.tools.eperson-list.search.query"/></label>
+	    <%-- 修正: 元は value="<%= search %>" で検索語を生のまま属性値に出力しており、「"」で属性を閉じて
+	         イベントハンドラや script 要素を挿入できた。Utils.addEntities（HTML エスケープ）を通してから出力する。 --%>
+	    <input class="form-control" style="width:200px;"type="text" name="search" value="<%= Utils.addEntities(search) %>"/>
+	    <input class="btn btn-success" type="submit" value="<fmt:message key="jsp.tools.eperson-list.search.submit" />" />
+	<%
+	    if (search != null && !search.equals("")){   %>
+	    <a class="btn btn-warning" href="<%= request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first="+first %>"><fmt:message key="jsp.tools.eperson-list.search.return-browse" /></a>
+		<%}%>
+
+	</form>
+</center>
+
+<%-- Controls for jumping around list--%>
+<div class="span12" style="text-align:center">
+	<ul class="pagination">
+			<li><a href="<%= jumpLink %>0"><fmt:message key="jsp.tools.eperson-list.jump.first"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpFiveBack %>"><fmt:message key="jsp.tools.eperson-list.jump.five-back"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpOneBack %>"><fmt:message key="jsp.tools.eperson-list.jump.one-back"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpOneForward %>"><fmt:message key="jsp.tools.eperson-list.jump.one-forward"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpFiveForward %>"><fmt:message key="jsp.tools.eperson-list.jump.five-forward"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpEnd %>"><fmt:message key="jsp.tools.eperson-list.jump.last"/></a></li>
+	</ul>
+</div>
+
+<div class="span12" style="text-align:left">
+	<%
+		if (search != null && !search.equals(""))
+		{ %>
+			<p><fmt:message key="jsp.tools.eperson-list.results">
+				<fmt:param><%= Utils.addEntities(search) %></fmt:param>
+			</fmt:message></p>
+	<%	} %>
+</div>
+
+<br/>
+
+	<form method="get" action=""> <%-- Will never actually be posted, it's just so buttons will appear --%>
+
+    <table class="table table-striped" align="center" summary="Epeople list">
+<% if (search != null && !search.equals(""))
+   {  %>
+       <tr>
+            <th>&nbsp;</th>
+            <th><fmt:message key="jsp.tools.eperson-list.th.id" /></th>
+            <th><fmt:message key="jsp.tools.eperson-list.th.email" /></th>
+            <th><fmt:message key="jsp.tools.eperson-list.th.lastname" /></th>
+            <th><fmt:message key="jsp.tools.eperson-list.th.lastname" /></th>
+        </tr>
+<% }
+   else
+   {  %>
+        <tr>
+            <th id="t1">&nbsp;</th>
+            <th id="t2"><%
+                if (sortBy == EPerson.ID)
+                {
+                    %><fmt:message key="jsp.tools.eperson-list.th.id"/><span class="glyphicon glyphicon-arrow-down"><%
+                }
+                else
+                {
+                    %><a href="<%= sortLink %>id"><fmt:message key="jsp.tools.eperson-list.th.id" /></a><%
+                }
+            %></th>
+            <th id="t3"><%
+                if (sortBy == EPerson.EMAIL)
+                {
+                    %><fmt:message key="jsp.tools.eperson-list.th.email"/><span class="glyphicon glyphicon-arrow-down"><%
+                }
+                else
+                {
+                    %><a href="<%= sortLink %>email"><fmt:message key="jsp.tools.eperson-list.th.email" /></a><%
+                }
+            %></th>
+            <%-- <th class="oddRowEvenCol"><%= sortBy == EPerson.LASTNAME ? "<strong>Last Name &uarr;</strong>" : "<a href=\"" + sortLink + "lastname\">Last Name</a>" %></th> --%>
+            <th id="t4"><%
+                if (sortBy == EPerson.LASTNAME)
+                {
+                    %><fmt:message key="jsp.tools.eperson-list.th.lastname"/><span class="glyphicon glyphicon-arrow-down"><%
+                }
+                else
+                {
+                    %><a href="<%= sortLink %>lastname"><fmt:message key="jsp.tools.eperson-list.th.lastname" /></a><%
+                }
+            %></th>
+
+            <th id="t5"><fmt:message key="jsp.tools.eperson-list.th.firstname"/></th>
+
+             <th id="t6"><%
+                if (sortBy == EPerson.LANGUAGE)
+                {
+                    %><fmt:message key="jsp.tools.eperson-list.th.language"/><span class="glyphicon glyphicon-arrow-down"></span><%
+                }
+                else
+                {
+                    %><a href="<%= sortLink %>language"><fmt:message key="jsp.tools.eperson-list.th.language" /></a><%
+                }
+            %></th>
+
+        </tr>
+<%  }
+    String row = "even";
+
+	// If this is a dialogue to select a *single* e-person, we want
+	// to clear any existing entry in the e-person list, and
+	// to close this window when a 'select' button is clicked
+	String clearList = (multiple ? "" : "clearEPeople();");
+	String closeWindow = (multiple ? "" : "window.close();");
+
+
+    for (int i = (search != null && !search.equals(""))?offset:first; i <= last; i++)
+    {
+        EPerson e = epeople.get(i);
+		// Make sure no quotes in full name will mess up our Javascript
+        String fullname = StringEscapeUtils.escapeXml(StringEscapeUtils.escapeJavaScript(e.getFullName()));
+        String email = StringEscapeUtils.escapeXml(StringEscapeUtils.escapeJavaScript(e.getEmail()));
+%>
+  <tr>
+			<td headers="t1">
+			    <input class="btn btn-success" type="button" value="<%
+			if (multiple) { %><fmt:message key="jsp.tools.general.add"/><% }
+			else {          %><fmt:message key="jsp.tools.general.select"/><% } %>" onclick="javascript:<%= clearList %>addEPerson('<%= e.getID() %>', '<%= email %>', '<%= fullname %>');<%= closeWindow %>"/></td>
+			<td headers="t2"><%= e.getID() %></td>
+			<td headers="t3"><%= (e.getEmail() == null ? "" : Utils.addEntities(e.getEmail())) %></td>
+            <td headers="t4">
+                <%= (e.getLastName() == null ? "" : Utils.addEntities(e.getLastName())) %>
+            </td>
+            <td headers="t5">
+                <%= (e.getFirstName() == null ? "" : Utils.addEntities(e.getFirstName())) %>
+            </td>
+            <td headers="t6">
+                <%= (e.getLanguage() == null ? "" : Utils.addEntities(e.getLanguage())) %>
+            </td>
+        </tr>
+<%
+        row = (row.equals("odd") ? "even" : "odd");
+    }
+%>
+    </table>
+
+<br/>
+
+<%-- Controls for jumping around list--%>
+<div class="span12" style="text-align:center">
+	<ul class="pagination">
+			<li><a href="<%= jumpLink %>0"><fmt:message key="jsp.tools.eperson-list.jump.first"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpFiveBack %>"><fmt:message key="jsp.tools.eperson-list.jump.five-back"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpOneBack %>"><fmt:message key="jsp.tools.eperson-list.jump.one-back"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpOneForward %>"><fmt:message key="jsp.tools.eperson-list.jump.one-forward"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpFiveForward %>"><fmt:message key="jsp.tools.eperson-list.jump.five-forward"/></a></li>
+			<li><a href="<%= jumpLink %><%= jumpEnd %>"><fmt:message key="jsp.tools.eperson-list.jump.last"/></a></li>
+	</ul>
+</div>
+
+	<%-- <p align="center"><input type="button" value="Close" onClick="window.close();"/></p> --%>
+	<p align="center">
+		<input type="button" class="btn btn-danger" value="<fmt:message key="jsp.tools.eperson-list.close.button"/>" onclick="window.close();"/>
+			</p>
+
+	</form>
+
+	</body>
+</html>
+```
+
+---
