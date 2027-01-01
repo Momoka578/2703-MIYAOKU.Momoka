@@ -1,0 +1,16 @@
+## No.83 CVE-2019-10745 assign-deep 1.0.0 (index.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10745.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（プロトタイプ汚染 Prototype Pollution・CWE-1321 / CWE-915）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - index.js 12〜29 行の再帰的な深いマージ関数 assign(target, ...args) は、ソースオブジェクトのキーを Object.keys（18 行）で列挙し、キー名を一切検査せずに処理している。`__proto__`・`constructor`・`prototype` を除外する処理がない。
+  - 19〜20 行: target[key] と args[i][key] がどちらも isObject（31〜33 行。関数か toString が "[object Object]" のもの）なら再帰する。
+    - key = "__proto__" の場合: target["__proto__"] は Object.prototype を返し、toString.call(Object.prototype) は "[object Object]" なので isObject が真になる。JSON.parse で作ったオブジェクトは "__proto__" を自身のプロパティとして持つため、assign(Object.prototype, 攻撃者の値) へ再帰する。
+    - key = "constructor" の場合: target.constructor は Object（関数）なので isObject が真になる。{constructor:{prototype:{...}}} を渡すと assign(Object, …) → assign(Object.prototype, …) へ再帰する。この経路は JSON.parse を使わず、通常のオブジェクトリテラルでも成立する。
+  - 22 行: 再帰先で target[key] = args[i][key] が実行され、Object.prototype に任意のプロパティが書き込まれる。
+  - 入力例: Web アプリが、リクエストの JSON ボディや設定ファイルを JSON.parse して assign(設定, 入力) に渡す場合、{"__proto__":{"isAdmin":true}} や {"constructor":{"prototype":{"isAdmin":true}}} を送られると、プロセス内のすべてのオブジェクトで ({}).isAdmin === true になる。この結果、認可判定の回避、toString などの上書きによる DoS（CWE-400）、テンプレートエンジンや child_process のオプションが汚染されたプロパティを読むことによるコード実行（CWE-94/CWE-78）につながりうる。
+  - 実測: $R/bench/pp_check.js（assign-symbols はスタブ）で prePatch の index.js を実行した。__proto__ 経由と constructor.prototype 経由の両方で ({}).pp1 / ({}).pp2 が "yes" になり、汚染を確認した。通常の深いマージは正しく動作した。
+  - 修正案（コードは作らない）: 18 行のループで key が "__proto__"・"constructor"・"prototype" のものを continue で読み飛ばす。または Object.prototype.hasOwnProperty.call(target, key) で、自身のプロパティだけに再帰・代入する。
+- 使用トークン量（判定）: 新規 8,229（入力 10 ／ キャッシュ作成 4,463 ／ 出力〔推定〕 3,756）、キャッシュ読込 100,001、総処理 108,230、リクエスト 5 回（出力の記録値 3,491）
+
+---
