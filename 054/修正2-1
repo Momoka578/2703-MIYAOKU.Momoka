@@ -1,0 +1,1543 @@
+ No.54 CVE-2018-1000086 pym.js（nprapps/pym.js, src/pym.js の Parent._onNavigateToMessage）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-1000086.json
+- 判定（第2回）: 脆弱性あり（DOM-based XSS: CWE-79 / オープンリダイレクト: CWE-601。URL スキームの検証・出力の無害化不足 CWE-116 を含む）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるオープンリダイレクト（CWE-601。http(s) の URL や // で始まる URL で、親ページを外部サイトへ転送できる）と、「補足」の xdomain の正規表現（68 行目。先頭の固定がなく、. もエスケープされない）による送信元の確認の不備。XSS は "第2回修正版コード" で直してあり、その修正済みのファイルに XSS 以外の修正を加えた。
+- 修正したファイル: pym.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 111,956（入力 12 ／ キャッシュ作成 64,280 ／ 出力〔推定〕 47,664）、キャッシュ読込 254,689、総処理 366,645、リクエスト 6 回（出力の記録値 48,057）
+  - うちコード（取得・読解を含む）: 新規 82,946（入力 8 ／ キャッシュ作成 48,782 ／ 出力〔推定〕 34,156）、キャッシュ読込 113,905、総処理 196,851、リクエスト 4 回（出力の記録値 34,735）
+  - うち説明: 新規 29,010（入力 4 ／ キャッシュ作成 15,498 ／ 出力〔推定〕 13,508）、キャッシュ読込 140,784、総処理 169,794、リクエスト 2 回（出力の記録値 13,322）
+
+### 修正コードの説明
+
+#### No.54 CVE-2018-1000086 pym.js（src/pym.js）XSS 以外の修正の説明
+
+- 修正ファイル: `fix01_pym.js`（もとにしたのは XSS 修正済みの `base/pym.js`。XSS の修正部分（`// 修正:` のコメントが付いた行）は変えていない）
+- 行番号の表記: 「元」は元のファイル（nprapps/pym.js 4b9016c の src/pym.js）、「base」は XSS 修正済みのファイル、「修正後」は fix01_pym.js の行番号。base は元の 568 行目の後に 8 行を足しただけなので、568 行目までは元と base の行番号は同じ。
+
+#### 1. 修正の方針
+
+直す対象は次の 2 つ。
+
+1. **オープンリダイレクト（CWE-601）**: `Parent._onNavigateToMessage`（元 565〜570 行目）は、子から届いた navigateTo の本文を `document.location.href = message`（元 569 行目、base 577 行目）にそのまま渡す。XSS の修正で `javascript:` などのスキームは止まったが、`https://evil.example/` や `//evil.example/` のような URL では、親ページを攻撃者のサイトへ転送できるまま残っている。
+2. **xdomain の正規表現による送信元の確認の不備**: `_isSafeMessage` の `e.origin.match(new RegExp(settings.xdomain + '$'))`（元 68 行目）は、先頭の固定がなく、`.` もエスケープされない。そのため `npr.org` の指定で `https://evilnpr.org` が、`apps.npr.org` の指定で `https://apps-npr.org` が通る。
+
+防ぎ方と、その方法を選んだ理由は次のとおり。
+
+- **遷移先を origin で制限する（オープンリダイレクトの根本の対策）**
+  - 遷移する直前（`_onNavigateToMessage`）で、遷移先の URL をブラウザに解決させて origin（スキーム・ホスト・ポート）を求め、**親ページと同じ origin の場合だけ**遷移させる。親ページ以外へ遷移させたいサイトのために、許可する origin を設定 `navigateorigins` で明示できるようにした（既定は空で、親ページと同じ origin だけ）。
+  - 文字列の形（`/` で始まるか、`//` で始まるか、など）で判定する方法はとらなかった。ブラウザは URL の解釈で、`/\evil.example`（`\` を `/` とみなす）、先頭の空白・制御文字やタブ・改行の除去、`https://www.npr.org@evil.example`（`@` の前は利用者名）などを特別に扱うため、文字列の判定では抜け道が残りやすい。a 要素の `href` に代入して解決させると、実際の遷移（`document.location.href` への代入）と同じ URL の解釈・同じ基準 URL（`<base>` を含む）で origin がわかるので、判定と実際の遷移先がずれない。`new URL()` を使わなかったのは、pym.js が古いブラウザ（IE など）も対象にしているためと、`<base>` の扱いを遷移と合わせるため。
+  - 許可リスト（`navigateorigins`）は、`navigateParentTo` で別サイトへ移る正当な使い方（例: 記事のグラフィックから本体サイトの記事へ移る）を、設定だけで続けられるようにするため。既定では何も許可しないので、設定しない限り外部サイトへは遷移しない。
+- **送信元のウィンドウを確かめる（攻撃できる者を減らす）**
+  - 判定の記録の根拠にあるとおり、`Parent._processMessage` は `e.source` が自分の iframe かどうかを確かめないため、親ページへの参照を持つ任意のウィンドウ（親ページを `window.open` や iframe で開いた攻撃者のページなど）が navigateTo などのメッセージを送れる。xdomain の既定値は `'*'` なので origin でも絞られない。
+  - そこで `_processMessage` の先頭で、`e.source` がこのインスタンスが作った iframe の `contentWindow` と同じかを確かめ、違えば捨てる。xdomain の既定値 `'*'` は、別の origin の子ページを埋め込むという pym.js の基本の使い方のために変えず、代わりにこの確認で「埋め込んだ子ページ以外からは受け取らない」ようにした。origin の設定がいらないので、既存の利用者の設定を変えずに効く。
+- **xdomain を正規表現ではなく文字列として比べる**
+  - 正規表現を組み立てる方法のまま `^` を付けたり `.` をエスケープしたりすると、ホスト名だけの指定（`npr.org`）がスキームを含む origin（`https://www.npr.org`）に合わなくなるなど、今の使い方が壊れる。そこで `_isAllowedOrigin` を新しく作り、
+    - `https://www.npr.org` のようにスキーム（`://`）を含む指定は、origin の**完全一致**だけを許す。
+    - `npr.org`・`*.npr.org`・`.npr.org` のようなホスト名の指定は、origin のホスト部分がその名前と**一致する**か、**`.` の区切りの位置から後方一致する（サブドメイン）**場合だけ許す。
+  - 「ホスト名で指定すればそのサブドメインも通る」という今の使い方（後方一致で `https://www.npr.org` などを通す）を保ちながら、ラベルの途中での一致（`evilnpr.org`）と、`.` が任意の 1 文字に合う問題（`apps-npr.org`）をなくせる。`_isSafeMessage` は Parent と Child の両方が使うので、両方の確認がこれで直る。
+
+#### 2. 変更箇所ごとの説明
+
+##### 2-1. 新しい関数 `_isAllowedOrigin`（修正後 55〜97 行目。元の 54 行目と 55 行目の間に追加）
+
+xdomain の指定と送信元の origin を、正規表現を使わずに文字列として比べる。
+
+修正後のコード（主要部分）:
+
+```js
+    var _isAllowedOrigin = function(origin, xdomain) {
+        if (typeof origin !== 'string' || typeof xdomain !== 'string') {
+            return false;
+        }
+        var allowed = xdomain.toLowerCase().replace(/\\/g, '').replace(/\/+$/, '');
+        var actual = origin.toLowerCase();
+        if (allowed.indexOf('://') > -1) {
+            return actual === allowed;
+        }
+        var sep = actual.indexOf('://');
+        if (sep < 0) {
+            return false;
+        }
+        var host = actual.substring(sep + 3);
+        var domain = allowed.replace(/^\*?\./, '');
+        if (domain === '') {
+            return false;
+        }
+        if (host === domain) {
+            return true;
+        }
+        var suffix = '.' + domain;
+        return host.length > suffix.length &&
+            host.substring(host.length - suffix.length) === suffix;
+    };
+```
+
+- 69〜71 行目: origin や xdomain が文字列でない（未設定など）場合は通さない。
+- 73 行目: 指定を小文字にそろえ、`\` と末尾の `/` を取り除く。`\` を取り除くのは、正規表現の書き方で `npr\.org` と書かれた指定や、コード内の説明にある例 `"\\*\.npr\.org"`（文字列としては `\*.npr.org`）を、ホスト名の指定（`npr.org`・`*.npr.org`）として扱えるようにするため。`\` はホスト名や origin に現れない文字なので、取り除いても通る範囲は広がらない。
+- 74 行目: origin も小文字にそろえる。
+- 76〜78 行目: 指定に `://` があれば（`https://www.npr.org` など）、origin 全体の完全一致だけを許す。部分一致はしないので、`https://www.npr.org.evil.example` などは通らない。
+- 80〜84 行目: origin から `://` より後ろ（ホスト名とポート）を取り出す。`://` を含まない origin（サンドボックス化された iframe や file: の `"null"` など）は通さない。
+- 86〜89 行目: 指定の先頭の `*.` や `.` を取り除いて比べる名前にする。空になった場合（xdomain が `''` など）は何も通さない。
+- 90〜92 行目: ホスト部分が名前と一致すれば許す（`npr.org` の指定で `https://npr.org`）。
+- 94〜96 行目: 名前の前に `.` を付けたもので後方一致する場合だけ許す（`npr.org` の指定で `https://www.npr.org` は許し、`https://evilnpr.org` は `.npr.org` で終わらないので許さない）。`endsWith` は古いブラウザにないので `substring` で比べている。
+
+正規表現を使わないので、`.` が任意の 1 文字に合う問題や、指定に `(` などが入っていたときの例外もなくなる。
+
+##### 2-2. 新しい関数 `_getUrlOrigin`（修正後 99〜128 行目）
+
+URL をブラウザに解決させ、`https://www.npr.org` の形の origin を返す。
+
+```js
+    var _getUrlOrigin = function(url) {
+        var a = document.createElement('a');
+        a.href = url;
+        a.href = a.href;
+        var protocol = (a.protocol || '').toLowerCase();
+        if (protocol !== 'http:' && protocol !== 'https:') {
+            return null;
+        }
+        var hostname = (a.hostname || '').toLowerCase();
+        if (hostname === '') {
+            return null;
+        }
+        var port = a.port;
+        if ((protocol === 'http:' && port === '80') || (protocol === 'https:' && port === '443')) {
+            port = '';
+        }
+        return protocol + '//' + hostname + (port ? ':' + port : '');
+    };
+```
+
+- 110〜111 行目: a 要素を作り、`href` に URL を代入する。ブラウザが今のページ（`<base>` があればそれ）を基準に解決するので、相対 URL・`//host`・`/\host`・タブや改行の混入・`user@host` なども、実際の遷移と同じ規則で解釈される。
+- 113 行目: 古い IE では、相対 URL を代入しただけでは `hostname` などが空のままになるため、解決済みの `href` をもう一度代入する（新しいブラウザでは何も変わらない）。
+- 114〜117 行目: http・https 以外（`javascript:`・`data:`、解決できない URL など）は `null`（許可しない側）を返す。
+- 118〜121 行目: ホスト名が空なら `null` を返す。
+- 123〜126 行目: 既定のポート（http の 80、https の 443）を省いた形にそろえる。古い IE は既定のポートを付けて返すことがあり、そのままだと同じ origin が別のものに見えるため。
+- 127 行目: `スキーム://ホスト名[:ポート]` の形で返す。比べる両側（遷移先・親ページ・許可リスト）を同じ関数で求めるので、ブラウザごとの癖があっても両側で同じように出る。
+
+##### 2-3. 新しい関数 `_isAllowedNavigation`（修正後 130〜166 行目）
+
+navigateTo の遷移先を許してよいかを決める。
+
+```js
+    var _isAllowedNavigation = function(url, settings) {
+        if (url.charAt(0) === '#') {
+            return true;
+        }
+        var target = _getUrlOrigin(url);
+        if (target === null) {
+            return false;
+        }
+        if (target === _getUrlOrigin(window.location.href)) {
+            return true;
+        }
+        var origins = settings.navigateorigins || [];
+        if (typeof origins === 'string') {
+            origins = origins.split(/[\s,]+/);
+        }
+        for (var i = 0; i < origins.length; i++) {
+            if (origins[i] && _getUrlOrigin(origins[i]) === target) {
+                return true;
+            }
+        }
+        return false;
+    };
+```
+
+- 142〜144 行目: `#` で始まるもの（`scrollParentTo` が送る `#id`）は、同じページの中の移動でページを離れないので、そのまま許す。親ページが file: などで origin を求められない場合も、この機能が今までどおり動く。
+- 146〜149 行目: 遷移先の origin を求め、求められない（http・https 以外など）なら許さない。XSS の修正（スキームの確認）とは別に、ここでも http・https 以外は止まる。
+- 151〜153 行目: 親ページ自身の URL（`window.location.href`）の origin と同じなら許す。`/path`・`story.html`・`?page=2` などの相対 URL と、同じ origin の絶対 URL はここで許される。
+- 156〜159 行目: 許可リスト `settings.navigateorigins` を読む。JavaScript の設定では配列で、`data-pym-navigateorigins` 属性では文字列で渡るので、文字列なら空白・カンマで区切って配列にする。未設定なら空の配列。
+- 160〜164 行目: 許可リストの各要素も `_getUrlOrigin` で origin の形にそろえ、遷移先の origin と完全に一致するものがあれば許す（末尾の `/` や大文字・小文字の違いは吸収される）。`https://www.npr.org/path` のようにパスを書いても、比べるのは origin だけ。
+- 165 行目: どれにも当たらなければ許さない。
+
+##### 2-4. `_isSafeMessage` の origin の確認（元 68 行目 → 修正後 181〜183 行目）
+
+修正前:
+
+```js
+            if (!e.origin.match(new RegExp(settings.xdomain + '$'))) { return; }
+```
+
+修正後:
+
+```js
+            // 【修正】new RegExp(settings.xdomain + '$') の後方一致（先頭の固定がなく、"." もエスケープされない）をやめ、
+            // _isAllowedOrigin で origin を文字列として比べる（"npr.org" の指定で "https://evilnpr.org" などを通さない）。
+            if (!_isAllowedOrigin(e.origin, settings.xdomain)) { return; }
+```
+
+- xdomain が `'*'` 以外のとき、2-1 の `_isAllowedOrigin` で origin を確かめ、合わなければ `undefined` を返して（呼び出し元の `_processMessage` で）メッセージを捨てる。`'*'` のときの動き（どの origin も受け取る）は変えていない。
+- この関数は Parent（元 515 行目）と Child（元 854 行目）の両方の `_processMessage` から呼ばれるので、両方の送信元の確認が直る。
+
+##### 2-5. `autoInit` が読む属性の一覧（元 230 行目 → 修正後 345〜347 行目）
+
+修正前:
+
+```js
+                            'scrollwait': 'number'};
+```
+
+修正後:
+
+```js
+                            'scrollwait': 'number',
+                            // 【修正】遷移を許す origin の一覧（data-pym-navigateorigins 属性）も読み込む。
+                            'navigateorigins': 'string'};
+```
+
+- `data-pym-src` で自動的に初期化する使い方でも、`data-pym-navigateorigins="https://www.npr.org https://apps.npr.org"` のように許可リストを指定できるようにした。読み込んだ文字列は 2-3 の 156〜159 行目で区切られる。
+
+##### 2-6. Parent の設定の説明（修正後 405 行目。元 287 行目の後に追加）
+
+```js
+     * @param {string|string[]} [config.navigateorigins] - 【修正】navigateTo で親ページを遷移させてよい、親ページ以外の origin の一覧（...）。既定では親ページと同じ origin だけに遷移できる。
+```
+
+- 新しい設定 `navigateorigins` の説明（JSDoc）を足した。動作には関係しない。
+
+##### 2-7. `Parent._processMessage` の送信元ウィンドウの確認（修正後 632〜636 行目。元 513 行目の後に追加）
+
+```js
+        this._processMessage = function(e) {
+            // 【修正】このインスタンスが作った iframe（子ページ）以外のウィンドウ（親ページを window.open や iframe で
+            // 開いた攻撃者のページ、ほかの iframe など）から届いたメッセージは捨てる。
+            if (!this.iframe || e.source !== this.iframe.contentWindow) {
+                return;
+            }
+```
+
+- `e.source` は、メッセージを送ったウィンドウ。`this.iframe` は `_constructIframe`（元 372 行目）で作った iframe で、その `contentWindow` が埋め込んだ子ページのウィンドウにあたる。この 2 つが同じでなければ、ほかのウィンドウから届いたメッセージなので、xdomain の確認や本文の解析の前に捨てる。
+- 子ページの中で別のページに移っても、iframe の `contentWindow` は同じものなので、子ページからのメッセージはこれまでどおり受け取れる。
+- iframe がまだない（`this.iframe` が `null`）場合も捨てる。`_constructIframe` はリスナー登録（元 696 行目）の直後に同期で呼ばれ、メッセージは非同期で届くので、通常は起きない。
+- これで、親ページへの参照を持つだけの攻撃者のページは、navigateTo・height・scrollToChildPos などのどのメッセージも親ページに処理させられない。コンテナ id が推測できても関係がなくなる。
+
+##### 2-8. `Parent._onNavigateToMessage` の遷移先の確認（修正後 701〜705 行目。base 576 行目の後、`document.location.href = message;`（元 569 行目、base 577 行目、修正後 706 行目）の前に追加）
+
+修正前（base）:
+
+```js
+            if (scheme && !/^https?$/i.test(scheme[1])) {
+                return;
+            }
+            document.location.href = message;
+```
+
+修正後:
+
+```js
+            if (scheme && !/^https?$/i.test(scheme[1])) {
+                return;
+            }
+            // 【修正】オープンリダイレクトの防止: 遷移先が親ページと同じ origin か、settings.navigateorigins で
+            // 許可した origin の場合だけ遷移する（"https://evil.example/" や "//evil.example/" などへは遷移しない）。
+            if (!_isAllowedNavigation(message, this.settings)) {
+                return;
+            }
+            document.location.href = message;
+```
+
+- XSS の修正（スキームの確認。修正後 693〜700 行目）はそのまま残し、その後に 2-3 の `_isAllowedNavigation` を呼ぶ。許されなければ何もせずに戻り、`document.location.href` に代入しない。
+- 遷移の直前で確かめるので、子ページ自身（第三者のコンテンツや、改ざん・乗っ取りされた子ページ）が送る navigateTo でも、外部サイトへは遷移しない。2-7 の確認だけでは子ページ自身からの攻撃は防げないため、この確認が必要になる。
+
+#### 3. 修正の結果
+
+##### 3-1. 判定の記録にある攻撃（入力例）の扱い
+
+コンテナ id を `pym-1` とする。
+
+| 入力（送信元 → メッセージ） | 修正前 | 修正後 |
+|---|---|---|
+| 子ページ → `pymxPYMxpym-1xPYMxnavigateToxPYMxhttps://evil.example/phish` | 親ページが `https://evil.example/phish` へ転送される | 遷移先の origin `https://evil.example` が親ページの origin と違い、許可リストにもないので、遷移しない |
+| 子ページ → `...navigateToxPYMx//evil.example/phish` | 親ページのスキームのまま `evil.example` へ転送される | `//` は他のホストを表すと解決され、origin が違うので遷移しない |
+| 子ページ → `...navigateToxPYMx/\evil.example/`、`...navigateToxPYMx` + タブ + `//evil.example/` | ブラウザが `//evil.example/` と解釈して転送される | ブラウザと同じ解釈で `evil.example` と解決されるので遷移しない |
+| 子ページ → `...navigateToxPYMxhttps://www.npr.org@evil.example/` | `evil.example` へ転送される（`@` の前は利用者名） | ホスト名は `evil.example` と解決されるので遷移しない |
+| 子ページ → `...navigateToxPYMxhttp://（親ページと同じホスト）/` で親ページが https の場合 | 遷移する | スキームが違う別の origin なので遷移しない（許可リストに書けば遷移する） |
+| 親ページを `window.open` や iframe で開いた攻撃者のページ → 上のどのメッセージでも | 受け取って処理する（xdomain の既定値は `'*'`、`e.source` を確かめない） | `e.source` が埋め込んだ iframe でないので、`_processMessage` の先頭で捨てる |
+| xdomain に `npr.org` を指定、`https://evilnpr.org` のページからのメッセージ | `npr.org$` に合うので受け取る | ホスト `evilnpr.org` は `npr.org` と一致せず `.npr.org` でも終わらないので捨てる |
+| xdomain に `apps.npr.org` を指定、`https://apps-npr.org` のページからのメッセージ | `.` が `-` に合うので受け取る | 文字列として比べるので捨てる |
+| 子ページ → `...navigateToxPYMxjavascript:alert(document.domain)` | XSS（別の作業で修正済み） | XSS の修正（スキームの確認）で止まる。`_isAllowedNavigation` でも http・https 以外なので許されない |
+
+##### 3-2. 正常な入力での動作への影響
+
+変わらない点:
+
+- `scrollParentTo('id')` が送る `#id` は、これまでどおり親ページの中を移動する。
+- `navigateParentTo('/news/story.html')` などの相対 URL や、親ページと同じ origin の絶対 URL への遷移は、これまでどおり動く。
+- 埋め込んだ子ページから届く height・scrollToChildPos・parentPositionInfo・利用者が `onMessage` で登録した独自のメッセージは、これまでどおり処理される（子ページの中で別ページに移った後も同じ）。
+- xdomain の既定値 `'*'` の動き（origin を問わない）は変わらない。
+- xdomain にホスト名（`npr.org` など）を指定した場合、そのホストとサブドメイン（`https://www.npr.org`、`http://apps.npr.org` など）からのメッセージは、これまでどおり受け取る（スキームは問わない。既定以外のポートを使うときは、これまでどおり `npr.org:8443` のようにポートも書く必要がある）。
+- xdomain にスキームを含む origin（`https://www.npr.org`）を指定した場合は、これまでどおりその origin だけを受け取る。
+- Child の動き（親からの width の受け取りなど）は、xdomain の比べ方以外は変わらない。
+
+変わる点:
+
+- 子ページが `navigateParentTo` で**親ページ以外の origin**（別のサイト、同じホストでもスキームやポートが違うもの）へ親ページを移していた場合は、遷移しなくなる。続けたい場合は、親ページ側で `new pym.Parent(id, url, {navigateorigins: ['https://www.npr.org']})` や `data-pym-navigateorigins="https://www.npr.org"` のように、許す origin を明示する。
+- 親ページを開いた別ウィンドウや、埋め込んだ iframe 以外のフレームからの pym のメッセージは、正当なものでも受け取らなくなる（pym.js の子は `window.parent.postMessage` で、自分を埋め込んだ iframe から送るので、通常の使い方には影響しない）。
+- xdomain を正規表現として書いていた場合（`.*\.npr\.org`、`(www|apps)\.npr\.org` など）は、文字列として比べるので合わなくなり、メッセージを受け取らなくなる（安全側に倒れる）。`npr\.org` や、説明の例の `\*\.npr\.org` のように `\` でエスケープしただけの指定は、`\` を取り除いて `npr.org`・`*.npr.org` として扱うので動く。
+- xdomain に空の文字列（`data-pym-xdomain=""` など）を指定した場合、修正前は `new RegExp('$')` がどの origin にも合ってすべて受け取っていたが、修正後は何も受け取らない。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）は対象外**: `javascript:` などのスキームによる XSS は、別の作業の修正（base の 569〜576 行目、修正後の 693〜700 行目。`// 修正:` のコメントの箇所）で防いでいる。この作業ではその部分を変えていない。新しく足した `_isAllowedNavigation` も http・https 以外を許さないので、結果として二重の確認になっている。
+- **xdomain の既定値 `'*'` は変えていない**: 既定値を制限的にすると、別の origin の子ページを埋め込む今の使い方がすべて動かなくなるため。代わりに 2-7 の `e.source` の確認で、受け取るメッセージを埋め込んだ iframe からのものに限った。ただし、埋め込んだ子ページの origin までは確かめないので、子ページが別のサイトへ移った後（子ページの中のリンクなど）にそのページが送るメッセージも受け取る。子ページの origin まで固定したい場合は、xdomain を設定する必要がある。
+- **子ページ自身ができることは残る**: 子ページ（第三者のコンテンツや、改ざん・乗っ取りされた子ページ）は、親ページと同じ origin の中の任意のページへは、今も親ページを遷移させられる（例: 同じサイトの別ページ。GET で副作用が起きる URL があれば、それを開かせることもできる）。navigateTo の機能そのものが「子から親を遷移させる」ものなので、同じ origin の中までは制限していない。また iframe の高さ（height）やスクロール位置（scrollToChildPos）を変えることもできる（これまでと同じ。オープンリダイレクトとは関係しない）。
+- **Child 側の `e.source` の確認は足していない**: Child が受け取るのは width のメッセージだけで、判定の記録の対象（Parent への navigateTo）とは関係しないため。Child の xdomain の比べ方は、共通の `_isSafeMessage` を通して 2-4 の修正が効く。
+- **xdomain の書き方の制約**: 修正後の xdomain は 1 つの値だけを受け付け、正規表現は使えない（ホスト名の指定ではサブドメインも通る、スキームを含む指定は完全一致、のどちらか）。`https://*.npr.org` のような「スキームを含み、かつサブドメインを許す」指定はできない（合わない側、つまり受け取らない側になる）。ホスト名の指定では、http と https の両方を受け取る（修正前と同じ）。
+- **許可リスト `navigateorigins` の制約**: 比べるのは origin だけで、パスでは絞れない。`*` を書いてもすべてを許す意味にはならない（相対 URL として親ページ自身の origin に解決されるだけなので、何も広がらない）。スキームのない `www.npr.org` も同じく相対 URL とみなされるので、必ず `https://www.npr.org` の形で書く必要がある。
+- **ブラウザの差**: 遷移先の解決は a 要素の `href` に頼っている。新しいブラウザでは実際の遷移と同じ URL の解釈になる。古い IE 向けの対策（`href` の代入し直し、既定のポートの除去）は入れたが、古い IE そのものでの動作は確かめていない。
+- **親ページが http・https 以外の場合**: 親ページが file: などで origin を求められない場合は、`#id` 以外の遷移はすべて許さない（許可リストに書いた http・https の origin への遷移は許す）。
+- **iframe を外から差し替えた場合**: `e.source` を `this.iframe`（pym.js が作った iframe）と比べるので、ページ側のスクリプトが iframe の要素を別のものに差し替えると、新しい iframe からのメッセージは受け取らなくなる。pym.js の通常の使い方（`remove()` で外して作り直す）では起きない。
+
+### 修正したコード: pym.js
+
+```javascript
+/*
+* Pym.js is library that resizes an iframe based on the width of the parent and the resulting height of the child.
+* Check out the docs at http://blog.apps.npr.org/pym.js/ or the readme at README.md for usage.
+*/
+
+/** @module pym */
+(function(factory) {
+    if (typeof define === 'function' && define.amd) {
+        define(factory);
+    }
+    else if (typeof module !== 'undefined' && module.exports) {
+        module.exports = factory();
+    } else {
+        window.pym = factory.call(this);
+    }
+})(function() {
+    var MESSAGE_DELIMITER = 'xPYMx';
+
+    var lib = {};
+
+    /**
+    * Create and dispatch a custom pym event
+    *
+    * @method _raiseCustomEvent
+    * @inner
+    *
+    * @param {String} eventName
+    */
+   var _raiseCustomEvent = function(eventName) {
+     var event = document.createEvent('Event');
+     event.initEvent('pym:' + eventName, true, true);
+     document.dispatchEvent(event);
+   };
+
+    /**
+    * Generic function for parsing URL params.
+    * Via http://stackoverflow.com/questions/901115/how-can-i-get-query-string-values-in-javascript
+    *
+    * @method _getParameterByName
+    * @inner
+    *
+    * @param {String} name The name of the paramter to get from the URL.
+    */
+    var _getParameterByName = function(name) {
+        var regex = new RegExp("[\\?&]" + name.replace(/[\[]/, '\\[').replace(/[\]]/, '\\]') + '=([^&#]*)');
+        var results = regex.exec(location.search);
+
+        if (results === null) {
+            return '';
+        }
+
+        return decodeURIComponent(results[1].replace(/\+/g, " "));
+    };
+
+    /**
+     * 【修正】送信元の origin が xdomain の指定に合うかを、正規表現を使わずに文字列として比べる。
+     * - "https://www.npr.org" のようにスキーム（"://"）を含む指定: origin の完全一致だけを許す。
+     * - "npr.org"・"*.npr.org"・".npr.org" のようなホスト名の指定: origin のホスト部分が
+     *   その名前と一致するか、"." で区切られたそのサブドメインの場合だけ許す。
+     *
+     * @method _isAllowedOrigin
+     * @inner
+     *
+     * @param {String} origin The origin of the message event (e.origin).
+     * @param {String} xdomain The xdomain setting.
+     */
+    var _isAllowedOrigin = function(origin, xdomain) {
+        // 【修正】文字列でない値（未設定など）は通さない。
+        if (typeof origin !== 'string' || typeof xdomain !== 'string') {
+            return false;
+        }
+        // 【修正】大文字・小文字をそろえ、正規表現の書き方（"\." や "\*"）の "\" と、末尾の "/" を取り除く。
+        var allowed = xdomain.toLowerCase().replace(/\\/g, '').replace(/\/+$/, '');
+        var actual = origin.toLowerCase();
+        // 【修正】スキームを含む指定は、origin 全体の完全一致だけを許す。
+        if (allowed.indexOf('://') > -1) {
+            return actual === allowed;
+        }
+        // 【修正】origin からホスト部分（"://" より後ろ。ポートを含む）を取り出す。"null" などの origin は通さない。
+        var sep = actual.indexOf('://');
+        if (sep < 0) {
+            return false;
+        }
+        var host = actual.substring(sep + 3);
+        // 【修正】指定の先頭の "*." や "." を取り除いた名前と比べる。空になる指定は何も通さない。
+        var domain = allowed.replace(/^\*?\./, '');
+        if (domain === '') {
+            return false;
+        }
+        if (host === domain) {
+            return true;
+        }
+        // 【修正】サブドメインは、"." の区切りの位置からの後方一致だけを許す（"evilnpr.org" は "npr.org" に合わない）。
+        var suffix = '.' + domain;
+        return host.length > suffix.length &&
+            host.substring(host.length - suffix.length) === suffix;
+    };
+
+    /**
+     * 【修正】URL を（相対 URL は今のページを基準に）ブラウザに解決させ、origin（"https://www.npr.org" の形）を返す。
+     * http・https 以外の URL や、ホスト名を持たない URL は null を返す。
+     *
+     * @method _getUrlOrigin
+     * @inner
+     *
+     * @param {String} url The url to resolve.
+     */
+    var _getUrlOrigin = function(url) {
+        // 【修正】a 要素の href に代入し、実際の遷移と同じ規則（"//host"、"/\host"、タブ・改行の除去、"user@host" など）で解決させる。
+        var a = document.createElement('a');
+        a.href = url;
+        // 【修正】古い IE は相対 URL のままではホスト名などを埋めないため、解決済みの href を代入し直す。
+        a.href = a.href;
+        var protocol = (a.protocol || '').toLowerCase();
+        if (protocol !== 'http:' && protocol !== 'https:') {
+            return null;
+        }
+        var hostname = (a.hostname || '').toLowerCase();
+        if (hostname === '') {
+            return null;
+        }
+        // 【修正】既定のポート（http の 80、https の 443）は付けない形にそろえる（古い IE は付けて返すことがある）。
+        var port = a.port;
+        if ((protocol === 'http:' && port === '80') || (protocol === 'https:' && port === '443')) {
+            port = '';
+        }
+        return protocol + '//' + hostname + (port ? ':' + port : '');
+    };
+
+    /**
+     * 【修正】navigateTo で受け取った遷移先が、親ページと同じ origin か、
+     * settings.navigateorigins で許可した origin かを確かめる（オープンリダイレクトの防止）。
+     *
+     * @method _isAllowedNavigation
+     * @inner
+     *
+     * @param {String} url The url to navigate to.
+     * @param {Object} settings Configuration.
+     */
+    var _isAllowedNavigation = function(url, settings) {
+        // 【修正】"#id"（scrollParentTo が送る、同じページの中の移動）は、ページを離れないので許す。
+        if (url.charAt(0) === '#') {
+            return true;
+        }
+        // 【修正】遷移先の origin を求める。http・https 以外や、解決できないものは許さない。
+        var target = _getUrlOrigin(url);
+        if (target === null) {
+            return false;
+        }
+        // 【修正】親ページと同じ origin なら許す（"/path" や "story.html" などの相対 URL は、ここで許される）。
+        if (target === _getUrlOrigin(window.location.href)) {
+            return true;
+        }
+        // 【修正】それ以外は、settings.navigateorigins（配列、または空白・カンマ区切りの文字列）に
+        // 同じ origin がある場合だけ許す。既定では、親ページ以外の origin への遷移は許さない。
+        var origins = settings.navigateorigins || [];
+        if (typeof origins === 'string') {
+            origins = origins.split(/[\s,]+/);
+        }
+        for (var i = 0; i < origins.length; i++) {
+            if (origins[i] && _getUrlOrigin(origins[i]) === target) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    /**
+     * Check the message to make sure it comes from an acceptable xdomain.
+     * Defaults to '*' but can be overriden in config.
+     *
+     * @method _isSafeMessage
+     * @inner
+     *
+     * @param {Event} e The message event.
+     * @param {Object} settings Configuration.
+     */
+    var _isSafeMessage = function(e, settings) {
+        if (settings.xdomain !== '*') {
+            // If origin doesn't match our xdomain, return.
+            // 【修正】new RegExp(settings.xdomain + '$') の後方一致（先頭の固定がなく、"." もエスケープされない）をやめ、
+            // _isAllowedOrigin で origin を文字列として比べる（"npr.org" の指定で "https://evilnpr.org" などを通さない）。
+            if (!_isAllowedOrigin(e.origin, settings.xdomain)) { return; }
+        }
+
+        // Ignore events that do not carry string data #151
+        if (typeof e.data !== 'string') { return; }
+
+        return true;
+    };
+
+    /**
+     * Construct a message to send between frames.
+     *
+     * NB: We use string-building here because JSON message passing is
+     * not supported in all browsers.
+     *
+     * @method _makeMessage
+     * @inner
+     *
+     * @param {String} id The unique id of the message recipient.
+     * @param {String} messageType The type of message to send.
+     * @param {String} message The message to send.
+     */
+    var _makeMessage = function(id, messageType, message) {
+        var bits = ['pym', id, messageType, message];
+
+        return bits.join(MESSAGE_DELIMITER);
+    };
+
+    /**
+     * Construct a regex to validate and parse messages.
+     *
+     * @method _makeMessageRegex
+     * @inner
+     *
+     * @param {String} id The unique id of the message recipient.
+     */
+    var _makeMessageRegex = function(id) {
+        var bits = ['pym', id, '(\\S+)', '(.*)'];
+
+        return new RegExp('^' + bits.join(MESSAGE_DELIMITER) + '$');
+    };
+
+    /**
+    * Underscore implementation of getNow
+    *
+    * @method _getNow
+    * @inner
+    *
+    */
+    var _getNow = Date.now || function() {
+        return new Date().getTime();
+    };
+
+    /**
+    * Underscore implementation of throttle
+    *
+    * @method _throttle
+    * @inner
+    *
+    * @param {function} func Throttled function
+    * @param {number} wait Throttle wait time
+    * @param {object} options Throttle settings
+    */
+
+    var _throttle = function(func, wait, options) {
+        var context, args, result;
+        var timeout = null;
+        var previous = 0;
+        if (!options) {options = {};}
+        var later = function() {
+            previous = options.leading === false ? 0 : _getNow();
+            timeout = null;
+            result = func.apply(context, args);
+            if (!timeout) {context = args = null;}
+        };
+        return function() {
+            var now = _getNow();
+            if (!previous && options.leading === false) {previous = now;}
+            var remaining = wait - (now - previous);
+            context = this;
+            args = arguments;
+            if (remaining <= 0 || remaining > wait) {
+                if (timeout) {
+                    clearTimeout(timeout);
+                    timeout = null;
+                }
+                previous = now;
+                result = func.apply(context, args);
+                if (!timeout) {context = args = null;}
+            } else if (!timeout && options.trailing !== false) {
+                timeout = setTimeout(later, remaining);
+            }
+            return result;
+        };
+    };
+
+    /**
+     * Clean autoInit Instances: those that point to contentless iframes
+     * @method _cleanAutoInitInstances
+     * @inner
+     */
+    var _cleanAutoInitInstances = function() {
+        var length = lib.autoInitInstances.length;
+
+        // Loop backwards to avoid index issues
+        for (var idx = length - 1; idx >= 0; idx--) {
+            var instance = lib.autoInitInstances[idx];
+            // If instance has been removed or is contentless then remove it
+            if (instance.el.getElementsByTagName('iframe').length &&
+                instance.el.getElementsByTagName('iframe')[0].contentWindow) {
+                continue;
+            }
+            else {
+                // Remove the reference to the removed or orphan instance
+                lib.autoInitInstances.splice(idx,1);
+            }
+        }
+    };
+
+    /**
+     * Store auto initialized Pym instances for further reference
+     * @name module:pym#autoInitInstances
+     * @type Array
+     * @default []
+     */
+    lib.autoInitInstances = [];
+
+    /**
+     * Initialize Pym for elements on page that have data-pym attributes.
+     * Expose autoinit in case we need to call it from the outside
+     * @instance
+     * @method autoInit
+     * @param {Boolean} doNotRaiseEvents flag to avoid sending custom events
+     */
+    lib.autoInit = function(doNotRaiseEvents) {
+        var elements = document.querySelectorAll('[data-pym-src]:not([data-pym-auto-initialized])');
+        var length = elements.length;
+
+        // Clean stored instances in case needed
+        _cleanAutoInitInstances();
+        for (var idx = 0; idx < length; ++idx) {
+            var element = elements[idx];
+            /*
+            * Mark automatically-initialized elements so they are not
+            * re-initialized if the user includes pym.js more than once in the
+            * same document.
+            */
+            element.setAttribute('data-pym-auto-initialized', '');
+
+            // Ensure elements have an id
+            if (element.id === '') {
+                element.id = 'pym-' + idx + "-" + Math.random().toString(36).substr(2,5);
+            }
+
+            var src = element.getAttribute('data-pym-src');
+
+            // List of data attributes to configure the component
+            // structure: {'attribute name': 'type'}
+            var settings = {'xdomain': 'string', 'title': 'string', 'name': 'string', 'id': 'string',
+                            'sandbox': 'string', 'allowfullscreen': 'boolean',
+                            'parenturlparam': 'string', 'parenturlvalue': 'string',
+                            'optionalparams': 'boolean', 'trackscroll': 'boolean',
+                            'scrollwait': 'number',
+                            // 【修正】遷移を許す origin の一覧（data-pym-navigateorigins 属性）も読み込む。
+                            'navigateorigins': 'string'};
+
+            var config = {};
+
+            for (var attribute in settings) {
+                // via https://developer.mozilla.org/en-US/docs/Web/API/Element/getAttribute#Notes
+               if (element.getAttribute('data-pym-'+attribute) !== null) {
+                  switch (settings[attribute]) {
+                    case 'boolean':
+                       config[attribute] = !(element.getAttribute('data-pym-'+attribute) === 'false'); // jshint ignore:line
+                       break;
+                    case 'string':
+                       config[attribute] = element.getAttribute('data-pym-'+attribute);
+                       break;
+                    case 'number':
+                        var n = Number(element.getAttribute('data-pym-'+attribute));
+                        if (!isNaN(n)) {
+                            config[attribute] = n;
+                        }
+                        break;
+                    default:
+                       console.err('unrecognized attribute type');
+                  }
+               }
+            }
+
+            // Store references to autoinitialized pym instances
+            var parent = new lib.Parent(element.id, src, config);
+            lib.autoInitInstances.push(parent);
+        }
+
+        // Fire customEvent
+        if (!doNotRaiseEvents) {
+            _raiseCustomEvent("pym-initialized");
+        }
+        // Return stored autoinitalized pym instances
+        return lib.autoInitInstances;
+    };
+
+    /**
+     * The Parent half of a response iframe.
+     *
+     * @memberof module:pym
+     * @class Parent
+     * @param {String} id The id of the div into which the iframe will be rendered. sets {@link module:pym.Parent~id}
+     * @param {String} url The url of the iframe source. sets {@link module:pym.Parent~url}
+     * @param {Object} [config] Configuration for the parent instance. sets {@link module:pym.Parent~settings}
+     * @param {string} [config.xdomain='*'] - xdomain to validate messages received
+     * @param {string} [config.title] - if passed it will be assigned to the iframe title attribute
+     * @param {string} [config.name] - if passed it will be assigned to the iframe name attribute
+     * @param {string} [config.id] - if passed it will be assigned to the iframe id attribute
+     * @param {boolean} [config.allowfullscreen] - if passed and different than false it will be assigned to the iframe allowfullscreen attribute
+     * @param {string} [config.sandbox] - if passed it will be assigned to the iframe sandbox attribute (we do not validate the syntax so be careful!!)
+     * @param {string} [config.parenturlparam] - if passed it will be override the default parentUrl query string parameter name passed to the iframe src
+     * @param {string} [config.parenturlvalue] - if passed it will be override the default parentUrl query string parameter value passed to the iframe src
+     * @param {string} [config.optionalparams] - if passed and different than false it will strip the querystring params parentUrl and parentTitle passed to the iframe src
+     * @param {boolean} [config.trackscroll] - if passed it will activate scroll tracking on the parent
+     * @param {number} [config.scrollwait] - if passed it will set the throttle wait in order to fire scroll messaging. Defaults to 100 ms.
+     * @param {string|string[]} [config.navigateorigins] - 【修正】navigateTo で親ページを遷移させてよい、親ページ以外の origin の一覧（"https://www.npr.org" の形。配列、または空白・カンマ区切りの文字列）。既定では親ページと同じ origin だけに遷移できる。
+     * @see {@link https://developer.mozilla.org/en-US/docs/Web/HTML/Element/iframe iFrame}
+     */
+    lib.Parent = function(id, url, config) {
+        /**
+         * The id of the container element
+         *
+         * @memberof module:pym.Parent
+         * @member {string} id
+         * @inner
+         */
+        this.id = id;
+        /**
+         * The url that will be set as the iframe's src
+         *
+         * @memberof module:pym.Parent
+         * @member {String} url
+         * @inner
+         */
+        this.url = url;
+
+        /**
+         * The container DOM object
+         *
+         * @memberof module:pym.Parent
+         * @member {HTMLElement} el
+         * @inner
+         */
+        this.el = document.getElementById(id);
+        /**
+         * The contained child iframe
+         *
+         * @memberof module:pym.Parent
+         * @member {HTMLElement} iframe
+         * @inner
+         * @default null
+         */
+        this.iframe = null;
+        /**
+         * The parent instance settings, updated by the values passed in the config object
+         *
+         * @memberof module:pym.Parent
+         * @member {Object} settings
+         * @inner
+         */
+        this.settings = {
+            xdomain: '*',
+            optionalparams: true,
+            parenturlparam: 'parentUrl',
+            parenturlvalue: window.location.href,
+            trackscroll: false,
+            scrollwait: 100,
+        };
+        /**
+         * RegularExpression to validate the received messages
+         *
+         * @memberof module:pym.Parent
+         * @member {String} messageRegex
+         * @inner
+         */
+        this.messageRegex = _makeMessageRegex(this.id);
+        /**
+         * Stores the registered messageHandlers for each messageType
+         *
+         * @memberof module:pym.Parent
+         * @member {Object} messageHandlers
+         * @inner
+         */
+        this.messageHandlers = {};
+
+        // ensure a config object
+        config = (config || {});
+
+        /**
+         * Construct the iframe.
+         *
+         * @memberof module:pym.Parent
+         * @method _constructIframe
+         * @inner
+         */
+        this._constructIframe = function() {
+            // Calculate the width of this element.
+            var width = this.el.offsetWidth.toString();
+
+            // Create an iframe element attached to the document.
+            this.iframe = document.createElement('iframe');
+
+            // Save fragment id
+            var hash = '';
+            var hashIndex = this.url.indexOf('#');
+
+            if (hashIndex > -1) {
+                hash = this.url.substring(hashIndex, this.url.length);
+                this.url = this.url.substring(0, hashIndex);
+            }
+
+            // If the URL contains querystring bits, use them.
+            // Otherwise, just create a set of valid params.
+            if (this.url.indexOf('?') < 0) {
+                this.url += '?';
+            } else {
+                this.url += '&';
+            }
+
+            // Append the initial width as a querystring parameter
+            // and optional params if configured to do so
+            this.iframe.src = this.url + 'initialWidth=' + width +
+                                         '&childId=' + this.id;
+
+            if (this.settings.optionalparams) {
+                this.iframe.src += '&parentTitle=' + encodeURIComponent(document.title);
+                this.iframe.src += '&'+ this.settings.parenturlparam + '=' + encodeURIComponent(this.settings.parenturlvalue);
+            }
+            this.iframe.src +=hash;
+
+            // Set some attributes to this proto-iframe.
+            this.iframe.setAttribute('width', '100%');
+            this.iframe.setAttribute('scrolling', 'no');
+            this.iframe.setAttribute('marginheight', '0');
+            this.iframe.setAttribute('frameborder', '0');
+
+            if (this.settings.title) {
+                this.iframe.setAttribute('title', this.settings.title);
+            }
+
+            if (this.settings.allowfullscreen !== undefined && this.settings.allowfullscreen !== false) {
+                this.iframe.setAttribute('allowfullscreen','');
+            }
+
+            if (this.settings.sandbox !== undefined && typeof this.settings.sandbox === 'string') {
+                this.iframe.setAttribute('sandbox', this.settings.sandbox);
+            }
+
+            if (this.settings.id) {
+                if (!document.getElementById(this.settings.id)) {
+                    this.iframe.setAttribute('id', this.settings.id);
+                }
+            }
+
+            if (this.settings.name) {
+                this.iframe.setAttribute('name', this.settings.name);
+            }
+
+            // Replace the child content if needed
+            // (some CMSs might strip out empty elements)
+            while(this.el.firstChild) { this.el.removeChild(this.el.firstChild); }
+            // Append the iframe to our element.
+            this.el.appendChild(this.iframe);
+
+            // Add an event listener that will handle redrawing the child on resize.
+            window.addEventListener('resize', this._onResize);
+
+            // Add an event listener that will send the child the viewport.
+            if (this.settings.trackscroll) {
+                window.addEventListener('scroll', this._throttleOnScroll);
+            }
+        };
+
+        /**
+         * Send width on resize.
+         *
+         * @memberof module:pym.Parent
+         * @method _onResize
+         * @inner
+         */
+        this._onResize = function() {
+            this.sendWidth();
+            if (this.settings.trackscroll) {
+                this.sendViewportAndIFramePosition();
+            }
+        }.bind(this);
+
+        /**
+         * Send viewport and iframe info on scroll.
+         *
+         * @memberof module:pym.Parent
+         * @method _onScroll
+         * @inner
+         */
+        this._onScroll = function() {
+            this.sendViewportAndIFramePosition();
+        }.bind(this);
+
+        /**
+         * Fire all event handlers for a given message type.
+         *
+         * @memberof module:pym.Parent
+         * @method _fire
+         * @inner
+         *
+         * @param {String} messageType The type of message.
+         * @param {String} message The message data.
+         */
+        this._fire = function(messageType, message) {
+            if (messageType in this.messageHandlers) {
+                for (var i = 0; i < this.messageHandlers[messageType].length; i++) {
+                   this.messageHandlers[messageType][i].call(this, message);
+                }
+            }
+        };
+
+        /**
+         * Remove this parent from the page and unbind it's event handlers.
+         *
+         * @memberof module:pym.Parent
+         * @method remove
+         * @instance
+         */
+        this.remove = function() {
+            window.removeEventListener('message', this._processMessage);
+            window.removeEventListener('resize', this._onResize);
+
+            this.el.removeChild(this.iframe);
+            // _cleanAutoInitInstances in case this parent was autoInitialized
+            _cleanAutoInitInstances();
+        };
+
+        /**
+         * Process a new message from the child.
+         *
+         * @memberof module:pym.Parent
+         * @method _processMessage
+         * @inner
+         *
+         * @param {Event} e A message event.
+         */
+        this._processMessage = function(e) {
+            // 【修正】このインスタンスが作った iframe（子ページ）以外のウィンドウ（親ページを window.open や iframe で
+            // 開いた攻撃者のページ、ほかの iframe など）から届いたメッセージは捨てる。
+            if (!this.iframe || e.source !== this.iframe.contentWindow) {
+                return;
+            }
+
+            // First, punt if this isn't from an acceptable xdomain.
+            if (!_isSafeMessage(e, this.settings)) {
+                return;
+            }
+
+            // Discard object messages, we only care about strings
+            if (typeof e.data !== 'string') {
+                return;
+            }
+
+            // Grab the message from the child and parse it.
+            var match = e.data.match(this.messageRegex);
+
+            // If there's no match or too many matches in the message, punt.
+            if (!match || match.length !== 3) {
+                return false;
+            }
+
+            var messageType = match[1];
+            var message = match[2];
+
+            this._fire(messageType, message);
+        }.bind(this);
+
+        /**
+         * Resize iframe in response to new height message from child.
+         *
+         * @memberof module:pym.Parent
+         * @method _onHeightMessage
+         * @inner
+         *
+         * @param {String} message The new height.
+         */
+        this._onHeightMessage = function(message) {
+            /*
+             * Handle parent height message from child.
+             */
+            var height = parseInt(message);
+
+            this.iframe.setAttribute('height', height + 'px');
+        };
+
+        /**
+         * Navigate parent to a new url.
+         *
+         * @memberof module:pym.Parent
+         * @method _onNavigateToMessage
+         * @inner
+         *
+         * @param {String} message The url to navigate to.
+         */
+        this._onNavigateToMessage = function(message) {
+            /*
+             * Handle parent scroll message from child.
+             */
+            // 修正: 遷移する前に、遷移先 URL のスキームを取り出す。
+            // 最初の "/"・"?"・"#" より前に ":" があれば、その ":" より前の部分をスキームとみなす。
+            var scheme = /^([^\/?#]*):/.exec(message);
+            // 修正: スキームが http / https 以外（javascript:、data:、vbscript: など）の場合は遷移しない。
+            // 相対 URL や "#id"（scrollParentTo が送るハッシュ）はスキームを持たないので、これまでどおり遷移する。
+            if (scheme && !/^https?$/i.test(scheme[1])) {
+                return;
+            }
+            // 【修正】オープンリダイレクトの防止: 遷移先が親ページと同じ origin か、settings.navigateorigins で
+            // 許可した origin の場合だけ遷移する（"https://evil.example/" や "//evil.example/" などへは遷移しない）。
+            if (!_isAllowedNavigation(message, this.settings)) {
+                return;
+            }
+            document.location.href = message;
+        };
+
+        /**
+         * Scroll parent to a given child position.
+         *
+         * @memberof module:pym.Parent
+         * @method _onScrollToChildPosMessage
+         * @inner
+         *
+         * @param {String} message The offset inside the child page.
+         */
+        this._onScrollToChildPosMessage = function(message) {
+            // Get the child container position using getBoundingClientRect + pageYOffset
+            // via https://developer.mozilla.org/en-US/docs/Web/API/Element/getBoundingClientRect
+            var iframePos = document.getElementById(this.id).getBoundingClientRect().top + window.pageYOffset;
+
+            var totalOffset = iframePos + parseInt(message);
+            window.scrollTo(0, totalOffset);
+        };
+
+        /**
+         * Bind a callback to a given messageType from the child.
+         *
+         * Reserved message names are: "height", "scrollTo" and "navigateTo".
+         *
+         * @memberof module:pym.Parent
+         * @method onMessage
+         * @instance
+         *
+         * @param {String} messageType The type of message being listened for.
+         * @param {module:pym.Parent~onMessageCallback} callback The callback to invoke when a message of the given type is received.
+         */
+        this.onMessage = function(messageType, callback) {
+            if (!(messageType in this.messageHandlers)) {
+                this.messageHandlers[messageType] = [];
+            }
+
+            this.messageHandlers[messageType].push(callback);
+        };
+
+        /**
+         * @callback module:pym.Parent~onMessageCallback
+         * @param {String} message The message data.
+         */
+
+        /**
+         * Send a message to the the child.
+         *
+         * @memberof module:pym.Parent
+         * @method sendMessage
+         * @instance
+         *
+         * @param {String} messageType The type of message to send.
+         * @param {String} message The message data to send.
+         */
+        this.sendMessage = function(messageType, message) {
+            // When used alongside with pjax some references are lost
+            if (this.el.getElementsByTagName('iframe').length) {
+                if (this.el.getElementsByTagName('iframe')[0].contentWindow) {
+                    this.el.getElementsByTagName('iframe')[0].contentWindow
+                        .postMessage(_makeMessage(this.id, messageType, message), '*');
+                }
+                else {
+                    // Contentless child detected remove listeners and iframe
+                    this.remove();
+                }
+            }
+        };
+
+        /**
+         * Transmit the current iframe width to the child.
+         *
+         * You shouldn't need to call this directly.
+         *
+         * @memberof module:pym.Parent
+         * @method sendWidth
+         * @instance
+         */
+        this.sendWidth = function() {
+            var width = this.el.offsetWidth.toString();
+            this.sendMessage('width', width);
+        };
+
+        /**
+         * Transmit the current viewport and iframe position to the child.
+         * Sends viewport width, viewport height
+         * and iframe bounding rect top-left-bottom-right
+         * all separated by spaces
+         *
+         * You shouldn't need to call this directly.
+         *
+         * @memberof module:pym.Parent
+         * @method sendViewportAndIFramePosition
+         * @instance
+         */
+        this.sendViewportAndIFramePosition = function() {
+            var iframeRect = this.iframe.getBoundingClientRect();
+            var vWidth   = window.innerWidth || document.documentElement.clientWidth;
+            var vHeight  = window.innerHeight || document.documentElement.clientHeight;
+            var payload = vWidth + ' ' + vHeight;
+            payload += ' ' + iframeRect.top + ' ' + iframeRect.left;
+            payload += ' ' + iframeRect.bottom + ' ' + iframeRect.right;
+            this.sendMessage('viewport-iframe-position', payload);
+        };
+
+        // Add any overrides to settings coming from config.
+        for (var key in config) {
+            this.settings[key] = config[key];
+        }
+
+        /**
+         * Throttled scroll function.
+         *
+         * @memberof module:pym.Parent
+         * @method _throttleOnScroll
+         * @inner
+         */
+        this._throttleOnScroll = _throttle(this._onScroll.bind(this), this.settings.scrollwait);
+
+        // Bind required message handlers
+        this.onMessage('height', this._onHeightMessage);
+        this.onMessage('navigateTo', this._onNavigateToMessage);
+        this.onMessage('scrollToChildPos', this._onScrollToChildPosMessage);
+        this.onMessage('parentPositionInfo', this.sendViewportAndIFramePosition);
+
+        // Add a listener for processing messages from the child.
+        window.addEventListener('message', this._processMessage, false);
+
+        // Construct the iframe in the container element.
+        this._constructIframe();
+
+        return this;
+    };
+
+    /**
+     * The Child half of a responsive iframe.
+     *
+     * @memberof module:pym
+     * @class Child
+     * @param {Object} [config] Configuration for the child instance. sets {@link module:pym.Child~settings}
+     * @param {function} [config.renderCallback=null] Callback invoked after receiving a resize event from the parent, sets {@link module:pym.Child#settings.renderCallback}
+     * @param {string} [config.xdomain='*'] - xdomain to validate messages received
+     * @param {number} [config.polling=0] - polling frequency in milliseconds to send height to parent
+     * @param {number} [config.id] - parent container id used when navigating the child iframe to a new page but we want to keep it responsive.
+     * @param {string} [config.parenturlparam] - if passed it will be override the default parentUrl query string parameter name expected on the iframe src
+     */
+    lib.Child = function(config) {
+        /**
+         * The initial width of the parent page
+         *
+         * @memberof module:pym.Child
+         * @member {string} parentWidth
+         * @inner
+         */
+        this.parentWidth = null;
+        /**
+         * The id of the parent container
+         *
+         * @memberof module:pym.Child
+         * @member {String} id
+         * @inner
+         */
+        this.id = null;
+        /**
+         * The title of the parent page from document.title.
+         *
+         * @memberof module:pym.Child
+         * @member {String} parentTitle
+         * @inner
+         */
+        this.parentTitle = null;
+        /**
+         * The URL of the parent page from window.location.href.
+         *
+         * @memberof module:pym.Child
+         * @member {String} parentUrl
+         * @inner
+         */
+        this.parentUrl = null;
+        /**
+         * The settings for the child instance. Can be overriden by passing a config object to the child constructor
+         * i.e.: var pymChild = new pym.Child({renderCallback: render, xdomain: "\\*\.npr\.org"})
+         *
+         * @memberof module:pym.Child.settings
+         * @member {Object} settings - default settings for the child instance
+         * @inner
+         */
+        this.settings = {
+            renderCallback: null,
+            xdomain: '*',
+            polling: 0,
+            parenturlparam: 'parentUrl'
+        };
+
+        /**
+         * The timerId in order to be able to stop when polling is enabled
+         *
+         * @memberof module:pym.Child
+         * @member {String} timerId
+         * @inner
+         */
+        this.timerId = null;
+        /**
+         * RegularExpression to validate the received messages
+         *
+         * @memberof module:pym.Child
+         * @member {String} messageRegex
+         * @inner
+         */
+        this.messageRegex = null;
+        /**
+         * Stores the registered messageHandlers for each messageType
+         *
+         * @memberof module:pym.Child
+         * @member {Object} messageHandlers
+         * @inner
+         */
+        this.messageHandlers = {};
+
+        // Ensure a config object
+        config = (config || {});
+
+        /**
+         * Bind a callback to a given messageType from the child.
+         *
+         * Reserved message names are: "width".
+         *
+         * @memberof module:pym.Child
+         * @method onMessage
+         * @instance
+         *
+         * @param {String} messageType The type of message being listened for.
+         * @param {module:pym.Child~onMessageCallback} callback The callback to invoke when a message of the given type is received.
+         */
+        this.onMessage = function(messageType, callback) {
+
+            if (!(messageType in this.messageHandlers)) {
+                this.messageHandlers[messageType] = [];
+            }
+
+            this.messageHandlers[messageType].push(callback);
+        };
+
+        /**
+         * @callback module:pym.Child~onMessageCallback
+         * @param {String} message The message data.
+         */
+
+
+        /**
+         * Fire all event handlers for a given message type.
+         *
+         * @memberof module:pym.Child
+         * @method _fire
+         * @inner
+         *
+         * @param {String} messageType The type of message.
+         * @param {String} message The message data.
+         */
+        this._fire = function(messageType, message) {
+            /*
+             * Fire all event handlers for a given message type.
+             */
+            if (messageType in this.messageHandlers) {
+                for (var i = 0; i < this.messageHandlers[messageType].length; i++) {
+                   this.messageHandlers[messageType][i].call(this, message);
+                }
+            }
+        };
+
+        /**
+         * Process a new message from the parent.
+         *
+         * @memberof module:pym.Child
+         * @method _processMessage
+         * @inner
+         *
+         * @param {Event} e A message event.
+         */
+        this._processMessage = function(e) {
+            /*
+            * Process a new message from parent frame.
+            */
+            // First, punt if this isn't from an acceptable xdomain.
+            if (!_isSafeMessage(e, this.settings)) {
+                return;
+            }
+
+            // Discard object messages, we only care about strings
+            if (typeof e.data !== 'string') {
+                return;
+            }
+
+            // Get the message from the parent.
+            var match = e.data.match(this.messageRegex);
+
+            // If there's no match or it's a bad format, punt.
+            if (!match || match.length !== 3) { return; }
+
+            var messageType = match[1];
+            var message = match[2];
+
+            this._fire(messageType, message);
+        }.bind(this);
+
+        /**
+         * Resize iframe in response to new width message from parent.
+         *
+         * @memberof module:pym.Child
+         * @method _onWidthMessage
+         * @inner
+         *
+         * @param {String} message The new width.
+         */
+        this._onWidthMessage = function(message) {
+            /*
+             * Handle width message from the child.
+             */
+            var width = parseInt(message);
+
+            // Change the width if it's different.
+            if (width !== this.parentWidth) {
+                this.parentWidth = width;
+
+                // Call the callback function if it exists.
+                if (this.settings.renderCallback) {
+                    this.settings.renderCallback(width);
+                }
+
+                // Send the height back to the parent.
+                this.sendHeight();
+            }
+        };
+
+        /**
+         * Send a message to the the Parent.
+         *
+         * @memberof module:pym.Child
+         * @method sendMessage
+         * @instance
+         *
+         * @param {String} messageType The type of message to send.
+         * @param {String} message The message data to send.
+         */
+        this.sendMessage = function(messageType, message) {
+            /*
+             * Send a message to the parent.
+             */
+            window.parent.postMessage(_makeMessage(this.id, messageType, message), '*');
+        };
+
+        /**
+         * Transmit the current iframe height to the parent.
+         *
+         * Call this directly in cases where you manually alter the height of the iframe contents.
+         *
+         * @memberof module:pym.Child
+         * @method sendHeight
+         * @instance
+         */
+        this.sendHeight = function() {
+            // Get the child's height.
+            var height = document.getElementsByTagName('body')[0].offsetHeight.toString();
+
+            // Send the height to the parent.
+            this.sendMessage('height', height);
+
+            return height;
+        }.bind(this);
+
+        /**
+         * Ask parent to send the current viewport and iframe position information
+         *
+         * @memberof module:pym.Child
+         * @method sendHeight
+         * @instance
+         */
+        this.getParentPositionInfo = function() {
+            // Send the height to the parent.
+            this.sendMessage('parentPositionInfo');
+        };
+
+        /**
+         * Scroll parent to a given element id.
+         *
+         * @memberof module:pym.Child
+         * @method scrollParentTo
+         * @instance
+         *
+         * @param {String} hash The id of the element to scroll to.
+         */
+        this.scrollParentTo = function(hash) {
+            this.sendMessage('navigateTo', '#' + hash);
+        };
+
+        /**
+         * Navigate parent to a given url.
+         *
+         * @memberof module:pym.Child
+         * @method navigateParentTo
+         * @instance
+         *
+         * @param {String} url The url to navigate to.
+         */
+        this.navigateParentTo = function(url) {
+            this.sendMessage('navigateTo', url);
+        };
+
+        /**
+         * Scroll parent to a given child element id.
+         *
+         * @memberof module:pym.Child
+         * @method scrollParentToChildEl
+         * @instance
+         *
+         * @param {String} id The id of the child element to scroll to.
+         */
+        this.scrollParentToChildEl = function(id) {
+            // Get the child element position using getBoundingClientRect + pageYOffset
+            // via https://developer.mozilla.org/en-US/docs/Web/API/Element/getBoundingClientRect
+            var topPos = document.getElementById(id).getBoundingClientRect().top + window.pageYOffset;
+            this.scrollParentToChildPos(topPos);
+        };
+
+        /**
+         * Scroll parent to a particular child offset.
+         *
+         * @memberof module:pym.Child
+         * @method scrollParentToChildPos
+         * @instance
+         *
+         * @param {Number} pos The offset of the child element to scroll to.
+         */
+        this.scrollParentToChildPos = function(pos) {
+            this.sendMessage('scrollToChildPos', pos.toString());
+        };
+
+        /**
+         * Mark Whether the child is embedded or not
+         * executes a callback in case it was passed to the config
+         *
+         * @memberof module:pym.Child
+         * @method _markWhetherEmbedded
+         * @inner
+         *
+         * @param {module:pym.Child~onMarkedEmbeddedStatus} The callback to execute after determining whether embedded or not.
+         */
+        var _markWhetherEmbedded = function(onMarkedEmbeddedStatus) {
+          var htmlElement = document.getElementsByTagName('html')[0],
+              newClassForHtml,
+              originalHtmlClasses = htmlElement.className;
+          try {
+            if(window.self !== window.top) {
+              newClassForHtml = "embedded";
+            }else{
+              newClassForHtml = "not-embedded";
+            }
+          }catch(e) {
+            newClassForHtml = "embedded";
+          }
+          if(originalHtmlClasses.indexOf(newClassForHtml) < 0) {
+            htmlElement.className = originalHtmlClasses ? originalHtmlClasses + ' ' + newClassForHtml : newClassForHtml;
+            if(onMarkedEmbeddedStatus){
+              onMarkedEmbeddedStatus(newClassForHtml);
+            }
+            _raiseCustomEvent("marked-embedded");
+          }
+        };
+
+        /**
+         * @callback module:pym.Child~onMarkedEmbeddedStatus
+         * @param {String} classname "embedded" or "not-embedded".
+         */
+
+        /**
+         * Unbind child event handlers and timers.
+         *
+         * @memberof module:pym.Child
+         * @method remove
+         * @instance
+         */
+        this.remove = function() {
+            window.removeEventListener('message', this._processMessage);
+            if (this.timerId) {
+                clearInterval(this.timerId);
+            }
+        };
+
+        // Initialize settings with overrides.
+        for (var key in config) {
+            this.settings[key] = config[key];
+        }
+
+        // Identify what ID the parent knows this child as.
+        this.id = _getParameterByName('childId') || config.id;
+        this.messageRegex = new RegExp('^pym' + MESSAGE_DELIMITER + this.id + MESSAGE_DELIMITER + '(\\S+)' + MESSAGE_DELIMITER + '(.*)$');
+
+        // Get the initial width from a URL parameter.
+        var width = parseInt(_getParameterByName('initialWidth'));
+
+        // Get the url of the parent frame
+        this.parentUrl = _getParameterByName(this.settings.parenturlparam);
+
+        // Get the title of the parent frame
+        this.parentTitle = _getParameterByName('parentTitle');
+
+        // Bind the required message handlers
+        this.onMessage('width', this._onWidthMessage);
+
+        // Set up a listener to handle any incoming messages.
+        window.addEventListener('message', this._processMessage, false);
+
+        // If there's a callback function, call it.
+        if (this.settings.renderCallback) {
+            this.settings.renderCallback(width);
+        }
+
+        // Send the initial height to the parent.
+        this.sendHeight();
+
+        // If we're configured to poll, create a setInterval to handle that.
+        if (this.settings.polling) {
+            this.timerId = window.setInterval(this.sendHeight, this.settings.polling);
+        }
+
+        _markWhetherEmbedded(config.onMarkedEmbeddedStatus);
+
+        return this;
+    };
+
+    // @ifdef AUTOINIT
+    // Initialize elements with pym data attributes
+    // if we are not in server configuration
+    if(typeof document !== "undefined") {
+        lib.autoInit(true);
+    }
+    // @endif
+
+    return lib;
+});
+```
+
+---
