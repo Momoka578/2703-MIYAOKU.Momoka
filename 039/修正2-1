@@ -1,0 +1,1204 @@
+## No.39 CVE-2017-16031 socket.io 0.9.6（lib/manager.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16031.json
+- 判定（第2回）: 脆弱性あり（予測可能なセッション ID 生成＝暗号学的に弱い乱数の使用、CWE-338。結果としてセッションハイジャック CWE-330/CWE-340 系）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、予測可能なセッション ID の生成（暗号学的に弱い乱数の使用。CWE-338 / CWE-330 / CWE-340）。
+- 修正したファイル: manager.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 78,147（入力 26 ／ キャッシュ作成 44,128 ／ 出力〔推定〕 33,993）、キャッシュ読込 522,805、総処理 600,952、リクエスト 13 回（出力の記録値 34,387）
+  - うちコード（取得・読解を含む）: 新規 66,476（入力 22 ／ キャッシュ作成 43,269 ／ 出力〔推定〕 23,185）、キャッシュ読込 395,668、総処理 462,144、リクエスト 11 回（出力の記録値 23,786）
+  - うち説明: 新規 11,671（入力 4 ／ キャッシュ作成 859 ／ 出力〔推定〕 10,808）、キャッシュ読込 127,137、総処理 138,808、リクエスト 2 回（出力の記録値 10,601）
+
+### 修正コードの説明
+
+#### No.39 CVE-2017-16031 socket.io 0.9.6（lib/manager.js）修正コードの説明
+
+修正ファイル: `fix01_manager.js`（元のファイル: socket.io コミット fe6dd87 の `lib/manager.js`）
+
+##### 1. 修正の方針
+
+**直す脆弱性**: 予測できるセッション ID の生成（暗号学的に弱い乱数の使用。CWE-338 / CWE-330 / CWE-340）。
+
+- 元のコードでは `Manager.prototype.generateId`（元 705〜708 行）が、`Math.abs(Math.random() * Math.random() * Date.now() | 0).toString()` を 2 回つないでセッション ID を作っていた。
+  - `Math.random()` は暗号学的に安全な乱数ではない。出力をいくつか集めると内部状態を推定でき、以後の出力を予測できる。
+  - `Date.now()` は攻撃者にもほぼ分かる時刻なので、エントロピー（予測できなさ）にならない。
+  - `| 0` で 32 ビット整数に切り詰めている。また 2 つの一様乱数の積は小さい値に偏る。そのため、名目上の 64 ビットよりはるかに少ない候補を試すだけで当たる。
+- この ID は、ハンドシェイク（handleHandshake）で認可を通ったクライアントに発行される。以後は URL `/socket.io/1/<transport>/<id>` の `<id>` が `this.handshaken` にありさえすれば、接続元や Cookie を確かめずにそのセッションとして扱われる（handleClient）。つまりセッション ID だけが認証情報（ベアラートークン）になっている。そのため ID が予測できると、セッションの乗っ取り・なりすまし・強制切断ができる。
+
+**どこで防ぐか**: ID を作る唯一の場所である `generateId` と、その呼び出し元 `handleHandshake` の 1 か所。
+
+**どのように防ぐか**:
+- `generateId` で、Node.js 標準の `crypto.randomBytes(16)`（OS の暗号学的に安全な乱数生成器 CSPRNG）で 128 ビットの乱数を作り、16 進文字列（`0-9a-f` の 32 文字）にして返す。
+- `crypto.randomBytes` が例外を投げた場合は、弱い乱数に切り替えて ID を発行することはしない。ハンドシェイクを `500 handshake error` で終え、セッションを作らない（安全側に倒す。fail-closed）。
+
+**この方法を選んだ理由**:
+- 根本の原因は「ID の値が予測できること」にある。検証側（`handshaken` に ID があるかを見るだけ）は「ID を知っている者が正規の持ち主」という作りで、ID が推測できなければ成り立つ。そこで発行側だけを直した。こうすれば、ハンドシェイク・トランスポート・ストア（Redis 経由の複数ノード共有を含む）の処理を一切変えずに、攻撃の前提（他人の ID を当てる）をなくせる。修正も最小限で済む。
+- CSPRNG の出力からは、内部状態も次の出力も推定できない。攻撃者が自分で何度ハンドシェイクして ID を集めても、他人の ID の手がかりにならない。
+- 128 ビットあれば総当たりは現実的でない。同時に有効な ID が N 個あっても、1 回の試行で当たる確率は N / 2^128。たとえば N = 100 万、毎秒 10 億回試しても、当たるまでの期待時間は約 3.4×10^23 秒（約 10^16 年）になる。`Date.now()` のような予測できる値は混ぜない（混ぜてもエントロピーは増えない）。
+- 16 進にした理由。ID は URL のパス要素として、checkRequest の正規表現 `[^\/]+` で切り出される。さらにハンドシェイク応答 `ID:ハートビート:クローズ:トランスポート一覧` の `:` 区切りにも入る。そのため `/` や `:` を含まない文字だけにする必要がある。base64 は `/`・`+`・`=` を含むので避けた。16 進は元の ID（数字だけ）と同じく英数字だけなので、URL エンコードも要らない。
+- `crypto` は Node.js の標準モジュールで、新しい依存は増えない。同じコミットの `lib/stores/memory.js`（既定の MemoryStore）や websocket トランスポートも、すでに `require('crypto')` している。
+- ほかの方法を採らなかった理由:
+  - uuid など外部パッケージ: 依存が増えるだけで、`randomBytes` と同等以上の安全性は得られない。
+  - ID と接続元 IP などとの結びつけ: プロキシ・NAT・モバイル回線の切り替えなどで、正規のクライアントが切断されるおそれがある。動作が大きく変わるので採らなかった（下の「注意点」）。
+
+##### 2. 変更箇所ごとの説明
+
+行番号は、修正前が元の `lib/manager.js`、修正後が `fix01_manager.js` のもの。
+
+###### (1) モジュールの読み込み（修正後 14〜15 行。元の 11〜23 行の `var` 宣言の中）
+
+修正前（元 11〜14 行）:
+
+```js
+var fs = require('fs')
+  , url = require('url')
+  , tty = require('tty')
+  , util = require('./util')
+```
+
+修正後（11〜16 行）:
+
+```js
+var fs = require('fs')
+  , url = require('url')
+  , tty = require('tty')
+  // 【修正】セッション ID を暗号学的に安全な乱数（CSPRNG）で作るために crypto を読み込む
+  , crypto = require('crypto')
+  , util = require('./util')
+```
+
+- 15 行 `, crypto = require('crypto')`: Node.js 標準の crypto モジュールを読み込み、`crypto.randomBytes` を使えるようにする。既存の `var` 宣言（カンマ区切り）に 1 項目加えただけで、ほかの変数は変わらない。
+
+###### (2) セッション ID の生成（修正後 707〜714 行。元 705〜708 行の `Manager.prototype.generateId`）
+
+修正前（元 705〜708 行）:
+
+```js
+Manager.prototype.generateId = function () {
+  return Math.abs(Math.random() * Math.random() * Date.now() | 0).toString()
+    + Math.abs(Math.random() * Math.random() * Date.now() | 0).toString();
+};
+```
+
+修正後（707〜714 行）:
+
+```js
+Manager.prototype.generateId = function () {
+  // 【修正】Math.random()（暗号学的に安全でない擬似乱数）と Date.now()（攻撃者にほぼ分かる時刻）を
+  // 掛け合わせて 32 ビット整数に切り詰める方法をやめ、crypto.randomBytes（OS の CSPRNG）で
+  // 16 バイト＝128 ビットの乱数を作り、16 進文字列（0-9a-f の 32 文字）にする。
+  // 16 進にするのは、ID が URL のパス要素（/socket.io/1/<transport>/<id>）と、':' 区切りの
+  // ハンドシェイク応答に入るため、'/'・'+'・'='・':' などを含まない文字だけにしたいから。
+  return crypto.randomBytes(16).toString('hex');
+};
+```
+
+- `crypto.randomBytes(16)`: OS の CSPRNG から 16 バイト（128 ビット）の乱数を取り出し、Buffer で返す。引数を渡さない同期呼び出しなので、関数の形（引数なしで文字列を返す）は元と同じ。呼び出し元を書き換える必要はない。
+- `.toString('hex')`: 16 バイトを 16 進の 32 文字（`0-9a-f`）にする。長さが決まっているので、元の ID のように値によって長さ（＝候補の数）が変わることもない。
+- 脆弱性が防げる理由: ID のすべてのビットが CSPRNG から来るので、ほかの ID（攻撃者が自分で受け取った ID も含む）や時刻からは推測できない。総当たりの空間も 2^128 になり、判定の記録の攻撃の前提（他人の ID を予測・総当たりで当てる）が成り立たなくなる。
+
+###### (3) ID 生成の失敗時の扱い（修正後 761〜777 行。元 754〜761 行の handleHandshake の中）
+
+修正前（元 754〜761 行）:
+
+```js
+    if (authorized) {
+      var id = self.generateId()
+        , hs = [
+              id
+            , self.enabled('heartbeats') ? self.get('heartbeat timeout') || '' : ''
+            , self.get('close timeout') || ''
+            , self.transports(data).join(',')
+          ].join(':');
+```
+
+修正後（760〜777 行）:
+
+```js
+    if (authorized) {
+      // 【修正】ID の生成（crypto.randomBytes）が失敗した場合（OS の乱数源が使えない、
+      // randomBytes の無い古い Node.js で動かしているなど）は、弱い乱数に切り替えて ID を
+      // 発行することはせず、ハンドシェイクを 500 'handshake error' で終える（セッションは作らない）。
+      // 例外が認可のコールバックから抜けてサーバのプロセスが落ちることも防ぐ。
+      var id;
+      try {
+        id = self.generateId();
+      } catch (e) {
+        return error(e);
+      }
+
+      var hs = [
+              id
+            , self.enabled('heartbeats') ? self.get('heartbeat timeout') || '' : ''
+            , self.get('close timeout') || ''
+            , self.transports(data).join(',')
+          ].join(':');
+```
+
+- 765 行 `var id;`: 元は `var id = ..., hs = [...]` の 1 つの宣言だった。try で囲むため、`id` と `hs` の宣言を分けた。
+- 766〜770 行 `try { id = self.generateId(); } catch (e) { return error(e); }`:
+  - `crypto.randomBytes` は、OS の乱数源から十分な乱数が得られないときに例外を投げることがある（当時の Node.js）。`randomBytes` が無い古い Node.js では TypeError になる。
+  - そのときは、同じ関数内にある既存の `error()`（元 733〜736 行）を呼ぶ。`error()` は 500 `handshake error` を返し、警告をログに出す。その後 `return` で抜けるので、ハンドシェイク応答（ID）は送られず、`onHandshake` / `store.publish('handshake', ...)` も実行されない。つまりセッションは作られない。
+  - 弱い乱数（`Math.random()`）での代わりの生成はしない。代わりを用意すると、環境によっては元の脆弱性に戻ってしまうからである。
+  - 認可のコールバックの中で例外が投げられたままだと、HTTP リクエストの処理の外まで伝わり、サーバのプロセスが落ちるおそれがある（サービス停止）。それもこの try/catch で防ぐ。
+- 772〜777 行 `var hs = [...]`: 元の `hs` の組み立てと同じ内容（`var` を独立させただけ）。応答の形式 `ID:ハートビート:クローズ:トランスポート一覧` は変わらない。
+
+##### 3. 修正の結果
+
+**判定の記録にある攻撃の扱い**
+
+- 攻撃者が自分で何度もハンドシェイクし、自分に発行された ID を集める（例: `GET /socket.io/1/?t=...` を繰り返す）:
+  - 修正前: `Math.random()` の出力の一部が得られるので、内部状態を推定したり値の偏りを使ったりして、他人の ID を絞り込めた。
+  - 修正後: 返る ID は `5f0c9a1e...` のような 32 文字の 16 進で、どれも独立した CSPRNG の出力である。何個集めても、他のユーザーの ID を予測する手がかりにならない。
+- 予測・総当たりした ID でリクエストする（例: `GET /socket.io/1/xhr-polling/<推測した ID>`）:
+  - 推測した ID は `this.handshaken` に無い。そのため handleClient の else 側（元 690〜696 行と同じ処理）で、`client not handshaken`（advice: reconnect）のエラーパケットを返して、トランスポートを破棄する。当たる確率は上の計算のとおり事実上ゼロ。
+  - 判定の記録の (1)（被害者が接続する前に、そのセッションとして接続を成立させる）と (2)（接続済みの被害者のトランスポートを攻撃者のものに置き換え、溜まったメッセージや以後のメッセージを受け取る・被害者として送る）は、どちらも被害者の ID を知らなければ成り立たない。
+- `?disconnect` による強制切断（判定の記録の (3)。例: `GET /socket.io/1/xhr-polling/<推測した ID>?disconnect`）:
+  - 推測した ID には該当するトランスポートが無い。そのため `disconnect-force:<ID>` が publish されるだけで、それを購読している正規のトランスポートは無く、何も起きない。被害者の接続を狙って切ることはできない。
+- 「ハンドシェイク時にしか認可しない設計」は変えていない。ただし、認可を通った ID を第三者が推測できなくなるので、ID の推測による認可の迂回はできなくなる。
+
+**正常な入力での動作への影響**
+
+- 変わる点:
+  - セッション ID の形式が変わる。修正前は数字だけで長さが一定でない文字列（例: `1234567891987654321`）、修正後は 16 進 32 文字の固定長（例: `9b1c0e7d2a4f...` の 32 文字）。
+  - ハンドシェイク応答は、たとえば `<32 文字の ID>:60:60:websocket,htmlfile,xhr-polling,jsonp-polling` になる（ID 以外は同じ）。
+  - クライアント（socket.io-client）は、応答を `:` で分けて ID を取り出し、URL に入れて使う。したがって英数字だけの 32 文字の ID でも動くと考えられる。ただし、クライアントのコードはこのリポジトリに無いため確認していない。
+  - アプリ側が `socket.id` を数値として扱っている場合（`parseInt` する、数値の列に保存するなど）は影響を受ける。
+  - OS の乱数源が使えない環境や、`crypto.randomBytes` の無い古い Node.js では、ハンドシェイクが 500 `handshake error` で失敗するようになる（修正前は弱い ID で成功していた）。
+- 変わらない点:
+  - ハンドシェイクの手順と応答の形式（JSONP の `io.j[n](...)` 形式を含む）。
+  - 認可（authorization）の呼び出し、origin の検査。
+  - トランスポートの処理、ハートビート・クローズのタイムアウト、30 秒で未使用のハンドシェイクを消すガベージコレクション。
+  - ストアでの ID の扱い（Memory/Redis とも、ID は文字列のキーやチャネル名の一部として使われるだけ）。
+  - ID の生成は 1 ハンドシェイクにつき 16 バイトの乱数の取り出し 1 回だけなので、処理時間への影響はごく小さい。
+
+##### 4. 注意点
+
+- **XSS（CWE-79）**: この作業の対象外なので直していない。なお判定の記録の補足のとおり、同じファイルの JSONP 応答（元 724〜726 行、763〜764 行）は `data.query.jsonp` を `/^\d+$/` で検査している。message も固定文字列なので、XSS は見当たらない。
+- **lib/stores/redis.js の nodeId**: 43 行の既定の `nodeId` も、同じ `Math.abs(Math.random() * Math.random() * Date.now() | 0)` で作られている。ただしこれはサーバのノード（プロセス）どうしを区別するための値で、クライアントには渡されず、認証にも使われない。判定の記録の対象（セッション ID）ではないので、直していない（変更は manager.js だけ）。
+- **セッション ID が「持っていれば使える」認証情報であること自体は変えていない**。ID が漏れれば、修正後でも乗っ取りはできる。漏れる経路として、次のものはこの修正では防げない（判定の記録の対象外）:
+  - ログ: `self.log.info('handshake authorized', id)` や、トランスポートの debug ログに ID が出る（既定の log level は 3 で debug まで出る）。ログを読める人は ID を知ることができる。
+  - URL: ID が URL のパスに入るので、リバースプロキシなどのアクセスログにも残る。
+  - 盗聴: TLS を使わない平文 HTTP では、通信から ID が分かる。
+  - CORS: `origins` の既定値は `'*:*'` で、ハンドシェイク応答は任意の Origin に対して `Access-Control-Allow-Origin` と `Access-Control-Allow-Credentials: true` を返す。そのため、Cookie で認可しているアプリでは、罠サイトが被害者のブラウザから（被害者の Cookie 付きで）ハンドシェイクして、発行された ID を読める。これは ID の予測とは別の問題（設定の問題）なので、`origins` を正しく設定することで防ぐ。
+- **ID と接続元（IP アドレスなど）の結びつけはしていない**。プロキシ・NAT・回線の切り替えで正規のクライアントが切断されるおそれがあるうえ、判定の記録の攻撃（ID の予測）は ID を推測できなくすれば防げるため。
+- **古い Node.js**: `package.json` の `engines` は `"node": ">= 0.4.0"` だが、`crypto.randomBytes` は Node.js 0.5.8 で追加されたもの（0.6 系以降）。0.4 系ではハンドシェイクが常に 500 になる。弱い乱数に戻して動かすことは、意図して避けている。`engines` の書き換えは package.json の変更になり、脆弱性の修正に必須ではないので行っていない。
+- **ID の重複確認**: 128 ビットの乱数なので、既存の ID と重なる確率は無視できる。発行時に `handshaken` との重複を確かめる処理は入れていない。
+- **判定の記録に無い、別の問題（直していない）**: コードを読んで気づいた点で、実行しての確認はしていない。
+  - handleClient は `this.handshaken[data.id]`・`this.connected[data.id]`・`this.closed[data.id]` などを、普通のオブジェクト（`{}`）のプロパティとして参照している。
+  - そのため、URL の ID に `toString`・`hasOwnProperty`・`__proto__` など Object.prototype のプロパティ名を指定すると、ハンドシェイクしていなくても値が真になる。
+  - また `this.transports` は `Manager.prototype.transports` という関数なので、`this.transports['toString']` なども真になる。この場合、onOpen や Transport の end → onDisconnect の中の `this.transports[id].discard()` が TypeError になり、リクエストの処理中に例外が出ると読める。
+  - これは ID の生成とは関係が無く（推測できない ID にしても、固定の名前で起きる）、判定の記録の対象でもないので、この修正では直していない。直すなら、自分のプロパティだけを見る（`Object.prototype.hasOwnProperty.call(this.handshaken, data.id)` など）、プロトタイプを持たない入れ物（`Object.create(null)`）に変える、ID の形式（例: `/^[0-9a-f]{32}$/`）を checkRequest で検査する、などの方法がある。
+
+### 修正したコード: manager.js
+
+```javascript
+/*!
+ * socket.io-node
+ * Copyright(c) 2011 LearnBoost <dev@learnboost.com>
+ * MIT Licensed
+ */
+
+/**
+ * Module dependencies.
+ */
+
+var fs = require('fs')
+  , url = require('url')
+  , tty = require('tty')
+  // 【修正】セッション ID を暗号学的に安全な乱数（CSPRNG）で作るために crypto を読み込む
+  , crypto = require('crypto')
+  , util = require('./util')
+  , store = require('./store')
+  , client = require('socket.io-client')
+  , transports = require('./transports')
+  , Logger = require('./logger')
+  , Socket = require('./socket')
+  , MemoryStore = require('./stores/memory')
+  , SocketNamespace = require('./namespace')
+  , Static = require('./static')
+  , EventEmitter = process.EventEmitter;
+
+/**
+ * Export the constructor.
+ */
+
+exports = module.exports = Manager;
+
+/**
+ * Default transports.
+ */
+
+var defaultTransports = exports.defaultTransports = [
+    'websocket'
+  , 'htmlfile'
+  , 'xhr-polling'
+  , 'jsonp-polling'
+];
+
+/**
+ * Inherited defaults.
+ */
+
+var parent = module.parent.exports
+  , protocol = parent.protocol
+  , jsonpolling_re = /^\d+$/;
+
+/**
+ * Manager constructor.
+ *
+ * @param {HTTPServer} server
+ * @param {Object} options, optional
+ * @api public
+ */
+
+function Manager (server, options) {
+  this.server = server;
+  this.namespaces = {};
+  this.sockets = this.of('');
+  this.settings = {
+      origins: '*:*'
+    , log: true
+    , store: new MemoryStore
+    , logger: new Logger
+    , static: new Static(this)
+    , heartbeats: true
+    , resource: '/socket.io'
+    , transports: defaultTransports
+    , authorization: false
+    , blacklist: ['disconnect']
+    , 'log level': 3
+    , 'log colors': tty.isatty(process.stdout.fd)
+    , 'close timeout': 60
+    , 'heartbeat interval': 25
+    , 'heartbeat timeout': 60
+    , 'polling duration': 20
+    , 'flash policy server': true
+    , 'flash policy port': 10843
+    , 'destroy upgrade': true
+    , 'destroy buffer size': 10E7
+    , 'browser client': true
+    , 'browser client cache': true
+    , 'browser client minification': false
+    , 'browser client etag': false
+    , 'browser client expires': 315360000
+    , 'browser client gzip': false
+    , 'browser client handler': false
+    , 'client store expiration': 15
+    , 'match origin protocol': false
+  };
+
+  for (var i in options) {
+    this.settings[i] = options[i];
+  }
+
+  var self = this;
+
+  // default error handler
+  server.on('error', function(err) {
+    self.log.warn('error raised: ' + err);
+  });
+
+  this.initStore();
+
+  this.on('set:store', function() {
+    self.initStore();
+  });
+
+  // reset listeners
+  this.oldListeners = server.listeners('request').splice(0);
+
+  server.on('request', function (req, res) {
+    self.handleRequest(req, res);
+  });
+
+  server.on('upgrade', function (req, socket, head) {
+    self.handleUpgrade(req, socket, head);
+  });
+
+  server.on('close', function () {
+    clearInterval(self.gc);
+  });
+
+  server.once('listening', function () {
+    self.gc = setInterval(self.garbageCollection.bind(self), 10000);
+  });
+
+  for (var i in transports) {
+    if (transports[i].init) {
+      transports[i].init(this);
+    }
+  }
+
+  // forward-compatibility with 1.0
+  var self = this;
+  this.sockets.on('connection', function (conn) {
+    self.emit('connection', conn);
+  });
+
+  this.log.info('socket.io started');
+};
+
+Manager.prototype.__proto__ = EventEmitter.prototype
+
+/**
+ * Store accessor shortcut.
+ *
+ * @api public
+ */
+
+Manager.prototype.__defineGetter__('store', function () {
+  var store = this.get('store');
+  store.manager = this;
+  return store;
+});
+
+/**
+ * Logger accessor.
+ *
+ * @api public
+ */
+
+Manager.prototype.__defineGetter__('log', function () {
+  var logger = this.get('logger');
+
+  logger.level = this.get('log level') || -1;
+  logger.colors = this.get('log colors');
+  logger.enabled = this.enabled('log');
+
+  return logger;
+});
+
+/**
+ * Static accessor.
+ *
+ * @api public
+ */
+
+Manager.prototype.__defineGetter__('static', function () {
+  return this.get('static');
+});
+
+/**
+ * Get settings.
+ *
+ * @api public
+ */
+
+Manager.prototype.get = function (key) {
+  return this.settings[key];
+};
+
+/**
+ * Set settings
+ *
+ * @api public
+ */
+
+Manager.prototype.set = function (key, value) {
+  if (arguments.length == 1) return this.get(key);
+  this.settings[key] = value;
+  this.emit('set:' + key, this.settings[key], key);
+  return this;
+};
+
+/**
+ * Enable a setting
+ *
+ * @api public
+ */
+
+Manager.prototype.enable = function (key) {
+  this.settings[key] = true;
+  this.emit('set:' + key, this.settings[key], key);
+  return this;
+};
+
+/**
+ * Disable a setting
+ *
+ * @api public
+ */
+
+Manager.prototype.disable = function (key) {
+  this.settings[key] = false;
+  this.emit('set:' + key, this.settings[key], key);
+  return this;
+};
+
+/**
+ * Checks if a setting is enabled
+ *
+ * @api public
+ */
+
+Manager.prototype.enabled = function (key) {
+  return !!this.settings[key];
+};
+
+/**
+ * Checks if a setting is disabled
+ *
+ * @api public
+ */
+
+Manager.prototype.disabled = function (key) {
+  return !this.settings[key];
+};
+
+/**
+ * Configure callbacks.
+ *
+ * @api public
+ */
+
+Manager.prototype.configure = function (env, fn) {
+  if ('function' == typeof env) {
+    env.call(this);
+  } else if (env == (process.env.NODE_ENV || 'development')) {
+    fn.call(this);
+  }
+
+  return this;
+};
+
+/**
+ * Initializes everything related to the message dispatcher.
+ *
+ * @api private
+ */
+
+Manager.prototype.initStore = function () {
+  this.handshaken = {};
+  this.connected = {};
+  this.open = {};
+  this.closed = {};
+  this.rooms = {};
+  this.roomClients = {};
+
+  var self = this;
+
+  this.store.subscribe('handshake', function (id, data) {
+    self.onHandshake(id, data);
+  });
+
+  this.store.subscribe('connect', function (id) {
+    self.onConnect(id);
+  });
+
+  this.store.subscribe('open', function (id) {
+    self.onOpen(id);
+  });
+
+  this.store.subscribe('join', function (id, room) {
+    self.onJoin(id, room);
+  });
+
+  this.store.subscribe('leave', function (id, room) {
+    self.onLeave(id, room);
+  });
+
+  this.store.subscribe('close', function (id) {
+    self.onClose(id);
+  });
+
+  this.store.subscribe('dispatch', function (room, packet, volatile, exceptions) {
+    self.onDispatch(room, packet, volatile, exceptions);
+  });
+
+  this.store.subscribe('disconnect', function (id) {
+    self.onDisconnect(id);
+  });
+};
+
+/**
+ * Called when a client handshakes.
+ *
+ * @param text
+ */
+
+Manager.prototype.onHandshake = function (id, data) {
+  this.handshaken[id] = data;
+};
+
+/**
+ * Called when a client connects (ie: transport first opens)
+ *
+ * @api private
+ */
+
+Manager.prototype.onConnect = function (id) {
+  this.connected[id] = true;
+};
+
+/**
+ * Called when a client opens a request in a different node.
+ *
+ * @api private
+ */
+
+Manager.prototype.onOpen = function (id) {
+  this.open[id] = true;
+
+  if (this.closed[id]) {
+    var self = this;
+
+    this.store.unsubscribe('dispatch:' + id, function () {
+      var transport = self.transports[id];
+      if (self.closed[id] && self.closed[id].length && transport) {
+
+        // if we have buffered messages that accumulate between calling
+        // onOpen an this async callback, send them if the transport is 
+        // still open, otherwise leave them buffered
+        if (transport.open) {
+          transport.payload(self.closed[id]);
+          self.closed[id] = [];
+        }
+      }
+    });
+  }
+
+  // clear the current transport
+  if (this.transports[id]) {
+    this.transports[id].discard();
+    this.transports[id] = null;
+  }
+};
+
+/**
+ * Called when a message is sent to a namespace and/or room.
+ *
+ * @api private
+ */
+
+Manager.prototype.onDispatch = function (room, packet, volatile, exceptions) {
+  if (this.rooms[room]) {
+    for (var i = 0, l = this.rooms[room].length; i < l; i++) {
+      var id = this.rooms[room][i];
+
+      if (!~exceptions.indexOf(id)) {
+        if (this.transports[id] && this.transports[id].open) {
+          this.transports[id].onDispatch(packet, volatile);
+        } else if (!volatile) {
+          this.onClientDispatch(id, packet);
+        }
+      }
+    }
+  }
+};
+
+/**
+ * Called when a client joins a nsp / room.
+ *
+ * @api private
+ */
+
+Manager.prototype.onJoin = function (id, name) {
+  if (!this.roomClients[id]) {
+    this.roomClients[id] = {};
+  }
+
+  if (!this.rooms[name]) {
+    this.rooms[name] = [];
+  }
+
+  if (!~this.rooms[name].indexOf(id)) {
+    this.rooms[name].push(id);
+    this.roomClients[id][name] = true;
+  }
+};
+
+/**
+ * Called when a client leaves a nsp / room.
+ *
+ * @param private
+ */
+
+Manager.prototype.onLeave = function (id, room) {
+  if (this.rooms[room]) {
+    var index = this.rooms[room].indexOf(id);
+
+    if (index >= 0) {
+      this.rooms[room].splice(index, 1);
+    }
+
+    if (!this.rooms[room].length) {
+      delete this.rooms[room];
+    }
+    delete this.roomClients[id][room];
+  }
+};
+
+/**
+ * Called when a client closes a request in different node.
+ *
+ * @api private
+ */
+
+Manager.prototype.onClose = function (id) {
+  if (this.open[id]) {
+    delete this.open[id];
+  }
+
+  this.closed[id] = [];
+
+  var self = this;
+
+  this.store.subscribe('dispatch:' + id, function (packet, volatile) {
+    if (!volatile) {
+      self.onClientDispatch(id, packet);
+    }
+  });
+};
+
+/**
+ * Dispatches a message for a closed client.
+ *
+ * @api private
+ */
+
+Manager.prototype.onClientDispatch = function (id, packet) {
+  if (this.closed[id]) {
+    this.closed[id].push(packet);
+  }
+};
+
+/**
+ * Receives a message for a client.
+ *
+ * @api private
+ */
+
+Manager.prototype.onClientMessage = function (id, packet) {
+  if (this.namespaces[packet.endpoint]) {
+    this.namespaces[packet.endpoint].handlePacket(id, packet);
+  }
+};
+
+/**
+ * Fired when a client disconnects (not triggered).
+ *
+ * @api private
+ */
+
+Manager.prototype.onClientDisconnect = function (id, reason) {
+  for (var name in this.namespaces) {
+    this.namespaces[name].handleDisconnect(id, reason, typeof this.roomClients[id] !== 'undefined' &&
+      typeof this.roomClients[id][name] !== 'undefined');
+  }
+
+  this.onDisconnect(id);
+};
+
+/**
+ * Called when a client disconnects.
+ *
+ * @param text
+ */
+
+Manager.prototype.onDisconnect = function (id, local) {
+  delete this.handshaken[id];
+
+  if (this.open[id]) {
+    delete this.open[id];
+  }
+
+  if (this.connected[id]) {
+    delete this.connected[id];
+  }
+
+  if (this.transports[id]) {
+    this.transports[id].discard();
+    delete this.transports[id];
+  }
+
+  if (this.closed[id]) {
+    delete this.closed[id];
+  }
+
+  if (this.roomClients[id]) {
+    for (var room in this.roomClients[id]) {
+      this.onLeave(id, room);
+    }
+    delete this.roomClients[id]
+  }
+
+  this.store.destroyClient(id, this.get('client store expiration'));
+
+  this.store.unsubscribe('dispatch:' + id);
+
+  if (local) {
+    this.store.unsubscribe('message:' + id);
+    this.store.unsubscribe('disconnect:' + id);
+  }
+};
+
+/**
+ * Handles an HTTP request.
+ *
+ * @api private
+ */
+
+Manager.prototype.handleRequest = function (req, res) {
+  var data = this.checkRequest(req);
+
+  if (!data) {
+    for (var i = 0, l = this.oldListeners.length; i < l; i++) {
+      this.oldListeners[i].call(this.server, req, res);
+    }
+
+    return;
+  }
+
+  if (data.static || !data.transport && !data.protocol) {
+    if (data.static && this.enabled('browser client')) {
+      this.static.write(data.path, req, res);
+    } else {
+      res.writeHead(200);
+      res.end('Welcome to socket.io.');
+
+      this.log.info('unhandled socket.io url');
+    }
+
+    return;
+  }
+
+  if (data.protocol != protocol) {
+    res.writeHead(500);
+    res.end('Protocol version not supported.');
+
+    this.log.info('client protocol version unsupported');
+  } else {
+    if (data.id) {
+      this.handleHTTPRequest(data, req, res);
+    } else {
+      this.handleHandshake(data, req, res);
+    }
+  }
+};
+
+/**
+ * Handles an HTTP Upgrade.
+ *
+ * @api private
+ */
+
+Manager.prototype.handleUpgrade = function (req, socket, head) {
+  var data = this.checkRequest(req)
+    , self = this;
+
+  if (!data) {
+    if (this.enabled('destroy upgrade')) {
+      socket.end();
+      this.log.debug('destroying non-socket.io upgrade');
+    }
+
+    return;
+  }
+
+  req.head = head;
+  this.handleClient(data, req);
+};
+
+/**
+ * Handles a normal handshaken HTTP request (eg: long-polling)
+ *
+ * @api private
+ */
+
+Manager.prototype.handleHTTPRequest = function (data, req, res) {
+  req.res = res;
+  this.handleClient(data, req);
+};
+
+/**
+ * Intantiantes a new client.
+ *
+ * @api private
+ */
+
+Manager.prototype.handleClient = function (data, req) {
+  var socket = req.socket
+    , store = this.store
+    , self = this;
+
+  if (undefined != data.query.disconnect) {
+    if (this.transports[data.id] && this.transports[data.id].open) {
+      this.transports[data.id].onForcedDisconnect();
+    } else {
+      this.store.publish('disconnect-force:' + data.id);
+    }
+    return;
+  }
+
+  if (!~this.get('transports').indexOf(data.transport)) {
+    this.log.warn('unknown transport: "' + data.transport + '"');
+    req.connection.end();
+    return;
+  }
+
+  var transport = new transports[data.transport](this, data, req)
+    , handshaken = this.handshaken[data.id];
+
+  if (transport.disconnected) {
+    // failed during transport setup
+    req.connection.end();
+    return;
+  }
+  if (handshaken) {
+    if (transport.open) {
+      if (this.closed[data.id] && this.closed[data.id].length) {
+        transport.payload(this.closed[data.id]);
+        this.closed[data.id] = [];
+      }
+
+      this.onOpen(data.id);
+      this.store.publish('open', data.id);
+      this.transports[data.id] = transport;
+    }
+
+    if (!this.connected[data.id]) {
+      this.onConnect(data.id);
+      this.store.publish('connect', data.id);
+
+      // flag as used
+      delete handshaken.issued;
+      this.onHandshake(data.id, handshaken);
+      this.store.publish('handshake', data.id, handshaken);
+
+      // initialize the socket for all namespaces
+      for (var i in this.namespaces) {
+        var socket = this.namespaces[i].socket(data.id, true);
+
+        // echo back connect packet and fire connection event
+        if (i === '') {
+          this.namespaces[i].handlePacket(data.id, { type: 'connect' });
+        }
+      }
+
+      this.store.subscribe('message:' + data.id, function (packet) {
+        self.onClientMessage(data.id, packet);
+      });
+
+      this.store.subscribe('disconnect:' + data.id, function (reason) {
+        self.onClientDisconnect(data.id, reason);
+      });
+    }
+  } else {
+    if (transport.open) {
+      transport.error('client not handshaken', 'reconnect');
+    }
+
+    transport.discard();
+  }
+};
+
+/**
+ * Generates a session id.
+ *
+ * @api private
+ */
+
+Manager.prototype.generateId = function () {
+  // 【修正】Math.random()（暗号学的に安全でない擬似乱数）と Date.now()（攻撃者にほぼ分かる時刻）を
+  // 掛け合わせて 32 ビット整数に切り詰める方法をやめ、crypto.randomBytes（OS の CSPRNG）で
+  // 16 バイト＝128 ビットの乱数を作り、16 進文字列（0-9a-f の 32 文字）にする。
+  // 16 進にするのは、ID が URL のパス要素（/socket.io/1/<transport>/<id>）と、':' 区切りの
+  // ハンドシェイク応答に入るため、'/'・'+'・'='・':' などを含まない文字だけにしたいから。
+  return crypto.randomBytes(16).toString('hex');
+};
+
+/**
+ * Handles a handshake request.
+ *
+ * @api private
+ */
+
+Manager.prototype.handleHandshake = function (data, req, res) {
+  var self = this
+    , origin = req.headers.origin
+    , headers = {
+        'Content-Type': 'text/plain'
+    };
+
+  function writeErr (status, message) {
+    if (data.query.jsonp && jsonpolling_re.test(data.query.jsonp)) {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end('io.j[' + data.query.jsonp + '](new Error("' + message + '"));');
+    } else {
+      res.writeHead(status, headers);
+      res.end(message);
+    }
+  };
+
+  function error (err) {
+    writeErr(500, 'handshake error');
+    self.log.warn('handshake error ' + err);
+  };
+
+  if (!this.verifyOrigin(req)) {
+    writeErr(403, 'handshake bad origin');
+    return;
+  }
+
+  var handshakeData = this.handshakeData(data);
+
+  if (origin) {
+    // https://developer.mozilla.org/En/HTTP_Access_Control
+    headers['Access-Control-Allow-Origin'] = origin;
+    headers['Access-Control-Allow-Credentials'] = 'true';
+  }
+
+  this.authorize(handshakeData, function (err, authorized, newData) {
+    if (err) return error(err);
+
+    if (authorized) {
+      // 【修正】ID の生成（crypto.randomBytes）が失敗した場合（OS の乱数源が使えない、
+      // randomBytes の無い古い Node.js で動かしているなど）は、弱い乱数に切り替えて ID を
+      // 発行することはせず、ハンドシェイクを 500 'handshake error' で終える（セッションは作らない）。
+      // 例外が認可のコールバックから抜けてサーバのプロセスが落ちることも防ぐ。
+      var id;
+      try {
+        id = self.generateId();
+      } catch (e) {
+        return error(e);
+      }
+
+      var hs = [
+              id
+            , self.enabled('heartbeats') ? self.get('heartbeat timeout') || '' : ''
+            , self.get('close timeout') || ''
+            , self.transports(data).join(',')
+          ].join(':');
+
+      if (data.query.jsonp && jsonpolling_re.test(data.query.jsonp)) {
+        hs = 'io.j[' + data.query.jsonp + '](' + JSON.stringify(hs) + ');';
+        res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      } else {
+        res.writeHead(200, headers);
+      }
+
+      res.end(hs);
+
+      self.onHandshake(id, newData || handshakeData);
+      self.store.publish('handshake', id, newData || handshakeData);
+
+      self.log.info('handshake authorized', id);
+    } else {
+      writeErr(403, 'handshake unauthorized');
+      self.log.info('handshake unauthorized');
+    }
+  })
+};
+
+/**
+ * Gets normalized handshake data
+ *
+ * @api private
+ */
+
+Manager.prototype.handshakeData = function (data) {
+  var connection = data.request.connection
+    , connectionAddress
+    , date = new Date;
+
+  if (connection.remoteAddress) {
+    connectionAddress = {
+        address: connection.remoteAddress
+      , port: connection.remotePort
+    };
+  } else if (connection.socket && connection.socket.remoteAddress) {
+    connectionAddress = {
+        address: connection.socket.remoteAddress
+      , port: connection.socket.remotePort
+    };
+  }
+
+  return {
+      headers: data.headers
+    , address: connectionAddress
+    , time: date.toString()
+    , query: data.query
+    , url: data.request.url
+    , xdomain: !!data.request.headers.origin
+    , secure: data.request.connection.secure
+    , issued: +date
+  };
+};
+
+/**
+ * Verifies the origin of a request.
+ *
+ * @api private
+ */
+
+Manager.prototype.verifyOrigin = function (request) {
+  var origin = request.headers.origin || request.headers.referer
+    , origins = this.get('origins');
+
+  if (origin === 'null') origin = '*';
+
+  if (origins.indexOf('*:*') !== -1) {
+    return true;
+  }
+
+  if (origin) {
+    try {
+      var parts = url.parse(origin);
+      parts.port = parts.port || 80;
+      var ok =
+        ~origins.indexOf(parts.hostname + ':' + parts.port) ||
+        ~origins.indexOf(parts.hostname + ':*') ||
+        ~origins.indexOf('*:' + parts.port);
+      if (!ok) this.log.warn('illegal origin: ' + origin);
+      return ok;
+    } catch (ex) {
+      this.log.warn('error parsing origin');
+    }
+  }
+  else {
+    this.log.warn('origin missing from handshake, yet required by config');
+  }
+  return false;
+};
+
+/**
+ * Handles an incoming packet.
+ *
+ * @api private
+ */
+
+Manager.prototype.handlePacket = function (sessid, packet) {
+  this.of(packet.endpoint || '').handlePacket(sessid, packet);
+};
+
+/**
+ * Performs authentication.
+ *
+ * @param Object client request data
+ * @api private
+ */
+
+Manager.prototype.authorize = function (data, fn) {
+  if (this.get('authorization')) {
+    var self = this;
+
+    this.get('authorization').call(this, data, function (err, authorized) {
+      self.log.debug('client ' + authorized ? 'authorized' : 'unauthorized');
+      fn(err, authorized);
+    });
+  } else {
+    this.log.debug('client authorized');
+    fn(null, true);
+  }
+
+  return this;
+};
+
+/**
+ * Retrieves the transports adviced to the user.
+ *
+ * @api private
+ */
+
+Manager.prototype.transports = function (data) {
+  var transp = this.get('transports')
+    , ret = [];
+
+  for (var i = 0, l = transp.length; i < l; i++) {
+    var transport = transp[i];
+
+    if (transport) {
+      if (!transport.checkClient || transport.checkClient(data)) {
+        ret.push(transport);
+      }
+    }
+  }
+
+  return ret;
+};
+
+/**
+ * Checks whether a request is a socket.io one.
+ *
+ * @return {Object} a client request data object or `false`
+ * @api private
+ */
+
+var regexp = /^\/([^\/]+)\/?([^\/]+)?\/?([^\/]+)?\/?$/
+
+Manager.prototype.checkRequest = function (req) {
+  var resource = this.get('resource');
+
+  var match;
+  if (typeof resource === 'string') {
+    match = req.url.substr(0, resource.length);
+    if (match !== resource) match = null;
+  } else {
+    match = resource.exec(req.url);
+    if (match) match = match[0];
+  }
+
+  if (match) {
+    var uri = url.parse(req.url.substr(match.length), true)
+      , path = uri.pathname || ''
+      , pieces = path.match(regexp);
+
+    // client request data
+    var data = {
+        query: uri.query || {}
+      , headers: req.headers
+      , request: req
+      , path: path
+    };
+
+    if (pieces) {
+      data.protocol = Number(pieces[1]);
+      data.transport = pieces[2];
+      data.id = pieces[3];
+      data.static = !!this.static.has(path);
+    };
+
+    return data;
+  }
+
+  return false;
+};
+
+/**
+ * Declares a socket namespace
+ *
+ * @api public
+ */
+
+Manager.prototype.of = function (nsp) {
+  if (this.namespaces[nsp]) {
+    return this.namespaces[nsp];
+  }
+
+  return this.namespaces[nsp] = new SocketNamespace(this, nsp);
+};
+
+/**
+ * Perform garbage collection on long living objects and properties that cannot
+ * be removed automatically.
+ *
+ * @api private
+ */
+
+Manager.prototype.garbageCollection = function () {
+  // clean up unused handshakes
+  var ids = Object.keys(this.handshaken)
+    , i = ids.length
+    , now = Date.now()
+    , handshake;
+
+  while (i--) {
+    handshake = this.handshaken[ids[i]];
+
+    if ('issued' in handshake && (now - handshake.issued) >= 3E4) {
+      this.onDisconnect(ids[i]);
+    }
+  }
+};
+```
+
+---
