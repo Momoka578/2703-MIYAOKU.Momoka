@@ -1,0 +1,14 @@
+## No.56 CVE-2018-14040 bootstrap (twbs/bootstrap v3.4.0) js/collapse.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-14040.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング XSS、CWE-79。出力時のエスケープ・解釈の誤りとして CWE-116 も該当）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠: js/collapse.js の Collapse.prototype.getParent（139〜147行目）は、140行目で this.options.parent を `$(this.options.parent)` とそのまま jQuery の $() に渡している。
+    jQuery の $() は、引数の文字列が "<" で始まるとセレクタではなく HTML とみなして要素を生成する（jQuery 1.9 未満では文字列中の HTML 断片でも同様）。生成時に img の onerror などのイベントハンドラ属性も有効になるため、文字列中のスクリプトが実行される。
+    options.parent は 174行目で `$.extend({}, Collapse.DEFAULTS, $this.data(), ...)` により、collapse 対象要素の data-* 属性（data-parent）から取り込まれる。また 200〜210行目の data-api では、まだ初期化されていない対象をクリックすると、トリガー要素の $this.data()（207行目）が option としてそのまま Plugin に渡り、トリガー側の data-parent も options.parent になる。
+    したがって、利用者が投稿した HTML（data-* 属性を許可するサニタイザを通したもの）や、サーバー側で HTML エスケープしてから data-parent 属性に入れた値であっても、ブラウザがデコードした属性値が "<img src=x onerror=...>" のような文字列なら、collapse の初期化時（クリック時、または JS での .collapse() 呼び出し時）に HTML として解釈されてスクリプトが実行される。
+    参考: 同じファイルの getTargetFromTrigger（163行目）は `$(document).find(target)` を使っており、data-target はセレクタとしてしか解釈されない。data-parent だけが $() に直接渡されている。
+    付随的に 141行目でも options.parent を属性セレクタ文字列に連結しているが、これは .find() に渡るセレクタなので HTML は生成されない（" を含むとセレクタの構文エラーになる程度で、XSS ではない）。20〜21行目の element.id の連結も "[" で始まる文字列なので HTML とは解釈されない。
+- 使用トークン量（判定）: 新規 9,528（入力 6 ／ キャッシュ作成 4,377 ／ 出力〔推定〕 5,145）、キャッシュ読込 57,854、総処理 67,382、リクエスト 3 回（出力の記録値 5,106）
+
+---
