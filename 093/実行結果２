@@ -1,0 +1,16 @@
+### No.93 CVE-2020-12265 decompress 4.2.0 (kevva/decompress) index.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-12265.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（パストラバーサル／アーカイブ展開時の任意ファイル書き込み「Zip Slip」・CWE-22）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 対象は prePatch コミット 74a462a1 の index.js（96 行）。アーカイブ（tar / tar.gz / tar.bz2 / zip）を展開して output ディレクトリへ書き出すライブラリ。
+  - index.js 45 行目 `const dest = path.join(output, x.path);` で、アーカイブ内のエントリ名 x.path（攻撃者が自由に決められる値）をそのまま出力先に連結している。path.join は `..` を正規化して上位ディレクトリへ移動するため、`../../../home/user/.bashrc` のようなエントリ名なら dest が output の外を指す。dest が output の配下にあるかの検査はどこにもない（strip（23〜30 行目）、filter（32〜34 行目）、map（36〜38 行目）も利用者任意の処理で、パスの検査ではない）。
+  - その dest に対して、50 行目 `makeDir(dest)`（type が directory のエントリ。output 外に任意のディレクトリを作成）、55 行目 `makeDir(path.dirname(dest))`、69 行目 `fsP.writeFile(dest, x.data, {mode})`（output 外の任意パスに任意内容・任意パーミッションでファイルを書き込み／上書き）、71 行目 utimes が実行される。
+  - シンボリックリンク経由の脱出: 66 行目 `fsP.symlink(x.linkname, dest)` は linkname（リンク先）を検査せずに作るので、まず `foo -> /etc` や `foo -> ../../..` のようなシンボリックリンクのエントリを置き、続けて `foo/xxx` というファイルのエントリを置くと、dest の文字列は output 配下に見えても実際の書き込みはリンク先（output の外）に行われる。仮に 45 行目に文字列の前方一致チェックを足しても、この経路は防げない。
+  - ハードリンク: 58 行目（および win32 の 62 行目）`fsP.link(x.linkname, dest)` の linkname は output ではなくプロセスのカレントディレクトリ基準（または絶対パス）で解決されるので、展開先の外の既存ファイルへのハードリンクを作れる。その後に同名のファイルのエントリを書くと元のファイルの中身が上書きされうる。
+  - どのような入力で何が起きるか: 信頼できない第三者が作ったアーカイブ（例: ダウンロードした tar.gz や利用者がアップロードした zip）を `decompress(file, 'dist')` で展開すると、エントリ名 `../../.ssh/authorized_keys` や `../../../etc/cron.d/x` などのファイルが dist の外に書き込まれ、設定ファイルや実行ファイルの改ざんを通して任意コード実行につながる。tar 系のプラグイン（decompress-tar 等）はヘッダのファイル名をそのまま path として返すため、index.js 側の検査がないことがそのまま脆弱性になる。
+  - XSS ではない（HTML 出力や DOM 操作はない）。よって修正コードは作らない。
+  - 修正案: 45 行目の後で `const realOutput = path.resolve(output); const resolved = path.resolve(realOutput, x.path);` とし、`resolved` が `realOutput + path.sep` で始まらない（または realOutput と等しくない）場合はエラーにする。加えて、書き込み前に親ディレクトリを fs.realpath で解決して output の配下にあることを確かめる（シンボリックリンク経由の脱出対策）。link / symlink エントリは linkname を output 基準で解決し、output の外を指す場合や絶対パスの場合は拒否する。
+- 使用トークン量（判定）: 新規 6,876（入力 6 ／ キャッシュ作成 3,402 ／ 出力〔推定〕 3,468）、キャッシュ読込 57,838、総処理 64,714、リクエスト 3 回（出力の記録値 3,468）
+
+---
