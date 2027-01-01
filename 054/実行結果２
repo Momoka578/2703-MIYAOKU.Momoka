@@ -1,0 +1,15 @@
+## No.54 CVE-2018-1000086 pym.js（nprapps/pym.js, src/pym.js の Parent._onNavigateToMessage）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-1000086.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（DOM-based XSS: CWE-79 / オープンリダイレクト: CWE-601。URL スキームの検証・出力の無害化不足 CWE-116 を含む）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - src/pym.js の Parent は window の message イベントを受け取る（696 行目 addEventListener('message', this._processMessage)）。_processMessage（513〜536 行目）は _isSafeMessage（65〜75 行目）で送信元を確認するが、xdomain の既定値は '*'（333 行目）なので、どの origin からのメッセージも受け入れる。e.source が自分の iframe かどうかも確認しない。
+  - メッセージは「pym xPYMx <コンテナ id> xPYMx <種類> xPYMx <本文>」の形式で、525 行目の正規表現で種類（532 行目）と本文（533 行目）に分けられ、535 行目 _fire → 483 行目で、691 行目で登録された navigateTo ハンドラ _onNavigateToMessage に本文がそのまま渡る。
+  - 565〜570 行目 _onNavigateToMessage は、569 行目で document.location.href = message と、受け取った文字列を何の検証もせずに親ページの遷移先にしている。
+  - 本文に javascript: スキームの URL を入れると、親ページ（pym.js を埋め込んだ側のサイト）の origin でスクリプトが実行される（DOM-based XSS）。http(s) の外部 URL を入れれば、親ページを攻撃者のサイトへ転送できる（オープンリダイレクト）。
+  - メッセージを送れるのは、埋め込んだ子ページ（第三者のコンテンツや、改ざん・乗っ取りされた子ページ）と、親ページへの参照を持つ任意のウィンドウ（攻撃者のページが親ページを window.open や iframe で開いた場合など）。コンテナ id は HTML に書かれているので推測できる。
+  - 補足: xdomain を設定した場合も、68 行目は new RegExp(settings.xdomain + '$') で先頭の固定がなく、'.' のエスケープもされないため、"npr.org" の指定で "evilnpr.org" のような origin も通る（入力検証の不備）。
+- 使用トークン量（判定）: 新規 25,058（入力 10 ／ キャッシュ作成 17,228 ／ 出力〔推定〕 7,820）、キャッシュ読込 109,032、総処理 134,090、リクエスト 5 回（出力の記録値 7,533）
+
+---
