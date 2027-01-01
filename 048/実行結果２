@@ -1,0 +1,15 @@
+### No.48 CVE-2017-16100 dns-sync (node-dns-sync) lib/dns-sync.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16100.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（OS コマンドインジェクション・CWE-78 / 引数インジェクション CWE-88）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - lib/dns-sync.js 14〜19 行目: 公開 API resolve(hostname) が、引数 hostname を検証もエスケープもせず、util.format('"%s" "%s" %s', nodeBinary, scriptPath, hostname) でシェルのコマンド文字列に連結している。node 本体とスクリプトのパスは二重引用符で囲まれているが、hostname（3 つ目の %s）は引用符なしで埋め込まれる。
+  - lib/dns-sync.js 21 行目: 組み立てた文字列 cmd を shell.exec(cmd, {silent: true})（shelljs の exec。内部で /bin/sh などのシェル経由で実行される）に渡している。これが sink。
+  - そのため、hostname に「;」「&&」「|」「`...`」「$(...)」「改行」などのシェルのメタ文字を含む文字列を渡すと、DNS 解決用スクリプトの実行に続けて任意の OS コマンドが、Node プロセスと同じ権限で実行される（例: 「example.com; 任意のコマンド」という文字列を resolve に渡す）。戻り値は IP でないので null になるだけで、コマンド自体は実行済みになる。
+  - 空白を含む値を渡すと、dns-lookup-script.js に余分な引数を注入することもできる（CWE-88）。
+  - README の用例どおり、ライブラリ利用者がホスト名を外部入力（設定値、リクエストのパラメータなど）から受け取って resolve() に渡すと、そのまま攻撃経路になる。ライブラリ側にホスト名の形式チェックがない。
+  - XSS ではない（HTML への出力はない）。
+  - 修正案: hostname を正規表現などでホスト名として妥当な文字（英数字・「.」「-」、IPv6 なら「:」など）だけに制限し、それ以外は null を返す。あるいはシェルを経由しない child_process.execFileSync / spawnSync(nodeBinary, [scriptPath, hostname]) で引数配列として渡す。
+- 使用トークン量（判定）: 新規 6,500（入力 10 ／ キャッシュ作成 3,641 ／ 出力〔推定〕 2,849）、キャッシュ読込 99,848、総処理 106,348、リクエスト 5 回（出力の記録値 2,253）
+
+---
