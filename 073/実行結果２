@@ -1,0 +1,16 @@
+### No.73 SARD 501366 eperson-list.jsp（EPersonListServlet.java 経由）
+- 対象: https://samate.nist.gov/SARD/test-cases/501366/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング（反射型 XSS）・CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - EPersonListServlet.java 90 行目で request.getParameter("search") を取得し、検証・エスケープせずに 107 行目で request.setAttribute("search", search) として JSP に渡している。
+  - eperson-list.jsp 44 行目でその値を String search として受け取り、次の 2 か所でエスケープせずに HTML に出力している。
+    (1) 187 行目: <input ... name="search" value="<%= search %>"/>  … HTML 属性値（ダブルクォート囲み）にそのまま出力。
+    (2) 117 行目: jumpLink = ... + "&search=" + search + "&offset=" で URL 文字列に生のまま連結し、200〜205 行目と 329〜334 行目の <a href="<%= jumpLink %>..."> にそのまま出力（URL エンコードも HTML エスケープもなし）。
+  - 検索語に「"」を含めると value 属性・href 属性を閉じて任意の属性（onfocus/onmouseover などのイベントハンドラ）を追加でき、「"><script>…」のようにタグを閉じて任意の script 要素を挿入することもできる。検索結果が 0 件でも JSP は同じ箇所を出力するので、攻撃は検索結果に依存しない。
+  - 同じ JSP でも 214 行目は Utils.addEntities(search)（上流 DSpace 6.2 の Utils.addEntities は coverity Escape.html による HTML エスケープ）で、298〜299 行目は escapeJavaScript + escapeXml で、307〜315 行目は Utils.addEntities で、それぞれエスケープされている。187 行目と jumpLink だけがエスケープ漏れになっている。
+  - web.xml 83〜86 行目により /tools/* は registered-only フィルタの対象なので、被害者はログイン済みユーザー（この画面を使うのは主に管理者）になる。攻撃者自身はログインしていなくても、細工した URL を踏ませればよい。
+- 使用トークン量（判定）: 新規 24,293（入力 16 ／ キャッシュ作成 17,903 ／ 出力〔推定〕 6,374）、キャッシュ読込 226,516、総処理 250,809、リクエスト 8 回（出力の記録値 5,786）
+
+---
