@@ -1,0 +1,1757 @@
+## No.63 SARD 501374 EditProfileServlet.java / edit-profile.jsp / profile-form.jsp / EPersonAdminServlet.java / eperson-confirm-delete.jsp
+- 対象: https://samate.nist.gov/SARD/test-cases/501374/versions/1.0.1
+- 判定（第2回）: 脆弱性あり（クロスサイトリクエストフォージェリ CSRF・CWE-352。現在のパスワードを確認しないパスワード変更 CWE-620 を伴う。XSS はなし）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある CSRF（CWE-352）と、現在のパスワードを確認しないパスワード変更（CWE-620）。EPersonAdminServlet.java の UUID の参照比較（CWE-595。安全側に倒れる不具合）は直してよい。
+- 修正したファイル: CSRFTokenUtil.java、EPersonAdminServlet.java、EditProfileServlet.java、edit-profile.jsp、eperson-confirm-delete.jsp、eperson-edit.jsp、eperson-main.jsp
+- 使用トークン量（修正。コードと説明の合計）: 新規 181,702（入力 64 ／ キャッシュ作成 112,628 ／ 出力〔推定〕 69,010）、キャッシュ読込 2,516,199、総処理 2,697,901、リクエスト 32 回（出力の記録値 63,925）
+  - うちコード（取得・読解を含む）: 新規 137,307（入力 48 ／ キャッシュ作成 85,602 ／ 出力〔推定〕 51,657）、キャッシュ読込 1,553,885、総処理 1,691,192、リクエスト 24 回（出力の記録値 47,118）
+  - うち説明: 新規 44,395（入力 16 ／ キャッシュ作成 27,026 ／ 出力〔推定〕 17,353）、キャッシュ読込 962,314、総処理 1,006,709、リクエスト 8 回（出力の記録値 16,807）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後（最終報告）まで）: 新規 37,808（入力 28 ／ キャッシュ作成 22,727 ／ 出力〔推定〕 15,053）、キャッシュ読込 2,366,319、総処理 2,404,127、リクエスト 14 回（出力の記録値 12,622）
+
+### 修正コードの説明
+
+#### No.63 SARD 501374（DSpace 6.2 JSPUI）XSS 以外の脆弱性の修正
+
+対象: CSRF（CWE-352）、現在のパスワードを確認しないパスワード変更（CWE-620）、UUID の参照比較（CWE-595）
+
+修正ファイル（すべて `fix01_` を付けて書き出した）:
+
+| 修正ファイル | 元のファイル | 種類 |
+|---|---|---|
+| fix01_CSRFTokenUtil.java | （新規）dspace-jspui/src/main/java/org/dspace/app/webui/util/CSRFTokenUtil.java | 新規作成 |
+| fix01_EditProfileServlet.java | dspace-jspui/src/main/java/org/dspace/app/webui/servlet/EditProfileServlet.java | zip のファイル |
+| fix01_edit-profile.jsp | dspace-jspui/src/main/webapp/register/edit-profile.jsp | zip のファイル |
+| fix01_EPersonAdminServlet.java | dspace-jspui/src/main/java/org/dspace/app/webui/servlet/admin/EPersonAdminServlet.java | zip のファイル |
+| fix01_eperson-confirm-delete.jsp | dspace-jspui/src/main/webapp/dspace-admin/eperson-confirm-delete.jsp | zip のファイル |
+| fix01_eperson-main.jsp | dspace-jspui/src/main/webapp/dspace-admin/eperson-main.jsp | 上流 DSpace 6.2 から取得 |
+| fix01_eperson-edit.jsp | dspace-jspui/src/main/webapp/dspace-admin/eperson-edit.jsp | 上流 DSpace 6.2 から取得 |
+
+profile-form.jsp と web.xml は変更していない（profile-form.jsp は edit-profile.jsp のフォームの中に取り込まれる部品なので、トークンは edit-profile.jsp 側に入れれば一緒に送られる）。
+
+##### 1. 修正の方針
+
+###### (1) CSRF（CWE-352）: セッションに結び付けたトークン（synchronizer token）で防ぐ
+
+- どこで防ぐか: 状態を変える POST を受けるサーブレット `EditProfileServlet.doDSPost`（/profile）と `EPersonAdminServlet.doDSPost`（/dspace-admin/edit-epeople）の**先頭**で、何かを変更する前に照合する。
+- どのように防ぐか:
+  1. 新しいクラス `CSRFTokenUtil` が、セッションごとに 1 つ、`SecureRandom` で 32 バイト（256 ビット）の乱数トークンを作り、セッション属性 `dspace.csrf.token` に保存する。
+  2. これらのサーブレットへ POST するフォーム（edit-profile.jsp、eperson-main.jsp、eperson-edit.jsp、eperson-confirm-delete.jsp）に、`<input type="hidden" name="csrf_token" value="…">` としてトークンを埋め込む。
+  3. サーブレットは、リクエストの `csrf_token` がセッションのトークンと一致するかを `MessageDigest.isEqual`（処理時間が一致した文字数によらない比較）で確かめ、一致しなければ `AuthorizeException` を投げて拒否する。`AuthorizeException` は上流の `DSpaceServlet.processRequest` が受け取り、権限エラーの画面（`JSPManager.showAuthorizeError`）を出してトランザクションを取り消す（`abortContext`）。照合は変更より前なので、拒否されたリクエストでは何も変わらない。
+- この方法を選んだ理由:
+  - 攻撃者のページは、同一生成元ポリシーのため、利用者の DSpace のページ（トークン入りのフォーム）を読めない。256 ビットの乱数は推測もできない。したがって攻撃者は正しいトークンを付けたリクエストを作れない。ブラウザが Cookie を自動で付けても、トークンが無いので拒否できる。
+  - 判定の記録にあるとおり、攻撃は SameSite 属性のない Cookie を送るブラウザで成立する。トークンはブラウザの Cookie の扱いに依存せず、どのブラウザでも効く。Referer / Origin の確認だけでは、ヘッダが送られない環境（プライバシー設定やプロキシで消される）で判断できないため、主たる対策にしなかった。
+  - トークンをリクエストごとではなくセッションごとにしたのは、戻るボタンや複数タブでフォームを開いた場合でも正しく動くようにするため（OWASP の CSRF 対策でも許容される方式）。
+  - アプリ全体の POST に一律でかけるフィルタにはしなかった。DSpace JSPUI には他にも多数のフォームがあり、それらにトークンを入れないまま一律に照合すると、関係のない機能が動かなくなるため。今回の対象の 2 つのサーブレットに限って確実に入れた。
+  - 照合の処理を新しいクラスにまとめたのは、2 つのサーブレットと 4 つの JSP で同じ処理を使い、ほかのサーブレットにも同じ方法で広げられるようにするため。
+
+###### (2) 現在のパスワードを確認しないパスワード変更（CWE-620）: 現在のパスワードを入力させて照合する
+
+- どこで防ぐか: `EditProfileServlet.doDSPost` のパスワード変更の分岐で、新しいパスワードを設定する（`confirmAndSetPassword` を呼ぶ）**前**に照合する。
+- どのように防ぐか: edit-profile.jsp のパスワード欄に「現在のパスワード」（`current_password`）を追加し、サーブレットで新たに作った `checkCurrentPassword` が `EPersonService.checkPassword`（上流 DSpace 6.2 の実装。保存済みのソルト付きハッシュと照合する）で確かめる。空欄・不一致・パスワード未設定のアカウントは不合格とし、`confirmAndSetPassword` を呼ばないので、パスワードは変わらない。
+- この方法を選んだ理由:
+  - パスワード変更は、アカウントの乗っ取りに直結する操作である。現在のパスワードを求めれば、CSRF 対策が何らかの理由で破られた場合（たとえば同じサイトの別の不具合でトークンが漏れた場合）や、ログインしたままの端末を他人が使った場合・セッションを盗まれた場合でも、パスワードの書き換えによる乗っ取りを防げる（多層防御）。
+  - `confirmAndSetPassword` 自体は変えなかった。上流の `RegisterServlet`（新規登録・パスワードを忘れたときの再設定）は `EditProfileServlet` を継承し、この `confirmAndSetPassword` をそのまま使っている。そこではメールで送ったトークンが本人確認の役割をしており、現在のパスワードは存在しない（または忘れている）ので、ここに現在のパスワードの確認を入れると登録・再設定ができなくなる。そこで、確認は `EditProfileServlet.doDSPost` の中だけで行い、`RegisterServlet` は `doDSPost` を上書きしているので影響を受けない。
+  - 確認を `confirmAndSetPassword` より前に置いたのは、上流の `DSpaceServlet.processRequest` が `finally` で「常に最後にコミットする」（`context.complete()`）ためである。もし先に新しいパスワードを設定してから確認に失敗すると、エンティティに入った新しいパスワードがそのままコミットされてしまう。先に確認して、失敗したら設定自体をしないことで、これを避けた。
+
+###### (3) UUID の参照比較（CWE-595）: equals で値を比べる
+
+- `EPersonAdminServlet` の「Login As」で、ログイン中の利用者の ID とセッションに保存した認証済み利用者の ID を `!=` で比べていた。`UUID` はオブジェクトなので、値が同じでも別のオブジェクトなら不一致になり、Login As が常に拒否されていた（安全側に倒れる不具合）。今回 Login As も CSRF 対策の対象にしたので、あわせて `equals` で値を比べるように直し、ID が取れないとき（`null`）は拒否する。セッションが無いときの `NullPointerException` も防ぐ。
+
+##### 2. 変更箇所ごとの説明
+
+行番号は、元のファイルは zip（上流から取得したものは上流 DSpace 6.2）のファイルの行番号、修正後は fix01_ ファイルの行番号である。
+
+###### 2-1. fix01_CSRFTokenUtil.java（新規、全 105 行）
+
+置き場所は `dspace-jspui/src/main/java/org/dspace/app/webui/util/CSRFTokenUtil.java`（パッケージ `org.dspace.app.webui.util`。JSP と両方のサーブレットから使える）。
+
+| 行 | 内容と役割 |
+|---|---|
+| L27 `PARAMETER_NAME = "csrf_token"` | フォームの hidden フィールドの名前。JSP の出力とサーブレットの照合で同じ名前を使う。 |
+| L30 `SESSION_ATTRIBUTE = "dspace.csrf.token"` | トークンを保存するセッション属性の名前。サーバ側だけにあり、攻撃者からは見えない。 |
+| L33 `TOKEN_BYTES = 32` | 256 ビットの乱数。総当たりで当てることはできない長さ。 |
+| L36 `new SecureRandom()` | 暗号論的に安全な乱数生成器。`java.util.Random` と違い、出力から次の値を予測できない。 |
+| L49-66 `getToken` | セッションを取得（無ければ作成）し、トークンがあればそれを返す。無ければ乱数を作り、上流の `org.dspace.core.Utils.toHex` で 16 進文字列にしてセッションに保存する。L53 の `synchronized` は、同じセッションの同時リクエストでトークンを 2 回作って上書きし、先に表示したフォームが通らなくなることを防ぐ。 |
+| L74-78 `getHiddenField` | `<input type="hidden" name="csrf_token" value="…"/>` を返す。値は 16 進の英数字だけなので、HTML に出力しても XSS にならない。 |
+| L88-104 `isValidToken` | `getSession(false)` でセッションを作らずに取得し、セッションが無い・トークン未発行・パラメータが無い場合は false。最後に `MessageDigest.isEqual` で比較する。`String.equals` は最初に違った文字で処理を止めるので、応答時間の差からトークンを 1 文字ずつ推測される余地がある。`MessageDigest.isEqual` は長さが同じなら全バイトを比べるので、その余地をなくす。 |
+
+###### 2-2. fix01_EditProfileServlet.java
+
+(a) import の追加（修正後 L19）
+
+```java
+import org.dspace.app.webui.util.CSRFTokenUtil; // 【修正】CSRF トークンの照合に使う
+```
+
+(b) doDSPost の先頭で CSRF トークンを照合（元 L56-61 → 修正後 L57-72）
+
+修正前:
+```java
+    protected void doDSPost(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ...
+    {
+        // Get the user - authentication should have happened
+        EPerson eperson = context.getCurrentUser();
+```
+
+修正後:
+```java
+    protected void doDSPost(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ...
+    {
+        // 【修正】CSRF（CWE-352）対策。…
+        if (!CSRFTokenUtil.isValidToken(request))
+        {
+            log.warn(LogManager.getHeader(context, "edit_profile_csrf_rejected", ""));
+            throw new AuthorizeException("Invalid or missing CSRF token");
+        }
+
+        // Get the user - authentication should have happened
+        EPerson eperson = context.getCurrentUser();
+```
+
+- L66: リクエストの `csrf_token` とセッションのトークンを照合する。
+- L68: 拒否したことをログに残す（攻撃の検知用。利用者の入力はログに入れない）。
+- L69: `AuthorizeException` を投げる。`updateUserProfile`（氏名・電話・言語の書き換え）にも `confirmAndSetPassword`（パスワードの書き換え）にも進まない。上流の `DSpaceServlet.processRequest` が権限エラー画面を出し、`abortContext` でトランザクションを取り消す。
+
+(c) パスワード変更の前に現在のパスワードを確認（元 L79-88 → 修正後 L91-114）
+
+修正前:
+```java
+        if (ok && settingPassword)
+        {
+            // They want to set a new password.
+            ok = confirmAndSetPassword(eperson, request);
+
+            if (!ok)
+            {
+                request.setAttribute("password.problem", Boolean.TRUE);
+            }
+        }
+```
+
+修正後:
+```java
+        if (ok && settingPassword)
+        {
+            // 【修正】現在のパスワードを確認しないパスワード変更（CWE-620）の対策。…
+            if (!checkCurrentPassword(context, eperson, request))
+            {
+                ok = false;
+                request.setAttribute("password.current.problem", Boolean.TRUE);
+                log.warn(LogManager.getHeader(context, "edit_profile",
+                        "wrong_current_password=true"));
+            }
+            else
+            {
+                // They want to set a new password.
+                ok = confirmAndSetPassword(eperson, request);
+
+                if (!ok)
+                {
+                    request.setAttribute("password.problem", Boolean.TRUE);
+                }
+            }
+        }
+```
+
+- L97: 新しいパスワードを設定する前に、現在のパスワードを確認する。
+- L99: 失敗したら `ok = false` にする。後ろの `if (ok)` に進まないので `personService.update` も確認画面も出ず、L130 以降の else の分岐で編集画面を出し直す。
+- L100: 編集画面に「現在のパスワードを正しく入力してください」と出すための属性。
+- L101-102: 失敗をログに残す（総当たりの検知に使える）。
+- L104-113: 確認に成功したときだけ、元のとおり `confirmAndSetPassword`（6 文字以上・確認欄と一致）を呼ぶ。
+
+(d) checkCurrentPassword の追加（修正後 L141-171）
+
+```java
+    protected boolean checkCurrentPassword(Context context, EPerson eperson,
+            HttpServletRequest request)
+    {
+        String currentPassword = request.getParameter("current_password");
+
+        if (StringUtils.isEmpty(currentPassword))
+        {
+            return false;
+        }
+
+        return personService.checkPassword(context, eperson, currentPassword);
+    }
+```
+
+- L163: フォームの「現在のパスワード」を取り出す。
+- L165-168: 空欄なら不合格。
+- L170: 上流の `EPersonServiceImpl.checkPassword` で照合する。これは保存済みのアルゴリズム・ソルト・ハッシュから `PasswordHash` を作り、入力をハッシュして比べる。パスワードが未設定（ハッシュが null）のアカウントは `Arrays.equals(candidate, null)` が false なので不合格になる。
+- `protected` にしたのは、継承する `RegisterServlet` から見えても害がなく、将来の拡張で使えるようにするため。`RegisterServlet` には同名のメソッドは無いので衝突しない。
+
+`updateUserProfile` と `confirmAndSetPassword` は変更していない（`RegisterServlet` が使うため）。
+
+###### 2-3. fix01_edit-profile.jsp
+
+(a) import の追加（修正後 L35-36）
+
+```jsp
+<%-- 【修正】CSRF トークンを埋め込むために使う --%>
+<%@ page import="org.dspace.app.webui.util.CSRFTokenUtil" %>
+```
+
+(b) 現在のパスワードの確認に失敗したかを受け取る（元 L40-41 の後 → 修正後 L47-49）
+
+```jsp
+    // 【修正】現在のパスワードが違っていた（または空欄だった）か
+    attr = (Boolean) request.getAttribute("password.current.problem");
+    boolean currentPasswordProblem = (attr != null && attr.booleanValue());
+```
+
+サーブレットが付けた `password.current.problem` 属性を読む。あわせて、ファイル先頭の属性の説明（修正後 L19-20）にも追記した。
+
+(c) エラーメッセージの表示（元 L69-71 → 修正後 L77-88）
+
+```jsp
+<%
+    }
+
+    // 【修正】現在のパスワードの確認に失敗したときのメッセージ
+    if (currentPasswordProblem)
+    {
+%>
+	<p class="alert alert-warning">To change your password, please enter your current password correctly.</p>
+<%
+    }
+%>
+```
+
+確認に失敗したことを利用者に知らせる。固定の文字列なので XSS にはならない。
+
+(d) フォームに CSRF トークンを埋め込む（元 L75-77 → 修正後 L92-98）
+
+修正前:
+```jsp
+    <form class="form-horizontal" action="<%= request.getContextPath() %>/profile" method="post">
+
+        <dspace:include page="/register/profile-form.jsp" />
+```
+
+修正後:
+```jsp
+    <form class="form-horizontal" action="<%= request.getContextPath() %>/profile" method="post">
+
+        <%-- 【修正】CSRF 対策のトークン（セッションごとの乱数）を hidden で送る。… --%>
+        <%= CSRFTokenUtil.getHiddenField(request) %>
+
+        <dspace:include page="/register/profile-form.jsp" />
+```
+
+- L96: `<input type="hidden" name="csrf_token" value="（64 桁の 16 進）"/>` を出力する。利用者が「Update Profile」を押すと、氏名などと一緒にトークンが送られ、サーブレットの照合に通る。
+
+(e) 「現在のパスワード」欄の追加（元 L87 の後 → 修正後 L109-116）
+
+```jsp
+        <div class="form-group">
+            <label class="col-md-offset-3 col-md-2 control-label" for="tcurrent_password">Current Password:</label>
+            <div class="col-md-3">
+                <input class="form-control" type="password" name="current_password" id="tcurrent_password" autocomplete="current-password" />
+            </div>
+        </div>
+```
+
+- パスワード変更の欄（証明書・LDAP の利用者には出さない部分）の中、「新しいパスワード」の前に置いた。`type="password"` で画面に表示しない。`autocomplete="current-password"` はパスワード管理ソフトが正しく補完できるようにするため。
+
+###### 2-4. fix01_EPersonAdminServlet.java
+
+(a) import の追加（修正後 L26）
+
+```java
+import org.dspace.app.webui.util.CSRFTokenUtil; // 【修正】CSRF トークンの照合に使う
+```
+
+(b) doDSPost の先頭で CSRF トークンを照合（元 L74-78 → 修正後 L75-92）
+
+修正前:
+```java
+    protected void doDSPost(...) throws ...
+    {
+        String button = UIUtil.getSubmitButton(request, "submit");
+```
+
+修正後:
+```java
+    protected void doDSPost(...) throws ...
+    {
+        // 【修正】CSRF（CWE-352）対策。…
+        if (!CSRFTokenUtil.isValidToken(request))
+        {
+            log.warn(LogManager.getHeader(context, "eperson_admin_csrf_rejected", ""));
+            throw new AuthorizeException("Invalid or missing CSRF token");
+        }
+
+        String button = UIUtil.getSubmitButton(request, "submit");
+```
+
+- L86-90: ボタンの種類を判定する前に照合する。`submit_add`（利用者の追加）、`submit_save`（メールアドレス・氏名・ログイン可否・証明書必須の変更）、`submit_resetpassword`（パスワード再設定メールの送信）、`submit_confirm_delete`（削除）、`submit_login_as`（別の利用者としてログイン）のすべてがトークン無しでは実行できなくなる。
+- 表示だけの `submit_edit`・`submit_delete`・取り消しも照合の対象にした。これらへの POST を送るフォームはすべてトークンを持つ（下の 2-5〜2-7）ので正常な操作は変わらない。ボタンの種類で除外しない方が、将来、状態を変えるボタンを足したときにも既定で守られる。エラー画面（eperson-deletion-error.jsp など）から戻るリンクは GET なので、`doDSGet` に行き、照合の影響を受けない。
+- ログにはボタン名などの利用者の入力を入れていない（ログへの改行の注入を避けるため）。
+
+(c) Login As の ID 比較（元 L341-346 → 修正後 L354-366）
+
+修正前:
+```java
+                HttpSession session = request.getSession(false);
+                UUID authenticatedID = (UUID) session.getAttribute("dspace.current.user.id"); 
+                if (context.getCurrentUser().getID() != authenticatedID)
+                {
+                    throw new AuthorizeException("Only authenticated users who are administrators may assume the login as another user.");
+                }
+```
+
+修正後:
+```java
+                HttpSession session = request.getSession(false);
+                // 【修正】セッションが無い場合に NullPointerException にならないようにする
+                UUID authenticatedID = (session == null) ? null
+                        : (UUID) session.getAttribute("dspace.current.user.id");
+                // 【修正】UUID を != で比べると「同じオブジェクトか」の比較になり、…equals で値を比べる。
+                if (authenticatedID == null
+                        || !authenticatedID.equals(context.getCurrentUser().getID()))
+                {
+                    throw new AuthorizeException("Only authenticated users who are administrators may assume the login as another user.");
+                }
+```
+
+- L357-358: セッションが無ければ `authenticatedID` を null にする（元は `session.getAttribute` で NullPointerException）。
+- L362-363: null なら拒否し、そうでなければ `UUID.equals` で値を比べる。上流の `Authenticate.loggedIn` はセッション属性 `dspace.current.user.id` に `eperson.getID()`（UUID）を入れるので、本当にログインした管理者本人なら一致し、そうでなければ拒否される。本来意図していた「認証した管理者本人であることの確認」が正しく働くようになる。
+
+###### 2-5. fix01_eperson-confirm-delete.jsp
+
+- import の追加（元 L23 の後 → 修正後 L24-25）: `<%@ page import="org.dspace.app.webui.util.CSRFTokenUtil" %>`
+- フォームにトークンを埋め込む（元 L47-48 → 修正後 L49-52）:
+
+修正前:
+```jsp
+    <form method="post" action="">
+        <input type="hidden" name="eperson_id" value="<%= eperson.getID() %>"/>
+```
+
+修正後:
+```jsp
+    <form method="post" action="">
+        <%-- 【修正】CSRF 対策のトークンを hidden で送る（EPersonAdminServlet.doDSPost が照合する） --%>
+        <%= CSRFTokenUtil.getHiddenField(request) %>
+        <input type="hidden" name="eperson_id" value="<%= eperson.getID() %>"/>
+```
+
+「削除」（`submit_confirm_delete`）・「取り消し」のどちらで送ってもトークンが付く。
+
+###### 2-6. fix01_eperson-main.jsp（上流 DSpace 6.2 から取得）
+
+EPerson 管理の最初の画面。「追加」（`submit_add`）・「編集」・「Login As」・「削除」のボタンを持つフォームが `/dspace-admin/edit-epeople` に POST する。
+
+- import の追加（元 L32 の後 → 修正後 L33-34）
+- フォームにトークンを埋め込む（元 L69 の後 → 修正後 L72-74）:
+
+```jsp
+    <form name="epersongroup" method="post" action="">    
+            <%-- 【修正】CSRF 対策のトークンを hidden で送る（…） --%>
+            <%= CSRFTokenUtil.getHiddenField(request) %>
+```
+
+###### 2-7. fix01_eperson-edit.jsp（上流 DSpace 6.2 から取得）
+
+利用者の編集画面。「保存」（`submit_save`）・「パスワード再設定」（`submit_resetpassword`）・「削除」のボタンを持つフォームが POST する。
+
+- 先頭の説明（Returns）に `csrf_token` を追記（修正後 L32）
+- import の追加（元 L52 の後 → 修正後 L54-55）
+- フォームにトークンを埋め込む（元 L98 の後 → 修正後 L103-105）:
+
+```jsp
+    <form method="post" action="">
+
+        <%-- 【修正】CSRF 対策のトークンを hidden で送る（…） --%>
+        <%= CSRFTokenUtil.getHiddenField(request) %>
+```
+
+##### 3. 修正の結果
+
+###### 判定の記録の攻撃が、修正後にどう扱われるか
+
+- 攻撃 1（プロフィール・パスワードの書き換えによる乗っ取り）: DSpace にログイン中の利用者が攻撃者のページを開き、そのページが次のフォームを自動送信する。
+
+  ```html
+  <form action="https://dspace.example/jspui/profile" method="post">
+    <input name="first_name" value="x"><input name="last_name" value="x">
+    <input name="password" value="attacker123"><input name="password_confirm" value="attacker123">
+  </form>
+  ```
+
+  ブラウザはセッション Cookie を付けて送るが、`csrf_token` が無い（攻撃者は利用者のセッションのトークンを読めず、256 ビットの乱数を推測もできない）。`EditProfileServlet.doDSPost` の L66 で `isValidToken` が false になり、L69 で `AuthorizeException` を投げる。氏名もパスワードも書き換えられず、トランザクションは取り消される。利用者には権限エラーの画面が出る。
+
+- 仮にトークンが漏れた場合（同じサイトの別の不具合など）でも、攻撃者は利用者の現在のパスワードを知らないので、`current_password` の照合（L97）で不合格になり、パスワードは変わらない（`confirmAndSetPassword` を呼ばない）。乗っ取りにはつながらない。同様に、ログインしたままの端末を使った他人や、セッションを盗んだ攻撃者も、現在のパスワードを知らなければパスワードを変えられない。
+
+- 攻撃 2（管理者を狙った利用者情報の変更・削除）: ログイン中の管理者に、`/dspace-admin/edit-epeople` へ `submit_confirm_delete=1&eperson_id=<UUID>` や `submit_save=1&eperson_id=<UUID>&email=attacker@example.com&...` を自動送信させる。どれも `csrf_token` が無いので、`EPersonAdminServlet.doDSPost` の L86 で拒否され、削除も変更も起きない。`submit_add`・`submit_resetpassword`・`submit_login_as` も同じく拒否される。
+
+###### 正常な入力での動作への影響
+
+変わらない点:
+- プロフィール画面（GET /profile）を開くと、トークン入りのフォームが表示される。氏名・電話・言語だけを変えるときは、これまでどおり入力して「Update Profile」を押せば更新される（現在のパスワードは不要）。
+- 必須項目（姓・名）が空のとき、新しいパスワードが 6 文字未満・確認欄と不一致のときの扱い（編集画面を出し直してメッセージを出す）は元のとおり。
+- 新規登録・パスワードを忘れたときの再設定（RegisterServlet）は変更していないので、元のとおり動く。
+- 管理画面での利用者の追加・編集・保存・パスワード再設定・削除は、画面のフォームから操作する限り、元のとおり動く。
+
+変わる点:
+- パスワードを変更するときは、「Current Password」欄に現在のパスワードを入れる必要がある。空欄や誤りのときは、パスワードは変わらず、編集画面に「To change your password, please enter your current password correctly.」が出る。
+- ローカルのパスワードを持たないアカウント（管理者が作っただけでパスワード未設定の利用者など）は、プロフィール画面からはパスワードを設定できなくなる。ログイン画面の「パスワードを忘れた」（メールのトークンで本人確認する流れ）で設定する。
+- セッションが切れた後に、古い画面のフォームを送信すると（再ログインでセッションが作り直され、トークンが変わるため）、一度だけ権限エラーになる。画面を開き直せば操作できる。修正の導入前に開いていた画面も同じ。
+- 「Login As」（`webui.user.assumelogin = true` のとき）は、元は UUID の参照比較のため常に拒否されていたが、修正後は、ログインした管理者本人の操作なら意図どおり使える。管理者権限の確認、別の管理者には成り代われない制限、CSRF トークンの照合は残っている。
+
+##### 4. 注意点
+
+- XSS（CWE-79）は、この作業の対象外なので直していない。判定の記録でも、氏名・電話・メールは `Utils.addEntities` で出力しており XSS はないとしている。今回追加した出力（トークンは 16 進の英数字、メッセージは固定文字列）も XSS を生まない。なお、上流から取得した eperson-edit.jsp の L216（修正後 L223）では、グループ名をエスケープせずにリンクに出力している。グループ名は管理者が付けるもので、今回の対象（XSS 以外）とも判定の記録とも関係しないため変更していない。
+- EPersonAdminServlet の、eperson が見つからないときの NullPointerException（元 L125-131 の `submit_save` / `submit_resetpassword`、元 L292-297 の `submit_confirm_delete`）は直していない。判定の記録で「脆弱性とはしない」とした点で、管理者だけの機能で影響はエラー表示程度であり、今回の修正の対象（CSRF・CWE-620・CWE-595）とは別の不具合のため、元のコードへの変更を最小限にした。修正後は CSRF トークンが必要なので、外部のページから管理者に起こさせることもできない。
+- セッション Cookie の SameSite 属性は付けていない。この web.xml は Servlet 2.4 の形式で、web.xml からは SameSite を指定できず、アプリのコードではなくサーバの設定（例: Tomcat の context.xml に `<CookieProcessor sameSiteCookies="lax"/>`）で行うものだからである。トークンだけで CSRF は防げるが、多層防御として設定することを勧める。
+- 今回トークンを入れたのは、判定の対象の 2 つのサーブレット（/profile と /dspace-admin/edit-epeople）とそこへ POST するフォームだけである。DSpace JSPUI のほかのサーブレット（ほかの管理機能など）にも同じ問題がある可能性があり、その場合は `CSRFTokenUtil` を同じように使って広げる必要がある。
+- CSRF トークンは、同じサイトに XSS があると盗まれうる（トークンは XSS への対策ではない）。その場合でも、パスワードの変更には現在のパスワードが必要なので、乗っ取りは防げる。
+- 「現在のパスワード」の入力回数に制限は付けていない。セッションを盗んだ攻撃者がこの欄で総当たりを試す余地は残る（失敗は L101-102 でログに残すので検知には使える）。必要なら、失敗回数による一時的な拒否を別途入れる。
+- 追加した文言（「Current Password:」と現在のパスワードの誤りのメッセージ）は英語で JSP に直接書いた。多言語化するには、上流の Messages.properties（と各言語のファイル）に、たとえば `jsp.register.edit-profile.current-pswd.field = Current Password:`、`jsp.register.edit-profile.info-current-pswd = To change your password, please enter your current password correctly.` のようなキーを追加し、`<fmt:message key="…"/>` に置き換える。Messages.properties は 1900 行を超えるファイルで、変更は追加だけなので、今回は修正ファイルとして書き出していない。
+- 上流の `DSpaceServlet.processRequest` は、`finally` で有効なコンテキストを常にコミットする。そのため、元のコードと同じく、編集画面を出し直す場合（必須項目の不足・パスワードの問題）でも、同じ送信で入力した氏名・電話・言語は保存される。これは元からの動作で、正しいトークンを持つ本人の操作に限られるため変えていない。パスワードについては、確認に失敗したときは設定自体をしないので、保存されることはない。
+- 判定の記録の行番号のうち、edit-profile.jsp の「L177-209」と eperson-confirm-delete.jsp の「L248・L249・L258」は、zip のファイル（それぞれ 108 行と 58 行）と合わない。この説明の行番号は、zip のファイルで数え直したものである（edit-profile.jsp のフォームは L75-107、eperson-confirm-delete.jsp の出力は L38-39・L48）。
+- eperson-main.jsp と eperson-edit.jsp は zip に入っていないため、上流 DSpace 6.2 のものを取得して、トークンの埋め込みだけを加えた。SARD の環境でこれらのファイルが上流と違う場合は、同じ 2 行（import とフォーム内の `<%= CSRFTokenUtil.getHiddenField(request) %>`）を加えればよい。
+
+### 修正したコード: CSRFTokenUtil.java
+
+```java
+/*
+ * 【修正】新規ファイル。
+ * 置き場所: dspace-jspui/src/main/java/org/dspace/app/webui/util/CSRFTokenUtil.java
+ *
+ * クロスサイトリクエストフォージェリ（CSRF・CWE-352）対策のため、
+ * セッションに結び付けた推測できない乱数トークン（synchronizer token）を
+ * 発行・照合するユーティリティ。
+ *   - JSP はフォームの中で getHiddenField(request) を出力し、トークンを hidden で埋め込む。
+ *   - サーブレットは状態を変える POST を処理する前に isValidToken(request) で照合する。
+ * 攻撃者のページは、利用者のセッションに保存されたトークンを読めない（同一生成元ポリシー）ため、
+ * 正しいトークンを付けたリクエストを偽造できない。
+ */
+package org.dspace.app.webui.util;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpSession;
+
+import org.dspace.core.Utils;
+
+public final class CSRFTokenUtil
+{
+    /** 【修正】フォームの hidden フィールド（リクエストパラメータ）の名前 */
+    public static final String PARAMETER_NAME = "csrf_token";
+
+    /** 【修正】トークンを保存するセッション属性の名前 */
+    private static final String SESSION_ATTRIBUTE = "dspace.csrf.token";
+
+    /** 【修正】トークンの長さ（バイト）。32 バイト = 256 ビットの乱数 */
+    private static final int TOKEN_BYTES = 32;
+
+    /** 【修正】暗号論的に安全な乱数生成器 */
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private CSRFTokenUtil()
+    {
+    }
+
+    /**
+     * 【修正】このセッションの CSRF トークンを返す。まだ無ければ乱数で作ってセッションに保存する。
+     * トークンはセッションごとに 1 つで、ログアウトやログイン時のセッション破棄で消える。
+     *
+     * @param request 現在のリクエスト
+     * @return 16 進文字列のトークン（英数字だけなので HTML にそのまま出力してよい）
+     */
+    public static String getToken(HttpServletRequest request)
+    {
+        HttpSession session = request.getSession(true);
+        // 【修正】同じセッションの同時リクエストで 2 つのトークンを作らないように排他する
+        synchronized (CSRFTokenUtil.class)
+        {
+            Object token = session.getAttribute(SESSION_ATTRIBUTE);
+            if (token instanceof String)
+            {
+                return (String) token;
+            }
+            byte[] bytes = new byte[TOKEN_BYTES];
+            RANDOM.nextBytes(bytes);
+            String newToken = Utils.toHex(bytes);
+            session.setAttribute(SESSION_ATTRIBUTE, newToken);
+            return newToken;
+        }
+    }
+
+    /**
+     * 【修正】フォームに埋め込む hidden フィールドの HTML を返す。
+     *
+     * @param request 現在のリクエスト
+     * @return 例: &lt;input type="hidden" name="csrf_token" value="..."/&gt;
+     */
+    public static String getHiddenField(HttpServletRequest request)
+    {
+        return "<input type=\"hidden\" name=\"" + PARAMETER_NAME
+                + "\" value=\"" + getToken(request) + "\"/>";
+    }
+
+    /**
+     * 【修正】リクエストの csrf_token パラメータが、セッションに保存したトークンと一致するかを調べる。
+     * セッションが無い、トークンが未発行、パラメータが無い、値が違う、のいずれでも false を返す。
+     * 比較は MessageDigest.isEqual を使い、一致した文字数で処理時間が変わらないようにする。
+     *
+     * @param request 現在のリクエスト
+     * @return 正しいトークンが付いていれば true
+     */
+    public static boolean isValidToken(HttpServletRequest request)
+    {
+        HttpSession session = request.getSession(false);
+        if (session == null)
+        {
+            return false;
+        }
+        Object expected = session.getAttribute(SESSION_ATTRIBUTE);
+        String actual = request.getParameter(PARAMETER_NAME);
+        if (!(expected instanceof String) || actual == null)
+        {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                ((String) expected).getBytes(StandardCharsets.UTF_8),
+                actual.getBytes(StandardCharsets.UTF_8));
+    }
+}
+```
+
+### 修正したコード: EPersonAdminServlet.java
+
+```java
+/**
+ * The contents of this file are subject to the license and copyright
+ * detailed in the LICENSE and NOTICE files at the root of the source
+ * tree and available online at
+ *
+ * http://www.dspace.org/license/
+ */
+package org.dspace.app.webui.servlet.admin;
+
+import java.io.IOException;
+import java.sql.SQLException;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+
+import javax.mail.MessagingException;
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import javax.servlet.http.HttpSession;
+import javax.servlet.jsp.jstl.core.Config;
+
+import org.apache.log4j.Logger;
+import org.dspace.app.webui.servlet.DSpaceServlet;
+import org.dspace.app.webui.util.Authenticate;
+import org.dspace.app.webui.util.CSRFTokenUtil; // 【修正】CSRF トークンの照合に使う
+import org.dspace.app.webui.util.JSPManager;
+import org.dspace.app.webui.util.UIUtil;
+import org.dspace.authenticate.factory.AuthenticateServiceFactory;
+import org.dspace.authenticate.service.AuthenticationService;
+import org.dspace.authorize.AuthorizeException;
+import org.dspace.core.ConfigurationManager;
+import org.dspace.core.Context;
+import org.dspace.core.I18nUtil;
+import org.dspace.core.LogManager;
+import org.dspace.eperson.EPerson;
+import org.dspace.eperson.Group;
+import org.dspace.eperson.factory.EPersonServiceFactory;
+import org.dspace.eperson.service.AccountService;
+import org.dspace.eperson.service.EPersonService;
+import org.dspace.eperson.service.GroupService;
+
+/**
+ * Servlet for editing and creating e-people
+ * 
+ * @author David Stuve
+ * @version $Revision$
+ */
+public class EPersonAdminServlet extends DSpaceServlet
+{
+	private final transient EPersonService personService
+             = EPersonServiceFactory.getInstance().getEPersonService();
+	
+	private final transient GroupService groupService
+             = EPersonServiceFactory.getInstance().getGroupService();
+	
+	private final transient AuthenticationService authenticationService
+             = AuthenticateServiceFactory.getInstance().getAuthenticationService();
+	
+	private final transient AccountService accountService
+             = EPersonServiceFactory.getInstance().getAccountService();
+	
+    /** Logger */
+    private static final Logger log = Logger.getLogger(EPersonAdminServlet.class);
+    
+    @Override
+    protected void doDSGet(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        showMain(context, request, response);
+    }
+
+    @Override
+    protected void doDSPost(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        // 【修正】CSRF（CWE-352）対策。このサーブレットへの POST（追加・保存・
+        //   パスワード再設定・削除の確定・Login As など）を処理する前に、
+        //   フォームに埋め込んだ csrf_token がこのセッションのトークンと一致するかを
+        //   確かめる。POST するフォーム（eperson-main.jsp・eperson-edit.jsp・
+        //   eperson-confirm-delete.jsp）にはすべてトークンを埋め込んだので、
+        //   ボタンの種類によらず照合する（新しいボタンを足しても既定で守られる）。
+        //   一致しなければ何も変更せずに拒否する。
+        if (!CSRFTokenUtil.isValidToken(request))
+        {
+            log.warn(LogManager.getHeader(context, "eperson_admin_csrf_rejected", ""));
+            throw new AuthorizeException("Invalid or missing CSRF token");
+        }
+
+        String button = UIUtil.getSubmitButton(request, "submit");
+
+        if (button.equals("submit_add"))
+        {
+            // add an EPerson, then jump user to edit page
+            EPerson e = personService.create(context);
+
+            // create clever name and do update before continuing
+            e.setEmail("newuser" + e.getID());
+            personService.update(context, e);
+
+            request.setAttribute("eperson", e);
+
+            JSPManager.showJSP(request, response,
+                    "/dspace-admin/eperson-edit.jsp");
+
+            context.complete();
+        }
+        else if (button.equals("submit_edit"))
+        {
+            // edit an eperson
+            EPerson e = personService.find(context, UIUtil.getUUIDParameter(request,
+                    "eperson_id"));
+            
+            // Check the EPerson exists
+            if (e == null)
+            {
+            	request.setAttribute("no_eperson_selected", Boolean.TRUE);
+            	showMain(context, request, response);
+            }
+            else 
+            {            
+	            // what groups is this person a member of?
+	            List<Group> groupMemberships = groupService.allMemberGroups(context, e);
+	
+	            request.setAttribute("eperson", e);
+	            request.setAttribute("group.memberships", groupMemberships);
+	
+	            JSPManager.showJSP(request, response,
+	                    "/dspace-admin/eperson-edit.jsp");
+	
+	            context.complete();
+            }
+        }
+        else if (button.equals("submit_save") || button.equals("submit_resetpassword"))
+        {
+            // Update the metadata for an e-person
+            EPerson e = personService.find(context, UIUtil.getUUIDParameter(request,
+                    "eperson_id"));
+
+            // see if the user changed the email - if so, make sure
+            // the new email is unique
+            String oldEmail = e.getEmail();
+            String newEmail = request.getParameter("email").trim();
+            String netid = request.getParameter("netid");
+
+            if (!newEmail.equals(oldEmail))
+            {
+                // change to email, now see if it's unique
+                if (personService.findByEmail(context, newEmail) == null)
+                {
+                    // it's unique - proceed!
+                    e.setEmail(newEmail);
+
+                    e
+                            .setFirstName(context, request.getParameter("firstname")
+                                    .equals("") ? null : request
+                                    .getParameter("firstname"));
+
+                    e
+                            .setLastName(context, request.getParameter("lastname")
+                                    .equals("") ? null : request
+                                    .getParameter("lastname"));
+
+                    if (netid != null)
+                    {
+                        e.setNetid(netid.equals("") ? null : netid.toLowerCase());
+                    }
+                    else
+                    {
+                        e.setNetid(null);
+                    }
+
+                    // FIXME: More data-driven?
+                    personService.setMetadata(context, e, "phone", request.getParameter("phone")
+                            .equals("") ? null : request.getParameter("phone"));
+ 
+                    personService.setMetadata(context, e, "language", request.getParameter("language")
+                           .equals("") ? null : request.getParameter("language"));
+                    
+                    e.setCanLogIn((request.getParameter("can_log_in") != null)
+                            && request.getParameter("can_log_in")
+                                    .equals("true"));
+
+                    e.setRequireCertificate((request
+                            .getParameter("require_certificate") != null)
+                            && request.getParameter("require_certificate")
+                                    .equals("true"));
+
+                    personService.update(context, e);
+
+                    if (button.equals("submit_resetpassword"))
+                    {                        
+                        try
+                        {
+                            resetPassword(context, request, response, e);
+                        }
+                        catch (MessagingException e1)
+                        {
+                            JSPManager
+                                    .showJSP(request, response,
+                                            "/dspace-admin/eperson-resetpassword-error.jsp");
+                            return;
+                        }
+                    }
+                    showMain(context, request, response);
+                    context.complete();
+                }
+                else
+                {
+                    // not unique - send error message & let try again
+                    request.setAttribute("eperson", e);
+                    request.setAttribute("email_exists", Boolean.TRUE);
+
+                    JSPManager.showJSP(request, response,
+                            "/dspace-admin/eperson-edit.jsp");
+
+                    context.complete();
+                }
+            }
+            else
+            {
+                // no change to email
+                if (netid != null)
+                {
+                    e.setNetid(netid.equals("") ? null : netid.toLowerCase());
+                }
+                else
+                {
+                    e.setNetid(null);
+                }
+
+                e
+                        .setFirstName(context, request.getParameter("firstname").equals(
+                                "") ? null : request.getParameter("firstname"));
+
+                e
+                        .setLastName(context, request.getParameter("lastname")
+                                .equals("") ? null : request
+                                .getParameter("lastname"));
+
+                // FIXME: More data-driven?
+                personService.setMetadata(context, e, "phone",
+                        request.getParameter("phone").equals("") ? null
+                                : request.getParameter("phone"));
+                
+                personService.setMetadata(context, e, "language", request.getParameter("language")
+                        .equals("") ? null : request.getParameter("language"));
+                         
+                e.setCanLogIn((request.getParameter("can_log_in") != null)
+                        && request.getParameter("can_log_in").equals("true"));
+
+                e.setRequireCertificate((request
+                        .getParameter("require_certificate") != null)
+                        && request.getParameter("require_certificate").equals(
+                                "true"));
+
+                personService.update(context, e);
+
+                if (button.equals("submit_resetpassword"))
+                {
+                    try
+                    {
+                        resetPassword(context, request, response, e);
+                    }
+                    catch (MessagingException e1)
+                    {
+                        JSPManager
+                                .showJSP(request, response,
+                                        "/dspace-admin/eperson-resetpassword-error.jsp");
+                        return;
+                    }                   
+                }
+                
+                showMain(context, request, response);
+                context.complete();
+            }
+            
+
+
+        }
+        else if (button.equals("submit_delete"))
+        {
+            // Start delete process - go through verification step
+            EPerson e = personService.find(context, UIUtil.getUUIDParameter(request,
+                    "eperson_id"));
+            
+            // Check the EPerson exists
+            if (e == null)
+            {
+            	request.setAttribute("no_eperson_selected", Boolean.TRUE);
+            	showMain(context, request, response);
+            }
+            else 
+            {       
+	            request.setAttribute("eperson", e);
+	
+	            JSPManager.showJSP(request, response,
+	                    "/dspace-admin/eperson-confirm-delete.jsp");
+            }
+        }
+        else if (button.equals("submit_confirm_delete"))
+        {
+            // User confirms deletion of type
+            EPerson e = personService.find(context, UIUtil.getUUIDParameter(request,
+                    "eperson_id"));
+
+            try
+            {
+                personService.delete(context, e);
+            }
+            catch (SQLException ex)
+            {
+                request.setAttribute("eperson", e);
+                request.setAttribute("tableList", ex.getMessage());
+                JSPManager.showJSP(request, response,
+                        "/dspace-admin/eperson-deletion-error.jsp");
+            }
+
+            showMain(context, request, response);
+            context.complete();
+        }
+        else if (button.equals("submit_login_as"))
+        {
+            if (!ConfigurationManager.getBooleanProperty("webui.user.assumelogin", false))
+            {
+                throw new AuthorizeException("Turn on webui.user.assumelogin to activate Login As feature");                
+            }
+            EPerson e = personService.find(context, UIUtil.getUUIDParameter(request,
+                    "eperson_id"));
+            // Check the EPerson exists
+            if (e == null)
+            {
+                request.setAttribute("no_eperson_selected", Boolean.TRUE);
+                showMain(context, request, response);
+            }
+            // Only super administrators can login as someone else.
+            else if (!authorizeService.isAdmin(context))
+            {                
+                throw new AuthorizeException("Only site administrators may assume login as another user.");
+            }
+            else
+            {
+                
+                log.info(LogManager.getHeader(context, "login-as",
+                        "current_eperson="
+                                + context.getCurrentUser().getFullName()
+                                + ", id=" + context.getCurrentUser().getID()
+                                + ", as_eperson=" + e.getFullName() + ", id="
+                                + e.getID()));
+                
+                // Just to be double be sure, make sure the administrator
+                // is the one who actually authenticated himself.
+                HttpSession session = request.getSession(false);
+                // 【修正】セッションが無い場合に NullPointerException にならないようにする
+                UUID authenticatedID = (session == null) ? null
+                        : (UUID) session.getAttribute("dspace.current.user.id");
+                // 【修正】UUID を != で比べると「同じオブジェクトか」の比較になり、値が同じでも
+                //   常に不一致になっていた（CWE-595）。equals で値を比べる。
+                //   authenticatedID が無い（null）ときは拒否する。
+                if (authenticatedID == null
+                        || !authenticatedID.equals(context.getCurrentUser().getID()))
+                {                                         
+                    throw new AuthorizeException("Only authenticated users who are administrators may assume the login as another user.");                    
+                }
+                
+                // You may not assume the login of another super administrator
+                Group administrators = groupService.findByName(context,Group.ADMIN);
+                if (groupService.isDirectMember(administrators, e))
+                {                    
+                    JSPManager.showJSP(request, response,
+                            "/dspace-admin/eperson-loginas-error.jsp");
+                    return;
+                }
+                               
+                // store a reference to the authenticated admin
+                session.setAttribute("dspace.previous.user.id", authenticatedID);
+                
+                // Logged in OK.
+                Authenticate.loggedIn(context, request, e);
+
+                // Set the Locale according to user preferences
+                Locale epersonLocale = I18nUtil.getEPersonLocale(context
+                        .getCurrentUser());
+                context.setCurrentLocale(epersonLocale);
+                Config.set(request.getSession(), Config.FMT_LOCALE,
+                        epersonLocale);
+
+                // Set any special groups - invoke the authentication mgr.
+                List<Group> groupIDs = authenticationService.getSpecialGroups(
+                        context, request);
+
+                for (Group g : groupIDs)
+                {
+                    context.setSpecialGroup(g.getID());
+                    log.debug("Adding Special Group id="
+                            + String.valueOf(g.getID()));
+                }
+
+                response.sendRedirect(request.getContextPath() + "/mydspace");
+            }
+        }
+        else
+        {
+            // Cancel etc. pressed - show list again
+            showMain(context, request, response);
+        }
+    }
+
+    private void resetPassword(Context context, HttpServletRequest request,
+            HttpServletResponse response, EPerson e) throws SQLException,
+            IOException, AuthorizeException, ServletException,
+            MessagingException
+    {
+        // Note, this may throw an error is the email is bad.
+        accountService.sendForgotPasswordInfo(context, e.getEmail());
+        request.setAttribute("reset_password", Boolean.TRUE);
+    }
+
+    private void showMain(Context c, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        JSPManager.showJSP(request, response, "/dspace-admin/eperson-main.jsp");
+    }
+}
+```
+
+### 修正したコード: EditProfileServlet.java
+
+```java
+/**
+ * The contents of this file are subject to the license and copyright
+ * detailed in the LICENSE and NOTICE files at the root of the source
+ * tree and available online at
+ *
+ * http://www.dspace.org/license/
+ */
+package org.dspace.app.webui.servlet;
+
+import java.io.IOException;
+import java.sql.SQLException;
+
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+import org.apache.commons.lang.StringUtils;
+import org.apache.log4j.Logger;
+import org.dspace.app.webui.util.CSRFTokenUtil; // 【修正】CSRF トークンの照合に使う
+import org.dspace.app.webui.util.JSPManager;
+import org.dspace.authorize.AuthorizeException;
+import org.dspace.core.Context;
+import org.dspace.core.LogManager;
+import org.dspace.eperson.EPerson;
+import org.dspace.eperson.factory.EPersonServiceFactory;
+import org.dspace.eperson.service.EPersonService;
+
+/**
+ * Servlet for handling editing user profiles
+ * 
+ * @author Robert Tansley
+ * @version $Revision$
+ */
+public class EditProfileServlet extends DSpaceServlet
+{
+    /** Logger */
+    private static final Logger log = Logger.getLogger(EditProfileServlet.class);
+    
+    protected transient EPersonService personService
+             = EPersonServiceFactory.getInstance().getEPersonService();
+
+    @Override
+    protected void doDSGet(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        // A GET displays the edit profile form. We assume the authentication
+        // filter means we have a user.
+        log.info(LogManager.getHeader(context, "view_profile", ""));
+
+        request.setAttribute("eperson", context.getCurrentUser());
+
+        JSPManager.showJSP(request, response, "/register/edit-profile.jsp");
+    }
+
+    @Override
+    protected void doDSPost(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        // 【修正】CSRF（CWE-352）対策。プロフィールやパスワードを変更する前に、
+        //   edit-profile.jsp のフォームに埋め込んだ csrf_token が、このセッションの
+        //   トークンと一致するかを確かめる。一致しなければ何も変更せずに拒否する
+        //   （AuthorizeException は DSpaceServlet が受けて、権限エラーの画面を出し、
+        //   トランザクションを取り消す）。
+        if (!CSRFTokenUtil.isValidToken(request))
+        {
+            log.warn(LogManager.getHeader(context, "edit_profile_csrf_rejected", ""));
+            throw new AuthorizeException("Invalid or missing CSRF token");
+        }
+
+        // Get the user - authentication should have happened
+        EPerson eperson = context.getCurrentUser();
+
+        // Find out if they're trying to set a new password
+        boolean settingPassword = false;
+
+        if (!eperson.getRequireCertificate() && !StringUtils.isEmpty(request.getParameter("password")))
+        {
+            settingPassword = true;
+        }
+
+        // Set the user profile info
+        boolean ok = updateUserProfile(context, eperson, request);
+
+        if (!ok)
+        {
+            request.setAttribute("missing.fields", Boolean.TRUE);
+        }
+
+        if (ok && settingPassword)
+        {
+            // 【修正】現在のパスワードを確認しないパスワード変更（CWE-620）の対策。
+            //   新しいパスワードを設定する前に、フォームの current_password が
+            //   今のパスワードと一致するかを確かめる。一致しなければ
+            //   confirmAndSetPassword を呼ばないので、パスワードは変わらない。
+            if (!checkCurrentPassword(context, eperson, request))
+            {
+                ok = false;
+                request.setAttribute("password.current.problem", Boolean.TRUE);
+                log.warn(LogManager.getHeader(context, "edit_profile",
+                        "wrong_current_password=true"));
+            }
+            else
+            {
+                // They want to set a new password.
+                ok = confirmAndSetPassword(eperson, request);
+
+                if (!ok)
+                {
+                    request.setAttribute("password.problem", Boolean.TRUE);
+                }
+            }
+        }
+
+        if (ok)
+        {
+            // Update the DB
+            log.info(LogManager.getHeader(context, "edit_profile",
+                    "password_changed=" + settingPassword));
+            personService.update(context, eperson);
+
+            // Show confirmation
+            request.setAttribute("password.updated", settingPassword);
+            JSPManager.showJSP(request, response,
+                    "/register/profile-updated.jsp");
+
+            context.complete();
+        }
+        else
+        {
+            log.info(LogManager.getHeader(context, "view_profile",
+                    "problem=true"));
+
+            request.setAttribute("eperson", eperson);
+
+            JSPManager.showJSP(request, response, "/register/edit-profile.jsp");
+        }
+    }
+
+    /**
+     * 【修正】追加したメソッド。フォームの current_password が、利用者の現在の
+     * パスワードと一致するかを確かめる（CWE-620 対策）。
+     * 空欄のときや、パスワードが設定されていないアカウントのときは false を返す。
+     * 照合は EPersonService.checkPassword（保存済みのソルト付きハッシュと比べる）に任せる。
+     *
+     * RegisterServlet（新規登録・パスワード再設定）はこのクラスを継承しているが、
+     * doDSPost を上書きしており、このメソッドも confirmAndSetPassword の動作も
+     * 変えていないので、メールのトークンで本人確認する登録・再設定の流れには影響しない。
+     *
+     * @param context
+     *            DSpace context
+     * @param eperson
+     *            the e-person changing the password
+     * @param request
+     *            the request containing current_password
+     *
+     * @return true if the current password is correct
+     */
+    protected boolean checkCurrentPassword(Context context, EPerson eperson,
+            HttpServletRequest request)
+    {
+        String currentPassword = request.getParameter("current_password");
+
+        if (StringUtils.isEmpty(currentPassword))
+        {
+            return false;
+        }
+
+        return personService.checkPassword(context, eperson, currentPassword);
+    }
+
+    /**
+     * Update a user's profile information with the information in the given
+     * request. This assumes that authentication has occurred. This method
+     * doesn't write the changes to the database (i.e. doesn't call update.)
+     * 
+     * @param eperson
+     *            the e-person
+     * @param request
+     *            the request to get values from
+     * 
+     * @return true if the user supplied all the required information, false if
+     *         they left something out.
+     */
+    public boolean updateUserProfile(Context context, EPerson eperson,
+            HttpServletRequest request) throws SQLException
+    {
+        // Get the parameters from the form
+        String lastName = request.getParameter("last_name");
+        String firstName = request.getParameter("first_name");
+        String phone = request.getParameter("phone");
+        String language = request.getParameter("language");
+
+        // Update the eperson
+        eperson.setFirstName(context, firstName);
+        eperson.setLastName(context, lastName);
+        personService.setMetadataSingleValue(context, eperson, "eperson" , "phone", null, null, phone);
+        eperson.setLanguage(context, language);
+
+        // Check all required fields are there
+        return (!StringUtils.isEmpty(lastName) && !StringUtils.isEmpty(firstName));
+    }
+
+    /**
+     * Set an eperson's password, if the passwords they typed match and are
+     * acceptible. If all goes well and the password is set, null is returned.
+     * Otherwise the problem is returned as a String.
+     * 
+     * @param eperson
+     *            the eperson to set the new password for
+     * @param request
+     *            the request containing the new password
+     * 
+     * @return true if everything went OK, or false
+     */
+    public  boolean confirmAndSetPassword(EPerson eperson,
+            HttpServletRequest request)
+    {
+        // Get the passwords
+        String password = request.getParameter("password");
+        String passwordConfirm = request.getParameter("password_confirm");
+
+        // Check it's there and long enough
+        if ((password == null) || (password.length() < 6))
+        {
+            return false;
+        }
+
+        // Check the two passwords entered match
+        if (!password.equals(passwordConfirm))
+        {
+            return false;
+        }
+
+        // Everything OK so far, change the password
+        personService.setPassword(eperson, password);
+
+        return true;
+    }
+}
+```
+
+### 修正したコード: edit-profile.jsp
+
+```jsp
+<%--
+
+    The contents of this file are subject to the license and copyright
+    detailed in the LICENSE and NOTICE files at the root of the source
+    tree and available online at
+
+    http://www.dspace.org/license/
+
+--%>
+<%--
+  - Profile editing page
+  -
+  - Attributes to pass in:
+  -
+  -   eperson          - the EPerson who's editing their profile
+  -   missing.fields   - if a Boolean true, the user hasn't entered enough
+  -                      information on the form during a previous attempt
+  -   password.problem - if a Boolean true, there's a problem with password
+  -   password.current.problem - 【修正】if a Boolean true, the current password
+  -                      entered was wrong (or empty)
+  --%>
+
+<%@ page contentType="text/html;charset=UTF-8" %>
+
+<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt"
+    prefix="fmt" %>
+    
+
+<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
+
+<%@ page import="javax.servlet.jsp.jstl.fmt.LocaleSupport" %>
+
+<%@ page import="org.dspace.eperson.EPerson, org.dspace.core.ConfigurationManager" %>
+<%@ page import="org.dspace.core.Utils" %>
+<%-- 【修正】CSRF トークンを埋め込むために使う --%>
+<%@ page import="org.dspace.app.webui.util.CSRFTokenUtil" %>
+
+<%
+    EPerson eperson = (EPerson) request.getAttribute("eperson");
+
+    Boolean attr = (Boolean) request.getAttribute("missing.fields");
+    boolean missingFields = (attr != null && attr.booleanValue());
+
+    attr = (Boolean) request.getAttribute("password.problem");
+    boolean passwordProblem = (attr != null && attr.booleanValue());
+
+    // 【修正】現在のパスワードが違っていた（または空欄だった）か
+    attr = (Boolean) request.getAttribute("password.current.problem");
+    boolean currentPasswordProblem = (attr != null && attr.booleanValue());
+
+    boolean ldap_enabled = ConfigurationManager.getBooleanProperty("authentication-ldap", "enable");
+    boolean ldap_eperson = (ldap_enabled && (eperson.getNetid() != null) && (eperson.getNetid().equals("") == false));
+%>
+
+<dspace:layout style="submission" titlekey="jsp.register.edit-profile.title" nocache="true">
+
+    <%-- <h1>Edit Your Profile</h1> --%>
+	<h1><fmt:message key="jsp.register.edit-profile.title"/>
+        <dspace:popup page='<%= LocaleSupport.getLocalizedMessage(pageContext, "help.index") + "#editprofile"%>'><fmt:message key="jsp.morehelp"/></dspace:popup>
+	</h1>
+    
+<%
+    if (missingFields)
+    {
+%>
+    <%-- <p><strong>Please fill out all of the required fields.</strong></p> --%>
+	<p class="alert alert-info"><fmt:message key="jsp.register.edit-profile.info1"/></p>
+<%
+    }
+
+    if (passwordProblem)
+    {
+%>
+    <%-- <p><strong>The passwords you enter below must match, and need to be at
+    least 6 characters long.</strong></p> --%>
+	<p class="alert alert-warning"><fmt:message key="jsp.register.edit-profile.info2"/></p>
+<%
+    }
+
+    // 【修正】現在のパスワードの確認に失敗したときのメッセージ
+    //   （多言語化する場合は Messages.properties にキーを追加して fmt:message に置き換える）
+    if (currentPasswordProblem)
+    {
+%>
+	<p class="alert alert-warning">To change your password, please enter your current password correctly.</p>
+<%
+    }
+%>
+
+	<div class="alert alert-info"><fmt:message key="jsp.register.edit-profile.info3"/></div>
+    
+    <form class="form-horizontal" action="<%= request.getContextPath() %>/profile" method="post">
+
+        <%-- 【修正】CSRF 対策のトークン（セッションごとの乱数）を hidden で送る。
+             EditProfileServlet.doDSPost がこの値をセッションのトークンと照合する。 --%>
+        <%= CSRFTokenUtil.getHiddenField(request) %>
+
+        <dspace:include page="/register/profile-form.jsp" />
+
+<%
+    // Only show password update section if the user doesn't use
+    // certificates
+    if ((eperson.getRequireCertificate() == false) && (ldap_eperson == false))
+    {
+%>
+        <%-- <p><strong>Optionally</strong>, you can choose a new password and enter it into the box below, and confirm it by typing it
+        again into the second box for verification.  It should be at least six characters long.</p> --%>
+		<p class="alert"><fmt:message key="jsp.register.edit-profile.info5"/></p>
+        <%-- 【修正】パスワードを変更するときは、現在のパスワードも入力させる（CWE-620 対策）。
+             （多言語化する場合は Messages.properties にキーを追加して fmt:message に置き換える） --%>
+        <div class="form-group">
+            <label class="col-md-offset-3 col-md-2 control-label" for="tcurrent_password">Current Password:</label>
+            <div class="col-md-3">
+                <input class="form-control" type="password" name="current_password" id="tcurrent_password" autocomplete="current-password" />
+            </div>
+        </div>
+        <div class="form-group">
+            <label class="col-md-offset-3 col-md-2 control-label" for="tpassword"><fmt:message key="jsp.register.edit-profile.pswd.field"/></label>
+            <div class="col-md-3">
+                <input class="form-control" type="password" name="password" id="tpassword" />
+            </div>
+        </div>
+        <div class="form-group">
+            <label class="col-md-offset-3 col-md-2 control-label" for="tpassword_confirm"><fmt:message key="jsp.register.edit-profile.confirm.field"/></label>
+            <div class="col-md-3">
+                <input class="form-control" type="password" name="password_confirm" id="tpassword_confirm" />
+            </div>
+        </div>
+<%
+    }
+%>
+        <div class="col-md-offset-5">
+            <%-- <p align="center"><input type="submit" name="submit" value="Update Profile"></p> --%>
+            <input class="btn btn-success col-md-4" type="submit" name="submit" value="<fmt:message key="jsp.register.edit-profile.update.button"/>" />
+        </div>
+    </form>
+</dspace:layout>
+```
+
+### 修正したコード: eperson-confirm-delete.jsp
+
+```jsp
+<%--
+
+    The contents of this file are subject to the license and copyright
+    detailed in the LICENSE and NOTICE files at the root of the source
+    tree and available online at
+
+    http://www.dspace.org/license/
+
+--%>
+<%--
+  - Confirm deletion of an e-person
+  -
+  - Attributes:
+  -    eperson   - eperson we may delete
+  --%>
+
+<%@ page contentType="text/html;charset=UTF-8" %>
+
+<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt"
+    prefix="fmt" %>
+
+<%@ page import="org.dspace.eperson.EPerson" %>
+<%@ page import="org.dspace.core.Utils" %>
+<%-- 【修正】CSRF トークンを埋め込むために使う --%>
+<%@ page import="org.dspace.app.webui.util.CSRFTokenUtil" %>
+
+<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
+
+<%
+    EPerson eperson = (EPerson) request.getAttribute("eperson");
+%>
+<dspace:layout style="submission" titlekey="jsp.dspace-admin.eperson-confirm-delete.title"
+               navbar="admin"
+               locbar="link"
+               parenttitlekey="jsp.administer"
+               parentlink="/dspace-admin">
+
+    <%-- <h1>Delete e-person: <%= Utils.addEntities(eperson.getFullName()) %> (<%= eperson.getEmail() %>)</h1> --%>
+    <h1><fmt:message key="jsp.dspace-admin.eperson-confirm-delete.heading">
+        <fmt:param><%= Utils.addEntities(eperson.getFullName()) %></fmt:param>
+        <fmt:param><%= Utils.addEntities(eperson.getEmail()) %></fmt:param>
+    </fmt:message></h1>
+    
+    <%-- <p>Are you sure this e-person should be deleted?</p> --%>
+    <div class="row col-md-offset-4">
+    	<span class="col-md-6"><fmt:message key="jsp.dspace-admin.eperson-confirm-delete.confirm"/></span>
+    </div>
+    
+    <form method="post" action="">
+        <%-- 【修正】CSRF 対策のトークンを hidden で送る（EPersonAdminServlet.doDSPost が照合する） --%>
+        <%= CSRFTokenUtil.getHiddenField(request) %>
+        <input type="hidden" name="eperson_id" value="<%= eperson.getID() %>"/>
+		<div class="btn-group col-md-offset-5">
+			<%-- <input type="submit" name="submit_confirm_delete" value="Delete"> --%>
+        	<input type="submit" class="btn btn-danger col-md-6" name="submit_confirm_delete" value="<fmt:message key="jsp.dspace-admin.general.delete"/>" />
+        	<%-- <input type="submit" name="submit_cancel" value="Cancel"> --%>
+        	<input type="submit" class="btn btn-default col-md-6" name="submit_cancel" value="<fmt:message key="jsp.dspace-admin.general.cancel"/>" />
+        </div>
+    </form>
+    
+</dspace:layout>
+```
+
+### 修正したコード: eperson-edit.jsp
+
+```jsp
+<%--
+
+    The contents of this file are subject to the license and copyright
+    detailed in the LICENSE and NOTICE files at the root of the source
+    tree and available online at
+
+    http://www.dspace.org/license/
+
+--%>
+
+<%--
+  - eperson editor - for new or existing epeople
+  -
+  - Attributes:
+  -   eperson - eperson to be edited
+  -   email_exists - if non-null, user has attempted to enter a duplicate email
+  -                  address, so an error should be displayed
+  -
+  - Returns:
+  -   submit_save   - admin wants to save edits
+  -   submit_delete - admin wants to delete edits
+  -   submit_cancel - admin wants to cancel
+  -
+  -   eperson_id
+  -   email
+  -   firstname
+  -   lastname
+  -   phone
+  -   language
+  -   can_log_in          - (boolean)
+  -   require_certificate - (boolean)
+  -   csrf_token          - 【修正】CSRF 対策のトークン
+  --%>
+
+<%@ page contentType="text/html;charset=UTF-8" %>
+
+<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt"
+    prefix="fmt" %>
+
+
+<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
+
+<%@ page import="java.util.Locale"%>
+
+<%@ page import="javax.servlet.jsp.jstl.fmt.LocaleSupport" %>
+
+<%@ page import="org.dspace.core.I18nUtil" %>
+<%@ page import="org.dspace.eperson.EPerson, org.dspace.core.ConfigurationManager" %>
+<%@ page import="org.dspace.eperson.Group"   %>
+<%@ page import="org.dspace.core.Utils" %>
+<%@ page import="java.util.List" %>
+<%@ page import="org.dspace.eperson.service.EPersonService" %>
+<%@ page import="org.dspace.eperson.factory.EPersonServiceFactory" %>
+<%-- 【修正】CSRF トークンを埋め込むために使う --%>
+<%@ page import="org.dspace.app.webui.util.CSRFTokenUtil" %>
+
+<%
+    EPerson eperson = (EPerson) request.getAttribute("eperson");
+
+	List<Group> groupMemberships = null;
+	if(request.getAttribute("group.memberships") != null)
+	{
+		groupMemberships = (List<Group>) request.getAttribute("group.memberships");
+	}
+
+    EPersonService ePersonService = EPersonServiceFactory.getInstance().getEPersonService();
+    String email     = eperson.getEmail();
+    String firstName = eperson.getFirstName();
+    String lastName  = eperson.getLastName();
+    String phone     = ePersonService.getMetadata(eperson, "phone");
+    String netid = eperson.getNetid();
+    String language     = ePersonService.getMetadata(eperson, "language");
+    boolean emailExists = (request.getAttribute("email_exists") != null);
+
+    boolean ldap_enabled = ConfigurationManager.getBooleanProperty("authentication-ldap", "enable");
+%>
+
+<dspace:layout style="submission" titlekey="jsp.dspace-admin.eperson-edit.title"
+               navbar="admin"
+               locbar="link"
+               parenttitlekey="jsp.administer"
+               parentlink="/dspace-admin"
+               nocache="true">
+
+
+
+        <%-- <h1>Edit EPerson <%= eperson.getEmail() %>:</h1> --%>
+        <h1><fmt:message key="jsp.dspace-admin.eperson-edit.heading">
+            <fmt:param><%= Utils.addEntities(eperson.getEmail()) %></fmt:param>
+        </fmt:message>
+        <dspace:popup page="<%= LocaleSupport.getLocalizedMessage(pageContext, \"help.site-admin\") + \"#epeople\"%>"><fmt:message key="jsp.help"/></dspace:popup>
+        </h1>
+  
+
+<% if (emailExists)
+	{ %><p class="alert alert-warning">
+	     <fmt:message key="jsp.dspace-admin.eperson-edit.emailexists"/>
+	   </p>
+<%  } %>
+
+    <form method="post" action="">
+
+        <%-- 【修正】CSRF 対策のトークンを hidden で送る（EPersonAdminServlet.doDSPost が照合する。
+             保存・パスワード再設定・削除のどのボタンで送っても付く） --%>
+        <%= CSRFTokenUtil.getHiddenField(request) %>
+
+		<div class="row">
+            <%-- <td>Email:</td> --%>         
+            <label class="col-md-2" for="temail"><fmt:message key="jsp.dspace-admin.eperson-edit.email"/></label>
+            <div class="col-md-6">
+            	<input type="hidden" name="eperson_id" value="<%=eperson.getID()%>"/>
+            	<input class="form-control" name="email" id="temail" size="24" value="<%=email == null ? "" : Utils.addEntities(email) %>"/>
+            </div>
+        </div>
+
+        <div class="row">
+            <%-- <td>Last Name:</td> --%>
+            <label class="col-md-2" for="tlastname"><fmt:message key="jsp.dspace-admin.eperson.general.lastname"/></label>
+            <div class="col-md-6">
+				<input class="form-control" name="lastname" id="tlastname" size="24" value="<%=lastName == null ? "" : Utils.addEntities(lastName) %>"/>
+			</div>
+       </div>     
+
+        <div class="row">           
+            <%-- <td>First Name:</td> --%>
+            <label class="col-md-2" for="tfirstname"><fmt:message key="jsp.dspace-admin.eperson.general.firstname"/></label>
+            <div class="col-md-6">
+                <input class="form-control" name="firstname" id="tfirstname" size="24" value="<%=firstName == null ? "" : Utils.addEntities(firstName) %>"/>
+            </div>
+         </div>
+
+        <% if (ldap_enabled) { %>
+		<div class="row">
+            <label class="col-md-2">LDAP NetID:</label>
+            <div class="col-md-6">
+                <input class="form-control" name="netid" size="24" value="<%=netid == null ? "" : Utils.addEntities(netid) %>" />
+            </div>
+        </div>
+        <% } %>
+
+        <div class="row">
+            <%-- <td>Phone:</td> --%>
+            <label class="col-md-2" for="tphone"><fmt:message key="jsp.dspace-admin.eperson-edit.phone"/></label>
+            <div class="col-md-6">
+				<input class="form-control" name="phone" id="tphone" size="24" value="<%=phone == null ? "" : Utils.addEntities(phone) %>"/>
+			</div>  
+  		</div>
+  		
+  		<div class="row">          
+            <label class="col-md-2" for="tlanguage"><fmt:message key="jsp.register.profile-form.language.field"/></label>
+            <div class="col-md-6">            
+       		<select class="form-control" name="language" id="tlanguage">
+<%
+		Locale[] supportedLocales = I18nUtil.getSupportedLocales();
+
+        for (int i = supportedLocales.length-1; i >= 0; i--)
+        {
+        	String lang = supportedLocales[i].toString();
+        	String selected = "";
+        	
+        	if (language == null || language.equals(""))
+        	{ if(lang.equals(I18nUtil.getSupportedLocale(request.getLocale()).getLanguage()))
+        		{
+        			selected = "selected=\"selected\"";
+        		}
+        	}
+        	else if (lang.equals(language))
+        	{ selected = "selected=\"selected\"";}
+%>
+          	 <option <%= selected %>
+                value="<%= lang %>"><%= supportedLocales[i].getDisplayName(I18nUtil.getSupportedLocale(request.getLocale())) %></option>
+<%
+        }
+%>
+        	</select>
+        	</div>
+   		</div>
+   		<div class="row">
+   		<%-- <td>Can Log In:</td> --%>
+            <label class="col-md-2" for="tcan_log_in"><fmt:message key="jsp.dspace-admin.eperson-edit.can"/></label>
+            <div class="col-md-6">
+			<input class="form-control"  type="checkbox" name="can_log_in" id="tcan_log_in" value="true"<%= eperson.canLogIn() ? " checked=\"checked\"" : "" %> />
+			</div>
+        </div>
+        <div class="row">
+        <%-- <td>Require Certificate:</td> --%>
+            <label class="col-md-2" for="trequire_certificate"><fmt:message key="jsp.dspace-admin.eperson-edit.require"/></label>
+            <div class="col-md-6">
+			<input class="form-control"  type="checkbox" name="require_certificate" id="trequire_certificate" value="true"<%= eperson.getRequireCertificate() ? " checked=\"checked\"" : "" %> />
+			</div>
+		</div>
+		<br/>
+    	<div class="col-md-4 btn-group">
+                    <%-- <input type="submit" name="submit_save" value="Save Edits"> --%>
+                    <input class="btn btn-default" type="submit" name="submit_save" value="<fmt:message key="jsp.dspace-admin.general.save"/>" />
+                    <input class="btn btn-default" type="submit" name="submit_resetpassword" value="<fmt:message key="jsp.dspace-admin.eperson-main.ResetPassword.submit"/>"/>
+                    <%-- <input type="submit" name="submit_delete" value="Delete EPerson..."> --%>
+                    <input class="btn btn-danger" type="submit" name="submit_delete" value="<fmt:message key="jsp.dspace-admin.general.delete"/>" />
+         </div>
+	
+    </form>
+
+<%
+  if((groupMemberships != null) && (groupMemberships.size()>0))
+  {
+%>
+	<br/>
+	<br/>
+	
+	<h3><fmt:message key="jsp.dspace-admin.eperson-edit.groups"/></h3>
+	
+	<div class="row">    
+    <ul>
+	<%  for(int i=0; i<groupMemberships.size(); i++)
+     	{
+        String myLink = groupMemberships.get(i).getName();
+        String args   = "submit_edit&amp;group_id="+ groupMemberships.get(i).getID();
+        
+        myLink = "<a href=\""
+        +request.getContextPath()
+        +"/tools/group-edit?"+args+"\">" + myLink + "</a>";
+	%>
+    	<li><%=myLink%></li>
+	<%  } %>
+    </ul>
+    </div>
+<% } %>  
+
+</dspace:layout>
+```
+
+### 修正したコード: eperson-main.jsp
+
+```jsp
+<%--
+
+    The contents of this file are subject to the license and copyright
+    detailed in the LICENSE and NOTICE files at the root of the source
+    tree and available online at
+
+    http://www.dspace.org/license/
+
+--%>
+
+<%--
+  - main page for eperson admin
+  -
+  - Attributes:
+  -   no_eperson_selected - if a user tries to edit or delete an EPerson without
+  -                         first selecting one
+  -   reset_password - if a user tries to reset password of an EPerson and the email with token is
+  -                    send successfull 
+  -
+  - Returns:
+  -   submit_add    - admin wants to add an eperson
+  -   submit_browse - admin wants to browse epeople
+  -
+  --%>
+
+<%@ page contentType="text/html;charset=UTF-8" %>
+
+<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt"
+    prefix="fmt" %>
+
+<%@ page import="javax.servlet.jsp.jstl.fmt.LocaleSupport" %>
+<%@ page import="org.dspace.core.ConfigurationManager" %>
+<%-- 【修正】CSRF トークンを埋め込むために使う --%>
+<%@ page import="org.dspace.app.webui.util.CSRFTokenUtil" %>
+	
+<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
+
+<%
+   boolean noEPersonSelected = (request.getAttribute("no_eperson_selected") != null);
+   boolean resetPassword = (request.getAttribute("reset_password") != null);
+   boolean loginAs = ConfigurationManager.getBooleanProperty("webui.user.assumelogin", false);
+%>
+
+<dspace:layout style="submission" titlekey="jsp.dspace-admin.eperson-main.title"
+               navbar="admin"
+               locbar="link"
+               parenttitlekey="jsp.administer"
+               parentlink="/dspace-admin">
+
+    <%-- <h1>Administer EPeople</h1> --%>
+    <h1><fmt:message key="jsp.dspace-admin.eperson-main.heading"/>
+    <dspace:popup page="<%= LocaleSupport.getLocalizedMessage(pageContext, \"help.site-admin\") + \"epeople\"%>"><fmt:message key="jsp.help"/></dspace:popup>
+    </h1>
+  
+    <%-- <h3>Choose an action:</h3> --%>
+    <h3><fmt:message key="jsp.dspace-admin.eperson-main.choose"/></h3>
+  
+  
+  
+
+<% if (noEPersonSelected)
+	{ %><p class="alert alert-warning">
+	     <fmt:message key="jsp.dspace-admin.eperson-main.noepersonselected"/>
+	   </p>
+<%  } %>
+<% if (resetPassword)
+	{ %><p class="alert alert-success">
+	     <fmt:message key="jsp.dspace-admin.eperson-main.ResetPassword.success_notice"/>
+	   </p>
+<%  } %>    
+    <form name="epersongroup" method="post" action="">    
+            <%-- 【修正】CSRF 対策のトークンを hidden で送る（EPersonAdminServlet.doDSPost が照合する。
+                 追加・Login As・編集・削除のどのボタンで送っても付く） --%>
+            <%= CSRFTokenUtil.getHiddenField(request) %>
+			<div class="row">
+            <%-- <input type="submit" name="submit_add" value="Add EPerson..."> --%>
+            	<input class="btn btn-success col-md-2 col-md-offset-5" type="submit" name="submit_add" value="<fmt:message key="jsp.dspace-admin.eperson-main.add"/>" />
+			</div>
+			<br/>
+
+	        <fmt:message key="jsp.dspace-admin.eperson-main.or"/>
+			
+            <div class="row">
+	            <div class="col-md-6">
+	            <dspace:selecteperson multiple="false" />
+	            </div>
+            
+            <%-- then&nbsp;<input type="submit" name="submit_edit" value="Edit..." onclick="javascript:finishEPerson();"> --%>
+			<div class="col-md-2">
+						<fmt:message key="jsp.dspace-admin.eperson-main.then"/>
+			</div>
+			<div class="col-md-4">
+			<input type="submit" class="btn btn-default col-md-4" name="submit_edit" value="<fmt:message key="jsp.dspace-admin.general.edit"/>" onclick="javascript:finishEPerson();"/>
+						
+            <% if(loginAs) { %>&nbsp;<input type="submit" class="btn btn-default col-md-4" name="submit_login_as" value="<fmt:message key="jsp.dspace-admin.eperson-main.LoginAs.submit"/>" onclick="javascript:finishEPerson();"/> <% } %>
+            
+            <%-- <input type="submit" name="submit_delete" value="Delete..." onclick="javascript:finishEPerson();"> --%>
+            <input type="submit" class="btn btn-danger col-md-4" name="submit_delete" value="<fmt:message key="jsp.dspace-admin.general.delete-w-confirm"/>" onclick="javascript:finishEPerson();"/>
+            
+            </div>
+            </div>
+    </form>
+ 
+</dspace:layout>
+```
+
+---
