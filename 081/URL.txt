@@ -1,0 +1,3 @@
+https://github.com/axios/axios/blob/047501f7083665e0924f2680846fd8721e6de50d/lib/adapters/http.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10742.json
