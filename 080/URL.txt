@@ -1,0 +1,5 @@
+https://github.com/parse-community/parse-server/blob/54ba9a0f00eaeb7d8c0938dd555f913d58a5fdcd/src/Controllers/SchemaController.js
+
+https://github.com/parse-community/parse-server/blob/54ba9a0f00eaeb7d8c0938dd555f913d58a5fdcd/src/rest.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-1020012.json
