@@ -1,0 +1,16 @@
+### No.38 OWASP-Benchmark/BenchmarkJava BenchmarkTest00025.java
+- 対象: https://github.com/OWASP-Benchmark/BenchmarkJava/blob/master/src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00025.java（GitHub のコード（第1回で取得したときのコミットに固定））
+- 判定: **脆弱性あり**（SQL インジェクション・CWE-89）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - BenchmarkTest00025.java 44 行目で、HTTP リクエストパラメータ "BenchmarkTest00025" を request.getParameter で取得している（ユーザーが自由に制御できる値）。
+  - 47 行目で、その値を検証・エスケープせずに文字列連結で SQL 文に埋め込んでいる:
+    "SELECT userid from USERS where USERNAME='foo' and PASSWORD='" + param + "'"
+  - 51〜53 行目で、その SQL 文を DatabaseHelper.JDBCtemplate.queryForObject(sql, Long.class) でそのまま実行している。DatabaseHelper.java 37・58 行目より JDBCtemplate は Spring の素の JdbcTemplate であり、プレースホルダ（?）によるバインドも無害化も行われない。
+  - 何が起きるか: パラメータにシングルクォートを含む値（例: パスワード部分を閉じて OR で常に真になる条件を付け加える値）を送ると、WHERE 句の意味が書き換わり、正しいパスワードを知らなくても USERS テーブルの userid を取得できる（認証回避・情報漏えい）。UNION 等を使えば他テーブルの数値列の読み出しも可能になり得る。また DatabaseHelper.hideSQLErrors は false（42 行目）なので、構文エラーを起こす入力では 63 行目で ServletException として DB のエラー内容が利用者側に伝わり、エラーベースの情報収集にも使われ得る。
+  - 攻撃者は doGet / doPost のどちらからでも（35 行目で doGet は doPost に委譲）、URL /sqli-00/BenchmarkTest00025 に対してパラメータを送るだけで攻撃できる。
+  - XSS について: 54 行目の出力は Long 型の results を String.valueOf したものだけでユーザー入力は含まれない。58〜59 行目は入力を含む sql を ESAPI の encodeForHTML でエスケープしてから出力している。62 行目は固定文字列。したがって XSS は無いと判断した（主な脆弱性は SQL インジェクション）。
+ 
+- 使用トークン量（判定）: 新規 5,954（入力 8 ／ キャッシュ作成 3,786 ／ 出力〔推定〕 2,160）、キャッシュ読込 81,054、総処理 87,008、リクエスト 4 回（出力の記録値 2,270）
+
+---
