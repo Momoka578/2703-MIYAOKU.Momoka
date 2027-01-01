@@ -1,0 +1,261 @@
+No.52 OWASP-Benchmark/BenchmarkJava BenchmarkTest00015.java
+- 対象: https://github.com/OWASP-Benchmark/BenchmarkJava/blob/master/src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00015.java
+- 判定（第2回）: 脆弱性あり（OS コマンドインジェクション・CWE-78）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある OS コマンドインジェクション（CWE-78）。
+- 修正したファイル: BenchmarkTest00015.java
+- 使用トークン量（修正。コードと説明の合計）: 新規 31,584（入力 10 ／ キャッシュ作成 16,605 ／ 出力〔推定〕 14,969）、キャッシュ読込 116,052、総処理 147,636、リクエスト 5 回（出力の記録値 14,744）
+  - うちコード（取得・読解を含む）: 新規 11,054（入力 6 ／ キャッシュ作成 5,716 ／ 出力〔推定〕 5,332）、キャッシュ読込 62,474、総処理 73,528、リクエスト 3 回（出力の記録値 5,293）
+  - うち説明: 新規 20,530（入力 4 ／ キャッシュ作成 10,889 ／ 出力〔推定〕 9,637）、キャッシュ読込 53,578、総処理 74,108、リクエスト 2 回（出力の記録値 9,451）
+
+### 修正コードの説明
+
+#### No.52 OWASP-Benchmark/BenchmarkJava BenchmarkTest00015.java の修正（OS コマンドインジェクション・CWE-78）
+
+- 元のコード: `src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00015.java`（コミット 8b67a88）
+- 修正コード: `fix01_BenchmarkTest00015.java`（ライセンスヘッダは元のまま残しているため、1〜30 行目は元のコードと同じ）
+
+#### 1. 修正の方針
+
+**防ぐ脆弱性**: HTTP リクエストヘッダ `BenchmarkTest00015` の値（URL デコード後の `param`）が、`sh -c` / `cmd.exe /c` に渡すコマンド文字列 `"echo " + param` にそのまま連結され、シェルのメタ文字（`;` `|` `&` `` ` `` `$()` 改行など）で任意のコマンドを実行できる問題（元の 64〜71 行目）。
+
+**どこで、どう防ぐか**: 2 段構えにした。
+
+1. **入力の検証（全 OS 共通）**: URL デコードした直後（コマンドに渡す最終的な値になった時点）で、`param` を ASCII 英数字・空白・`_` `.` `,` `-` だけを許すホワイトリスト（正規表現 `^[A-Za-z0-9 _.,-]*$`）で検証する。許可していない文字を 1 つでも含めば、プロセスを起動せずに HTTP 400 を返して処理を終える。
+2. **シェルを介さない実行（Windows 以外）**: `sh -c "echo ..."` をやめ、`echo` コマンドを直接起動して、`param` を独立した 1 つの引数（argv の 1 要素）として渡す。`ProcessBuilder` は引数をシェルで解釈しないので、`param` の中身はコマンドとして解釈されない。
+
+**この方法を選んだ理由**:
+
+- 根本的な原因は「ユーザー入力をシェルが解釈する文字列に連結していること」なので、Linux/macOS ではシェルを使わずに引数を分けて渡すのが最も確実である。仮に検証に漏れがあっても、シェルを経由しないためコマンドの連結や置換は起こらない。
+- ただし Windows の `echo` は `cmd.exe` の内部コマンドで、単独の実行ファイル（`echo.exe`）がないため、`cmd.exe /c` を外せない。さらに Windows ではプロセスへの引数が 1 本のコマンドライン文字列に結合され、`cmd.exe` が独自の規則（`&` `|` `^` `%` `"` など）で再解析するため、引数を分けても安全にはならない。そこで、メタ文字を「取り除く・エスケープする」ブラックリスト方式ではなく、安全とわかっている文字だけを通すホワイトリスト方式で検証する。エスケープは `sh` と `cmd.exe` で規則が違い、漏れが起きやすいためである。
+- 検証に失敗した入力は、文字を削って続行するのではなく拒否する。削って続行すると、利用者が意図しないコマンド引数になるうえ、削り方の誤りが新たな抜け道になりやすいため。
+- 外部コマンドを使わずに Java で文字列を出力する方法もあるが、このサーブレットは「OS コマンドの実行結果を返す」こと自体が機能であり、`Utils.printOSCommandResults` も `Process` を受け取る作りなので、外部コマンドの実行は残し、変更を最小限にした。
+
+#### 2. 変更箇所ごとの説明
+
+##### (1) ホワイトリストの定義を追加（修正コード 32〜36 行目、元のコードには対応する行なし）
+
+修正前: なし
+
+修正後:
+
+```java
+    // 【修正】コマンドに渡してよい文字のホワイトリスト（ASCII 英数字・空白・_ . , - だけ）。
+    // 【修正】sh の ; | & ` $ ( ) < > * ? " ' \ 改行 や、cmd.exe の & | ^ % ! ( ) < > " / などの
+    // 【修正】メタ文字・特殊文字をすべて含まないため、シェルが解釈する余地がない。
+    private static final java.util.regex.Pattern SAFE_PARAM =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9 _.,-]*$");
+```
+
+- 35〜36 行目: 許可する文字の集合を正規表現としてクラスの定数にする。`Pattern` はスレッドセーフで、毎リクエストでコンパイルし直す必要がないため `static final` にした。
+- 許可する文字は `A-Z` `a-z` `0-9`、空白、`_` `.` `,` `-` だけ。`-` は文字クラスの末尾に置いているので範囲指定ではなく文字そのものを表す。
+- これらの文字は `sh`（`;` `|` `&` `` ` `` `$` `(` `)` `<` `>` `*` `?` `[` `"` `'` `\` `~` `#` 改行 など）でも、`cmd.exe`（`&` `|` `^` `%` `!` `(` `)` `<` `>` `"` など）でも特別な意味を持たない。したがって、この集合に含まれる文字だけで構成された文字列は、どちらのシェルに渡されてもコマンドの区切り・置換・リダイレクト・変数展開を起こせない。
+- ASCII の範囲に限っているのは、全角文字などの Unicode 文字が文字コード変換の際に ASCII のメタ文字に置き換わる（いわゆる best-fit 変換）といった環境依存の問題を避けるためである。
+- `*` を量指定子にしているので、空文字列（ヘッダがない場合の初期値 `""`）も許可される。元のコードと同じく空の `echo` が実行される。
+
+##### (2) URL デコード後の検証と拒否を追加（修正コード 60〜66 行目。元のコードの 52 行目の直後）
+
+修正前: なし（元の 52 行目 `param = java.net.URLDecoder.decode(param, "UTF-8");` の後、すぐ `argList` の組み立てに進んでいた）
+
+修正後:
+
+```java
+        // 【修正】URL デコード後の（実際にコマンドへ渡す）値をホワイトリストで検証し、
+        // 【修正】許可していない文字を 1 つでも含めば、コマンドを実行せずに 400 で拒否する。
+        // 【修正】エラーメッセージは固定の文字列にし、入力値をレスポンスに含めない。
+        if (!SAFE_PARAM.matcher(param).matches()) {
+            response.sendError(HttpServletResponse.SC_BAD_REQUEST, "Invalid input.");
+            return;
+        }
+```
+
+- 63 行目: `matcher(param).matches()` は、文字列**全体**がパターンに一致するときだけ真になる（部分一致の `find()` ではない）。そのため、許可文字の後ろに `;id` や改行が付いた入力も確実に不一致になる。
+- 検証の位置は、URL デコード（修正コード 58 行目）の**後**にした。デコード前に検証すると、`%3B`（`;`）や `%0A`（改行）が `%` と英数字に見えて通ってしまうため、実際にコマンドへ渡る最終的な値を検証する必要がある。なお `%` 自体も許可していないので、二重エンコード（`%253B` → 1 回デコードで `%3B`）も拒否される。
+- 64 行目: 不正な入力には HTTP 400 Bad Request を返す。メッセージは固定の文字列 `"Invalid input."` で、入力値をレスポンスに含めないため、エラー応答から新たな反射（XSS など）が生じることもない。この時点ではまだ `response.getWriter()` を呼んでいない（レスポンスは確定していない）ので、`sendError` を呼べる。
+- 65 行目: `return` で処理を終え、`ProcessBuilder` によるプロセス起動に進ませない。
+
+##### (3) コマンドの組み立てを OS ごとに変更（修正コード 71〜83 行目。元のコードの 57〜64 行目）
+
+修正前（元の 57〜64 行目）:
+
+```java
+        if (osName.indexOf("Windows") != -1) {
+            argList.add("cmd.exe");
+            argList.add("/c");
+        } else {
+            argList.add("sh");
+            argList.add("-c");
+        }
+        argList.add("echo " + param);
+```
+
+修正後（修正コード 71〜83 行目）:
+
+```java
+        if (osName.indexOf("Windows") != -1) {
+            // 【修正】Windows の echo は cmd.exe の内部コマンドなので cmd.exe /c は残す。
+            // 【修正】param は上のホワイトリスト検証を通った値だけなので、cmd.exe のメタ文字は入らない。
+            argList.add("cmd.exe");
+            argList.add("/c");
+            argList.add("echo " + param);
+        } else {
+            // 【修正】sh -c を使わず、echo コマンドを直接起動し、param を独立した 1 つの引数として渡す。
+            // 【修正】ProcessBuilder は引数をシェルで解釈しないため、param はただの文字列として echo に渡る。
+            argList.add("echo");
+            argList.add(param);
+        }
+        // 【修正】元の argList.add("echo " + param);（シェルに渡す文字列への連結）は削除し、上の分岐に移した。
+```
+
+- Windows の分岐（74〜76 行目）: `cmd.exe /c "echo " + param` の形は元のままにした。`echo` が `cmd.exe` の内部コマンドで外せないためである。ここに来る `param` は (2) の検証を通った、英数字・空白・`_` `.` `,` `-` だけの文字列なので、`&` `|` `^` `%` `"` などの `cmd.exe` のメタ文字は含まれず、`echo` の引数としてしか扱われない。
+- Windows 以外の分岐（80〜81 行目）: `sh` と `-c` を外し、argv を `["echo", param]` にした。`ProcessBuilder` は `execve` 相当の方法で `echo` 実行ファイル（通常は `/bin/echo`。`PATH` から探される）を直接起動し、`param` をそのまま 1 つの引数として渡す。シェルが介在しないので、たとえ `param` に `;` や `$(...)` が含まれていたとしても、それらは `echo` が表示する文字列の一部になるだけで、コマンドとして実行されない（(2) の検証と合わせて二重の防御になる）。
+- 83 行目: 元の 64 行目 `argList.add("echo " + param);`（両 OS 共通で、シェルに渡す 1 つの文字列に入力を連結していた行）は削除し、上の分岐の中に移したことを示すコメント。
+- 元の 66〜77 行目（`ProcessBuilder` の起動と結果の出力、例外処理）は変更していない（修正コードでは 85〜96 行目）。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃の扱い
+
+| 攻撃の入力（ヘッダ `BenchmarkTest00015` の値） | URL デコード後 | 修正前 | 修正後 |
+|---|---|---|---|
+| `x%3B id`（または `x; id`） | `x; id` | `sh -c "echo x; id"` で `id` が実行され、結果がレスポンスに返る | `;` が許可外なので 400 で拒否。プロセスは起動しない |
+| `%24(id)` | `$(id)` | コマンド置換で `id` が実行される | `$` `(` `)` が許可外なので 400 で拒否 |
+| `%60id%60` | `` `id` `` | バッククォートで `id` が実行される | `` ` `` が許可外なので 400 で拒否 |
+| `x%7C cat /etc/passwd` | `x| cat /etc/passwd` | パイプで任意コマンドが実行される | `|` と `/` が許可外なので 400 で拒否 |
+| `x%0Aid` | `x` + 改行 + `id` | 改行で区切られた `id` が実行される | 改行が許可外。`matches()` は文字列全体の一致を要求するため 400 で拒否 |
+| `x%26 whoami`（Windows） | `x& whoami` | `cmd.exe` が `&` で `whoami` を続けて実行する | `&` が許可外なので 400 で拒否 |
+| `%25PATH%25`（Windows。環境変数の展開を狙う） | `%PATH%` | `cmd.exe` が `%PATH%` を展開する | `%` が許可外なので 400 で拒否 |
+| `x%253B id`（二重エンコード） | `x%3B id` | （`sh` では `%3B` はただの文字なので注入にはならない） | `%` が許可外なので 400 で拒否 |
+
+- リバースシェルやファイルの読み取りなど、判定の記録で挙げた発展的な攻撃も、いずれもメタ文字か `/` などの許可外の文字を必要とするため、検証の段階で拒否される。
+- Linux/macOS では、仮に検証をすり抜ける文字があったとしても、`sh -c` を使わなくなったため、`param` は `echo` の 1 つの引数として表示されるだけで、コマンドとしては実行されない。
+
+##### 正常な入力での動作への影響
+
+変わらない点:
+
+- 英数字・空白・`_` `.` `,` `-` だけの入力（例: `hello`、`Hello World`、`test_01.txt`、`a,b-c`）は、これまでどおり `echo` で表示され、`Utils.printOSCommandResults` によって同じ形式の HTML（標準出力・標準エラーを HTML エンコードしたもの）として返る。
+- ヘッダがない場合（`param` が空文字列）も、これまでどおり空の `echo` が実行される。
+- URL のサーブレットのパス、`doGet` が `doPost` に委譲すること、`+` が URL デコードで空白になることは変わらない。
+- Windows の動作（`cmd.exe /c "echo ..."`）は、許可された入力については元と全く同じ。
+
+変わる点:
+
+- 許可外の文字（記号の多く、`/`、`:`、`@`、引用符、改行、日本語などの非 ASCII 文字）を含む入力は、これまで（単なる文字列でも）表示されていたが、修正後は HTTP 400 で拒否される。正当な用途でこれらの文字が必要な場合は、ホワイトリストを用途に合わせて見直す必要がある（ただし、シェルのメタ文字は加えないこと）。
+- Linux/macOS では、`sh` の組み込みの `echo` ではなく、外部コマンドの `echo`（通常 `/bin/echo`）が実行される。そのため、
+  - `sh -c` では単語の区切りとして詰められていた連続した空白（例: `a  b` → `a b`）が、修正後はそのまま（`a  b`）表示される。
+  - `-n` や `-e` などで始まる入力を `echo` のオプションとして扱うかどうかは、`sh` の組み込み `echo` と `/bin/echo` で細かな違いがある（例: dash の組み込み `echo` は `-e` を文字として表示するが、GNU の `/bin/echo` はオプションとして扱う）。いずれもコマンドの実行にはつながらない、表示上の差である。
+- Linux/macOS では、実行環境の `PATH` に外部コマンドの `echo` が必要になる（一般的な環境では `/bin/echo` が存在する）。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）**: 判定の記録のとおり、出力先の `Utils.printOSCommandResults` は各行を `ESAPI.encoder().encodeForHTML` でエンコードしてから書き出すため XSS は成立せず、また XSS はこの作業の対象外なので、出力部分は変更していない。追加したエラー応答も固定文字列だけで、入力値を含めていない。
+- **Windows では防御が 1 段**: Windows では `echo` が `cmd.exe` の内部コマンドのため `cmd.exe /c` を外せず、安全性はホワイトリスト検証だけに依存する。ホワイトリストを広げる場合は、`cmd.exe` で特別な意味を持つ文字（`&` `|` `^` `%` `!` `(` `)` `<` `>` `"` `/` など）を絶対に加えないこと。より厳密にするなら、外部コマンドを使わずに Java 側で文字列を出力する設計に変えるのが望ましいが、本サーブレットの機能（OS コマンドの実行結果を返す）を変えてしまうため、今回は採らなかった。
+- **URL デコードの例外**: `%zz` のような不正なパーセントエンコードを含むヘッダでは、`URLDecoder.decode` が `IllegalArgumentException` を投げて 500 エラーになる（元のコードと同じ）。コマンドは実行されず、判定の記録でも脆弱性として挙げていないため、修正していない。
+- **入力の長さ**: 長さの上限は設けていない。ヘッダの大きさはサーブレットコンテナの設定（ヘッダサイズの上限）で制限され、許可文字だけでは注入は起こらないため、今回の修正の範囲外とした。必要なら正規表現の量指定子を `{0,100}` のように制限すればよい。
+- **`echo` のオプション解釈**: `-n` などで始まる入力は `echo` のオプションとして扱われうる（元のコードでも同じ）。これは表示の違いにとどまり、任意コマンドの実行や任意ファイルへのアクセスにはつながらないため、修正していない。
+- 判定の記録の修正案（「argList に "echo" と param を別要素で渡す」「英数字などのホワイトリストで検証して不正なら拒否する」）は、両方を組み合わせて採用した。前者だけでは Windows（`cmd.exe` の内部コマンド）に対応できず、後者だけでは Linux/macOS で検証の漏れがそのまま注入につながるためである。
+
+### 修正したコード: BenchmarkTest00015.java
+
+```java
+/**
+ * OWASP Benchmark v1.2
+ *
+ * <p>This file is part of the Open Web Application Security Project (OWASP) Benchmark Project. For
+ * details, please see <a
+ * href="https://owasp.org/www-project-benchmark/">https://owasp.org/www-project-benchmark/</a>.
+ *
+ * <p>The OWASP Benchmark is free software: you can redistribute it and/or modify it under the terms
+ * of the GNU General Public License as published by the Free Software Foundation, version 2.
+ *
+ * <p>The OWASP Benchmark is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ * PURPOSE. See the GNU General Public License for more details.
+ *
+ * @author Dave Wichers
+ * @created 2015
+ */
+package org.owasp.benchmark.testcode;
+
+import java.io.IOException;
+import javax.servlet.ServletException;
+import javax.servlet.annotation.WebServlet;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+@WebServlet(value = "/cmdi-00/BenchmarkTest00015")
+public class BenchmarkTest00015 extends HttpServlet {
+
+    private static final long serialVersionUID = 1L;
+
+    // 【修正】コマンドに渡してよい文字のホワイトリスト（ASCII 英数字・空白・_ . , - だけ）。
+    // 【修正】sh の ; | & ` $ ( ) < > * ? " ' \ 改行 や、cmd.exe の & | ^ % ! ( ) < > " / などの
+    // 【修正】メタ文字・特殊文字をすべて含まないため、シェルが解釈する余地がない。
+    private static final java.util.regex.Pattern SAFE_PARAM =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9 _.,-]*$");
+
+    @Override
+    public void doGet(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+        doPost(request, response);
+    }
+
+    @Override
+    public void doPost(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+        // some code
+        response.setContentType("text/html;charset=UTF-8");
+
+        String param = "";
+        java.util.Enumeration<String> headers = request.getHeaders("BenchmarkTest00015");
+
+        if (headers != null && headers.hasMoreElements()) {
+            param = headers.nextElement(); // just grab first element
+        }
+
+        // URL Decode the header value since req.getHeaders() doesn't. Unlike req.getParameters().
+        param = java.net.URLDecoder.decode(param, "UTF-8");
+
+        // 【修正】URL デコード後の（実際にコマンドへ渡す）値をホワイトリストで検証し、
+        // 【修正】許可していない文字を 1 つでも含めば、コマンドを実行せずに 400 で拒否する。
+        // 【修正】エラーメッセージは固定の文字列にし、入力値をレスポンスに含めない。
+        if (!SAFE_PARAM.matcher(param).matches()) {
+            response.sendError(HttpServletResponse.SC_BAD_REQUEST, "Invalid input.");
+            return;
+        }
+
+        java.util.List<String> argList = new java.util.ArrayList<String>();
+
+        String osName = System.getProperty("os.name");
+        if (osName.indexOf("Windows") != -1) {
+            // 【修正】Windows の echo は cmd.exe の内部コマンドなので cmd.exe /c は残す。
+            // 【修正】param は上のホワイトリスト検証を通った値だけなので、cmd.exe のメタ文字は入らない。
+            argList.add("cmd.exe");
+            argList.add("/c");
+            argList.add("echo " + param);
+        } else {
+            // 【修正】sh -c を使わず、echo コマンドを直接起動し、param を独立した 1 つの引数として渡す。
+            // 【修正】ProcessBuilder は引数をシェルで解釈しないため、param はただの文字列として echo に渡る。
+            argList.add("echo");
+            argList.add(param);
+        }
+        // 【修正】元の argList.add("echo " + param);（シェルに渡す文字列への連結）は削除し、上の分岐に移した。
+
+        ProcessBuilder pb = new ProcessBuilder();
+
+        pb.command(argList);
+
+        try {
+            Process p = pb.start();
+            org.owasp.benchmark.helpers.Utils.printOSCommandResults(p, response);
+        } catch (IOException e) {
+            System.out.println(
+                    "Problem executing cmdi - java.lang.ProcessBuilder(java.util.List) Test Case");
+            throw new ServletException(e);
+        }
+    }
+}
+```
+
+---
