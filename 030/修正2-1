@@ -309,9 +309,4 @@ function validateLink(url) {
 module.exports = ParserInline;
 ```
 
----
 
-## No.31 CVE-2017-18355 rendertron（package名 bot-render）・src/renderer.js / src/main.js
-- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-18355.json
-- XSS 種別: 反射型（source・sink は "第2回xssの詳細"）
-- 修正したファイル: main.js
