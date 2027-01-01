@@ -1,0 +1,17 @@
+No.68 SARD 501351 tools/edit-item-form.jsp（+ admin/EditItemServlet.java）
+- 対象: https://samate.nist.gov/SARD/test-cases/501351/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング・ストア型、CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - edit-item-form.jsp 486 行で、アイテムのメタデータ値 dcv.get(i).getValue() をエスケープせずに <textarea>…</textarea> の中へ出力している。値に「</textarea>」を含めると textarea が途中で閉じられ、その後ろに書いた <script> などの HTML がそのまま解釈される。
+  - メタデータ値は EditItemServlet.java 747 行（value_* パラメータ）と 856 行（addfield_value）から入り、検証なしで 756 行・871 行の itemService.addMetadata、875 行の itemService.update で DB に保存される。通常の投稿（submission）でも、投稿者がタイトルなどを自由に入力できる。
+  - 同じ JSP の次の箇所も、アイテム由来の値をエスケープせずに出力している（同種の欠陥）:
+    - doAuthority() 142〜143 行・160 行（選択肢オーソリティが設定されたフィールドの値）、147・149 行（候補値）、173 行（authority キー）
+    - 490 行（language 属性値）
+    - 601 行（ビットストリームの source を value="…" 属性に出力）。source は EditItemServlet.java 1035 行でアップロード時のクライアント側ファイル名、798→827 行で編集フォームの入力値がそのまま入る。「"」で属性を抜けられる。
+  - 一方、同じ JSP の 598・604・610 行（ビットストリーム名・説明・形式説明）は Utils.addEntities でエスケープされている。上流の Utils.addEntities は Escape.html を呼んでいるので、これは十分なエスケープ。home.jsp・community-home.jsp・collection-home.jsp の最近の投稿のタイトル、static-sidebar-facet.jsp の facet 表示値もエスケープ済み。アイテムのメタデータを無害化せずに出しているのは、編集フォームだけである。
+  - web.xml に XSS 対策のフィルタはない（/tools/* は registered-only だけ）。
+- 使用トークン量（判定）: 新規 98,793（入力 24 ／ キャッシュ作成 84,859 ／ 出力〔推定〕 13,910）、キャッシュ読込 750,108、総処理 848,901、リクエスト 12 回（出力の記録値 15,568）
+
+---
