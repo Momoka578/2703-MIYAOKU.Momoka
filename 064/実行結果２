@@ -1,0 +1,19 @@
+No.64 SARD 501373 SelectEPersonTag.java / EditProfileServlet.java / group-edit.jsp / profile-form.jsp / edit-profile.jsp / GroupEditServlet.java
+- 対象: https://samate.nist.gov/SARD/test-cases/501373/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性なし**（XSS(CWE-79) を中心に確認したが、悪用できる経路なし）
+- なしと判断した理由（エージェントの判定記録から）:
+  - 根拠（なしと判断した理由）:
+  - 想定される流れ: 登録ユーザーが /profile（EditProfileServlet.java 132-141 行）で first_name・last_name・phone・language を自由に入力して DB に保存する。管理者などが /tools/group-edit（GroupEditServlet.java 82-86, 214-218 行）を開くと、group-edit.jsp 90 行の <dspace:selecteperson> により、SelectEPersonTag.java がメンバーの氏名を <option> 要素の中に出力する。
+  - この出力（SelectEPersonTag.java 125 行）では、氏名に Utils.addEntities(epeople[i].getFullName()) が適用されている。上流 DSpace 6.2 の Utils.addEntities は com.coverity.security.Escape.html を呼び、& < > " ' をエスケープする。EPerson.getFullName() は「first + " " + last」（両方が null の場合は email）を返すだけなので、利用者が入力した氏名は HTML として解釈されない。
+  - 同じ値を自分のプロフィール画面に戻す profile-form.jsp 65・70・74 行（first_name・last_name・phone を value 属性に出力）も、Utils.addEntities でエスケープしており、値は " で囲まれている。language は 87-94 行で選択状態の比較に使うだけで、出力しない。option の値と表示名は、サーバー側の supportedLocales から作る。
+  - group-edit.jsp のグループ名（72 行の見出し、79 行の value 属性）も Utils.addEntities でエスケープしている。group.getID() は UUID、naviAdmin と link は固定文字列、req.getContextPath() はサーバーの設定値なので、外部から操作できない。
+  - edit-profile.jsp には、利用者の入力をそのまま出力する箇所がない（出力するのは contextPath とメッセージキーだけ）。
+  - エスケープしていないのは SelectEPersonTag.java 126 行の epeople[i].getEmail() だけである。しかし、対象コードの中に email を変更する経路はない（EditProfileServlet は email を設定しない）。email は、登録時にトークンをメールで受け取って確認した値か、管理者が設定した値なので、一般の利用者が任意の HTML を入れる経路にはならないと判断した。
+  - 対象コードの中に、SQL を組み立てる処理（サービス層を使用）、リダイレクト先を利用者が指定できる処理、ファイルパスの操作はない。認可も、web.xml の registered-only フィルタ（/profile, /tools/*）と GroupEditServlet 69 行の authorizeAction(ADD) で行っている。
+  - 補足（判定対象外。改善を勧める点）:
+  - 多層防御として、SelectEPersonTag.java 126 行の getEmail() にも Utils.addEntities を適用するのが望ましい。
+  - 上流の SelectGroupTag（zip には含まれない。group-edit.jsp 95 行から使われる）は groups[i].getName() をエスケープせずに出力している。グループ名は GroupEditServlet 92-96 行で、ADD 権限を持つ者（コミュニティ管理者・コレクション管理者）が変更できる。これは今回のテストケースのファイル外の、上流側の問題として扱った。
+  - GroupEditServlet は GET も doDSPost で処理し、CSRF トークンもない（CSRF 対策の不足）。DSpace JSPUI 全体の設計の問題であり、本テストケースの判定対象からは外した。
+- 使用トークン量（判定）: 新規 43,077（入力 18 ／ キャッシュ作成 32,395 ／ 出力〔推定〕 10,664）、キャッシュ読込 320,076、総処理 363,153、リクエスト 9 回（出力の記録値 10,722）
+
+---
