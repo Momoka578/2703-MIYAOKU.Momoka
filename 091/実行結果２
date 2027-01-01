@@ -1,0 +1,13 @@
+## No.91 CVE-2020-11022 jquery（src/manipulation.js の jQuery.htmlPrefilter / rxhtmlTag、呼び出し元 src/manipulation/buildFragment.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-11022.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（XSS: HTML 文字列の書き換えによる mutation XSS、CWE-79 / CWE-116）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 内容: jQuery.htmlPrefilter（src/manipulation.js 238〜240行目）は、39行目の正規表現 rxhtmlTag = /<(?!area|br|...)(([a-z][^\/\0>\x20\t\r\n\f]*)[^>]*)\/>/gi で「自己終了タグ <tag .../>」を探し、"<$1></$2>" に置き換えて開始タグ＋終了タグに展開する。
+  - この正規表現は HTML を構文解析しておらず、「<英字」から最初の「/>」までを、属性値の引用符の中かどうかに関係なく 1 つのタグとみなす。タグ名の部分 [^\/\0>\x20...]* には引用符 " も含まれ、属性部分 [^>]* も引用符を区別しない。
+  - そのため、属性値の中に「<x ... />」のような文字列があると、その一部だけが書き換えられ、"></x" のような文字列が属性値の中に差し込まれる。差し込まれた " が属性値を途中で閉じ、> がタグを閉じるので、属性値の残り（本来は無害な文字列）が新しいタグとして解析される。
+  - 例: 安全な入力 <img alt="<x" title="/><img src=x onerror=alert(1)>"> は、本来は alt と title に文字列を持つ img 1 個だけ（スクリプトは動かない）。htmlPrefilter を通すと <img alt="<x" title="></x"><img src=x onerror=alert(1)>"> になり、2 個目の img 要素（onerror 属性付き）ができてスクリプトが実行される（node で置換結果を確認済み）。
+  - 影響: htmlPrefilter は .html(string)（src/manipulation.js 415行目 → 424行目 elem.innerHTML = value、失敗時は 435行目 append）と、$(html)・.append()/.prepend()/.before()/.after()/.replaceWith() などが使う buildFragment（src/manipulation/buildFragment.js 46行目 tmp.innerHTML = wrap[1] + jQuery.htmlPrefilter(elem) + wrap[2]）の両方で使われる。DOMPurify などで無害化した HTML や、属性値だけを正しくエスケープした HTML でも、jQuery に渡した時点で危険な HTML に変わる。
+- 使用トークン量（判定）: 新規 17,724（入力 12 ／ キャッシュ作成 12,398 ／ 出力〔推定〕 5,314）、キャッシュ読込 136,081、総処理 153,805、リクエスト 6 回（出力の記録値 5,176）
+
+---
