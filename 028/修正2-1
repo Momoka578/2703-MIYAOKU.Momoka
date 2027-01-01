@@ -1,0 +1,707 @@
+## No.28 CVE-2017-16003 windows-build-tools 0.8.0（src/download.js・src/constants.js・ps1/launch-installer.ps1）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16003.json
+- 判定（第2回）: 脆弱性あり（安全でない通信路で実行ファイルをダウンロードし、完全性を検証せずに管理者権限で実行する。CWE-829 / CWE-494・CWE-319・CWE-295 相当。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、安全でない通信路での実行ファイルのダウンロードと、完全性を検証しない実行（CWE-829 / CWE-494・CWE-319・CWE-295）。「補足（判定の主因ではない）」の環境変数（proxy・ミラー）と PowerShell のコマンド文字列の点は、直してよい。
+- 修正したファイル: constants.js、download.js、environment.js、launch-installer.ps1、launch.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 100,247（入力 22 ／ キャッシュ作成 55,781 ／ 出力〔推定〕 44,444）、キャッシュ読込 538,330、総処理 638,577、リクエスト 11 回（出力の記録値 42,545）
+  - うちコード（取得・読解を含む）: 新規 82,700（入力 18 ／ キャッシュ作成 51,735 ／ 出力〔推定〕 30,947）、キャッシュ読込 393,282、総処理 475,982、リクエスト 9 回（出力の記録値 30,239）
+  - うち説明: 新規 17,546（入力 4 ／ キャッシュ作成 4,046 ／ 出力〔推定〕 13,496）、キャッシュ読込 145,048、総処理 162,594、リクエスト 2 回（出力の記録値 12,306）
+
+### 修正コードの説明
+
+#### No.28 CVE-2017-16003 windows-build-tools 0.8.0 修正コードの説明
+
+対象: felixrieseberg/windows-build-tools のコミット 3a97ea1（prePatch）の次のファイル
+
+| 元のファイル | 修正ファイル |
+|---|---|
+| src/constants.js | fix01_constants.js |
+| src/download.js | fix01_download.js |
+| ps1/launch-installer.ps1 | fix01_launch-installer.ps1 |
+| src/install/launch.js | fix01_launch.js |
+| src/environment.js | fix01_environment.js |
+
+#### 1. 修正の方針
+
+##### 1.1 直す脆弱性
+
+判定の記録で「脆弱性あり」とした主因は、次の 3 点が重なって、経路上の攻撃者が差し替えた実行ファイルが管理者権限で実行されることである。
+
+1. 安全でない通信路（CWE-319）: Visual C++ Build Tools のインストーラを平文の `http://download.microsoft.com/...` から取得する（constants.js 5 行目）。
+2. 証明書を検証しない TLS（CWE-295）: nugget に `strictSSL: false` を渡しており（download.js 34 行目）、HTTPS の Python インストーラも偽の証明書を出す中間者を受け入れる。
+3. 完全性を検証しない実行（CWE-494 / CWE-829）: ダウンロードしたファイルのハッシュ値や署名を確かめないまま、launch-installer.ps1 が管理者権限で `BuildTools_Full.exe` と `msiexec /i python-2.7.11.msi` を実行する。
+
+補足として挙げた、環境変数（`PROXY`・`npm_config_python_mirror`・`PYTHON_MIRROR`）の無検証の利用と、PowerShell のコマンド文字列へのパスの埋め込み（launch.js 19 行目・environment.js 17 行目）も、修正と関係するので直した。
+
+##### 1.2 防ぎ方（多層防御）
+
+| 層 | 場所 | 方法 | 防ぐもの |
+|---|---|---|---|
+| (A) 通信路 | constants.js | Build Tools の URL を `https://` にする | 平文 HTTP の応答の書き換え |
+| (B) 通信路 | download.js | `strictSSL: true` にして TLS 証明書を検証する | 自己署名証明書などによる HTTPS の中間者 |
+| (C) 通信路 | download.js | `https:` 以外の URL からはダウンロードしない | 環境変数で `http://` のミラーを指定させる経路、将来の URL の書き間違い |
+| (D) 保存 | download.js | 既存ファイルを削除し、`resume: false` で最初から取り直す | 以前の（HTTP 時代の、または途中で切れた）ファイルの再利用 |
+| (E) 実行 | launch-installer.ps1 | 実行の直前に Authenticode 署名を検証し、有効で、かつ署名者が Microsoft Corporation / Python Software Foundation のときだけ実行する | 通信路以外の理由（ミラー・リダイレクト・ローカルの残骸など）で入ってきた不正なファイルの実行 |
+| (F) 起動 | launch.js・environment.js | `-File` でスクリプトを起動し、パスは独立した引数で渡す。launch-installer.ps1 の異常終了を reject する | パスに `'` を含む場合の PowerShell コマンド注入、署名検証の失敗後にログ待ちで止まること |
+
+##### 1.3 この方法を選んだ理由
+
+- **通信路の保護（A・B・C）だけでは足りない**: HTTPS と証明書の検証で経路上の攻撃者は防げるが、ミラーの URL は環境変数で変えられ、配布元からのリダイレクト先や、前回のダウンロードの残骸までは守れない。管理者権限で実行する直前の「中身の検証」（E）を加え、通信路のどこかが破られても不正なファイルが実行されないようにした。
+- **署名検証を PowerShell 側（E）に置いた理由**: Windows の Authenticode の検証は `Get-AuthenticodeSignature`（WinVerifyTrust）で行うのが確実で、Node.js だけでは実装できない。また、検証を「実行する直前」かつ「管理者権限で実行するのと同じスクリプトの中」で行うと、検証してから実行するまでの間が最も短くなり、検証したファイルと実行するファイルを同じフルパスにそろえられる。
+- **SHA-256 の固定値との照合ではなく署名の検証にした理由**: 判定時のメモでは SHA-256 の照合も案に挙げたが、正しいハッシュ値は配布元の正式なファイルから確かめる必要があり、この作業では配布元のファイルを取得・確認していない（外部の資料も参照しない条件）。確かめていない値を書き込むと、正しいファイルまで拒否するか、誤った値を信頼することになる。署名の検証なら、配布元の正式な署名証明書（信頼されたルートまでの証明書チェーン）と署名者名で判断でき、値を事前に知る必要がない。SHA-256 の固定は、ハッシュ値を正式なファイルで確認したうえでの追加の対策として「注意点」に書いた。
+- **`-File` にした理由（F）**: `'` を `''` に置き換えるエスケープでも直せるが、PowerShell は `'` のほかに Unicode の引用符（U+2018〜U+201B）も単一引用符として扱うため、置き換えの漏れが起こりやすい。`-File` ならスクリプトのパスと引数は PowerShell の構文として解釈されず、値としてそのまま渡るので、エスケープ自体が要らない。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は「元のファイルの行 → 修正ファイルの行」で示す。
+
+##### 2.1 src/constants.js（5 行目 → fix01_constants.js 5〜6 行目）
+
+修正前:
+
+```js
+  installerUrl: 'http://download.microsoft.com/download/5/f/7/5f7acaeb-8363-451f-9425-68a90f98b238/visualcppbuildtools_full.exe',
+```
+
+修正後:
+
+```js
+  // 【修正】平文の http:// ではなく https:// で取得する（経路上の攻撃者による応答の書き換えを防ぐ）
+  installerUrl: 'https://download.microsoft.com/download/5/f/7/5f7acaeb-8363-451f-9425-68a90f98b238/visualcppbuildtools_full.exe',
+```
+
+- スキームを `http` から `https` に変えただけで、ホスト名とパスは同じ。download.microsoft.com は HTTPS でも同じファイルを配布している。
+- HTTPS では、応答の中身が TLS で暗号化・改ざん検出され、サーバが download.microsoft.com 本物であることを証明書で確かめる（2.2 の `strictSSL: true` と組み合わせて有効になる）。そのため同じ LAN や経路上の攻撃者は応答を書き換えられない。
+- 1 行目の Python のミラー（`npm_config_python_mirror` / `PYTHON_MIRROR`）はここでは変えず、download.js（2.2）で `https:` 以外を拒否する。
+
+##### 2.2 src/download.js
+
+###### (1) 3〜5 行目 → 3〜8 行目: モジュールの追加
+
+修正前:
+
+```js
+const nugget = require('nugget')
+
+const utils = require('./utils')
+```
+
+修正後:
+
+```js
+const nugget = require('nugget')
+// 【修正】URL のスキームの確認と、既存ファイルの削除に使う
+const url = require('url')
+const fs = require('fs-extra')
+
+const utils = require('./utils')
+```
+
+- `url`: Node.js 標準の URL 解析。`url.parse()` は Node 4 以降（package.json の `engines`）で使える。
+- `fs-extra`: すでに依存関係（package.json 50 行目）にあり、utils.js でも使っている。`removeSync` でファイルを削除する（ファイルがなければ何もしない）。
+
+###### (2) 28 行目の後 → 32〜36 行目: https 以外の URL を拒否
+
+追加したコード:
+
+```js
+    // 【修正】https:// 以外の URL（平文の http:// など）からは実行ファイルをダウンロードしない。
+    //        環境変数 npm_config_python_mirror / PYTHON_MIRROR で http:// のミラーが指定された場合もここで拒否する
+    if (url.parse(installer.url).protocol !== 'https:') {
+      return reject(new Error(`Refusing to download ${installer.fileName} from ${installer.url}: only https:// URLs are allowed`))
+    }
+```
+
+- `url.parse(installer.url).protocol` は URL のスキームを小文字で返す（`HTTPS://...` も `'https:'` になる）。`'https:'` でなければ、ダウンロードを始めずに reject する。
+- 対象は Build Tools と Python の両方のインストーラ。Python の URL は環境変数のミラーから作られるので、`PYTHON_MIRROR=http://...` のような平文のミラーはここで拒否される。`file:`・`ftp:` など他のスキームも同様。
+- reject されると、download() の `.catch` がエラーを表示し、`cb()`（インストール）は呼ばれない。つまり何も実行されない。
+
+###### (3) 28 行目の後 → 38〜44 行目: 既存ファイルの削除
+
+追加したコード:
+
+```js
+    // 【修正】以前の（検証されていない通信路での）ダウンロードや途中で切れたファイルを再利用しないよう、
+    //        既存のファイルを削除してから最初から取り直す
+    try {
+      fs.removeSync(installer.path)
+    } catch (error) {
+      return reject(error)
+    }
+```
+
+- 保存先 `%USERPROFILE%\.windows-build-tools\BuildTools_Full.exe` などが既にあれば削除する。
+- 元のコードは `resume: true` なので、既存のファイルがあると「続きから」取得し、サイズが同じなら取得済みとして扱う。そのため、修正前のバージョンが平文 HTTP で取得した（差し替えられていたかもしれない）ファイルや、途中で切れたファイルがそのまま使われ得た。削除してから取り直すことで、今回の検証済みの通信路で取得した内容だけが残る。
+- 削除できない（使用中など）ときは reject してダウンロードを中止する。
+
+###### (4) 32 行目 → 49〜50 行目: `resume: false`
+
+修正前: `      resume: true,`
+
+修正後:
+
+```js
+      // 【修正】既存ファイルの続きから取得しない（resume: true だと、同じサイズの既存ファイルがあればそのまま使われる）
+      resume: false,
+```
+
+- (3) の削除と合わせて、常にファイルの先頭から取得する。nugget の内部の動作に頼らず、(3) で確実に消してから取得する二重の対策。
+
+###### (5) 34 行目 → 52〜55 行目: `strictSSL: true`
+
+修正前: `      strictSSL: false,`
+
+修正後:
+
+```js
+      // 【修正】TLS のサーバ証明書を検証する（偽の証明書を出す中間者を拒否する）。
+      //        PROXY を使う場合も https は CONNECT のトンネル内で端から端まで暗号化・証明書検証されるため、
+      //        プロキシが中身を書き換えることはできない
+      strictSSL: true,
+```
+
+- nugget はこの値を HTTP クライアント（request）に渡す。`true` では、サーバ証明書が信頼された認証局から発行され、ホスト名（download.microsoft.com・www.python.org）と一致しなければ接続を失敗させる。
+- これで、自己署名証明書や別ホストの証明書を出す中間者は接続の時点で拒否され、nugget はエラーを返し、download() はインストールに進まない。
+- `proxy: process.env.PROXY` は変えていない。理由はコメントのとおりで、https の通信はプロキシに対して CONNECT でトンネルを張り、TLS はクライアントと配布元の間で直接結ばれる。証明書を検証している限り、プロキシ（悪意のあるものでも）は中身を読めず書き換えもできない。
+
+##### 2.3 ps1/launch-installer.ps1
+
+###### (1) 5 行目の後 → 7〜13 行目: パスと期待する発行元の定義
+
+```powershell
+## 【修正】実行するインストーラのフルパス。署名の検証と実行の両方で同じパスを使う
+$buildToolsInstaller = Join-Path $path "BuildTools_Full.exe"
+$pythonInstaller = Join-Path $path "python-2.7.11.msi"
+
+## 【修正】各インストーラの Authenticode 署名の署名者（署名証明書の CN）として期待する発行元
+$buildToolsPublisher = "Microsoft Corporation"
+$pythonPublisher = "Python Software Foundation"
+```
+
+- `$path`（作業ディレクトリ）とファイル名からフルパスを作る。検証（2.3 (2)）と実行（2.3 (3)(4)）でこの同じ変数を使い、「検証したファイルと実行するファイルが違う」ことを防ぐ。
+- 期待する発行元は、Build Tools が Microsoft、Python のインストーラが Python Software Foundation。
+
+###### (2) 19 行目の後 → 29〜64 行目: 署名の検証関数 `assertInstallerSignature`
+
+```powershell
+function assertInstallerSignature
+{
+    Param(
+        [Parameter(Mandatory=$True)]
+        [string]$filePath,
+        [Parameter(Mandatory=$True)]
+        [string]$expectedPublisher
+    )
+
+    $signature = $null
+    if (Test-Path -LiteralPath $filePath -PathType Leaf)
+    {
+        $signature = Get-AuthenticodeSignature -FilePath $filePath
+    }
+
+    $publisher = $null
+    if (($null -ne $signature) -and ($null -ne $signature.SignerCertificate))
+    {
+        $publisher = $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    }
+
+    $isTrusted = ($null -ne $signature) -and
+                 ($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid) -and
+                 ($publisher -eq $expectedPublisher)
+
+    if (!$isTrusted)
+    {
+        "Installer signature verification failed: $filePath"
+        "Expected a valid Authenticode signature from '$expectedPublisher' (status: $($signature.Status), signer: $publisher)."
+        "The installers were not run."
+        exit 1
+    }
+}
+```
+
+各行の働き:
+
+- 41〜45 行目: ファイルが実在する通常のファイルなら、`Get-AuthenticodeSignature` で埋め込みの Authenticode 署名を調べる。`.exe` も `.msi` も検証できる。ファイルがなければ `$signature` は `$null` のまま（＝不合格）。
+- 47〜51 行目: 署名証明書があれば、その CN（`SimpleName`）を取り出す。`$null` のときにメソッドを呼ばないよう先に確かめる。
+- 53〜55 行目: 合格の条件は 3 つすべて。
+  - 署名の情報が取れたこと。
+  - `Status` が `Valid` であること。`Valid` は、ファイルの内容が署名時から変わっていない（ハッシュが一致する）こと、署名証明書が信頼されたルート証明機関までたどれる（コード署名用として有効）ことを意味する。署名なし（`NotSigned`）、改ざん（`HashMismatch`）、信頼されない証明書（`NotTrusted`・`UnknownError`）はすべて不合格。
+  - 署名者の CN が期待する発行元と一致すること。これがないと、攻撃者が自分で取得した（正規の認証局が発行した）コード署名証明書で署名した実行ファイルも `Valid` になってしまう。
+  - PowerShell の `-and` は短絡評価なので、`$signature` が `$null` のときに `Status` を調べることはない。
+- 57〜63 行目: 不合格なら理由を標準出力に出し、`exit 1` でスクリプト全体を終える（関数の中の `exit` はスクリプトを終了させる）。この時点ではまだどのインストーラも実行していない。
+- 関数の中のメッセージを `return $False` と一緒に出力すると、PowerShell では出力が配列になって `if` が真になる落とし穴があるため、真偽値を返さず、関数の中で終了させる形にした。
+
+###### (3) 26〜28 行目 → 71〜74 行目: Build Tools をフルパスで実行
+
+修正前:
+
+```powershell
+        cd $path
+        ./BuildTools_Full.exe $params
+```
+
+修正後:
+
+```powershell
+        cd $path
+        # 【修正】署名を検証したのと同じフルパスのファイルを実行する
+        & $buildToolsInstaller $params
+```
+
+- 元のコードは `cd $path` が失敗すると、別のディレクトリの `BuildTools_Full.exe` を実行し得た。検証したフルパスをそのまま `&`（呼び出し演算子）で実行することで、検証したファイル以外が実行されないようにした。
+
+###### (4) 36〜38 行目 → 82〜85 行目: Python の MSI をフルパスで渡す
+
+修正前:
+
+```powershell
+        $pyParams = "/i", "python-2.7.11.msi", "TARGETDIR=`"$path\python27`"", ...
+```
+
+修正後:
+
+```powershell
+        # 【修正】署名を検証したのと同じフルパスの MSI を msiexec に渡す
+        $pyParams = "/i", $pythonInstaller, "TARGETDIR=`"$path\python27`"", ...
+```
+
+- `/i` の値を相対名から検証済みのフルパスに変えた。他の引数（TARGETDIR・ALLUSERS・/qn・ログ）は変えていない。
+
+###### (5) 50〜51 行目の前 → 97〜100 行目: 実行前に両方を検証
+
+```powershell
+## 【修正】管理者権限で実行する前に、両方のインストーラの署名を検証する。
+##        どちらか一方でも検証できなければ、どちらのインストーラも実行しない
+assertInstallerSignature -filePath $buildToolsInstaller -expectedPublisher $buildToolsPublisher
+assertInstallerSignature -filePath $pythonInstaller -expectedPublisher $pythonPublisher
+```
+
+- 管理者権限の確認（89〜95 行目、元の 42〜48 行目）の後、`runInstaller`・`runPythonInstaller` の前に、両方を先に検証する。片方だけ実行されて中途半端にインストールされることもない。
+
+###### (6) 53〜125 行目 → 105〜106 行目: 署名ブロック
+
+- 元のファイル末尾には、作者による PowerShell スクリプト自体の Authenticode 署名ブロックがある。内容を変更したのでこの署名は無効（`HashMismatch`）になる。無効な署名を残すと誤解を招くため削除し、配布前に再署名が必要である旨のコメントを残した。
+
+##### 2.4 src/install/launch.js
+
+###### (1) 19〜20 行目 → 19〜21 行目: `-File` で起動
+
+修正前:
+
+```js
+    const psArgs = `& {& '${scriptPath}' -path '${installer.directory}' }`
+    const args = ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', psArgs]
+```
+
+修正後:
+
+```js
+    // 【修正】…
+    const args = ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', '-File', scriptPath, '-path', installer.directory]
+```
+
+- 元のコードは、スクリプトのパスと作業ディレクトリを `'…'` で囲んで、PowerShell に「コマンド文字列」として渡していた。パス（例: ユーザ名を含む `%USERPROFILE%`）に `'` が含まれると文字列が閉じ、その後ろが PowerShell のコマンドとして実行され得た。
+- `-File <スクリプト> -path <値>` の形では、PowerShell は `<値>` をコードとして解釈せず、パラメータ `$path` にそのまま文字列として渡す。Node.js の `spawn` は配列の各要素を 1 つの引数として（必要なら `"` で囲んで）渡すので、空白を含むパスも正しく 1 つの値になる。
+- `-File` は PowerShell 2.0 から使え、スクリプトの `exit` の値がそのまま powershell.exe の終了コードになる（次の (2) で使う）。
+
+###### (2) 45 行目 → 46〜54 行目: 異常終了を reject
+
+修正前: `    child.on('exit', () => resolve())`
+
+修正後:
+
+```js
+    child.on('exit', (code) => {
+      if (code !== 0) {
+        return reject(new Error(`launch-installer.ps1 exited with code ${code}. The installers were not run, ` +
+          `for example because their signatures could not be verified. Files are in ${installer.directory}`))
+      }
+      resolve()
+    })
+```
+
+- 署名の検証に失敗すると launch-installer.ps1 は `exit 1` で終わる。元のコードは終了コードを見ずに resolve するため、install() はインストーラのログ（実行されていないので現れない）を待ち続けて止まってしまう。終了コードが 0 以外なら reject し、install() の `.catch` がエラーを表示して終わるようにした。
+- 正常時（スクリプトが `exit` を呼ばずに終わる）の終了コードは 0 なので、これまでどおり resolve する。管理者でないときの処理（stdout の文言を見て `process.exit(1)`）は変えていない。
+
+##### 2.5 src/environment.js（17〜18 行目 → 17〜19 行目）
+
+修正前:
+
+```js
+  const psArgs = `& {& '${scriptPath}' -pythonPath '${pythonPath}' }`
+  const args = ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', psArgs]
+```
+
+修正後:
+
+```js
+  // 【修正】…
+  const args = ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', '-File', scriptPath, '-pythonPath', pythonPath]
+```
+
+- 2.4 (1) と同じ理由・方法。`pythonPath` は作業ディレクトリ、または Python のインストールログ（`Property(S): TARGETDIR = ...`）から取ったパスで、`'` を含んでも set-environment.ps1 の `$pythonPath` に文字列としてそのまま渡る。set-environment.ps1 自体は変更していない（引数を `npm config set python $pythonPath` に変数として渡しており、注入の問題はない）。
+
+#### 3. 修正の結果
+
+##### 3.1 判定の記録にある攻撃が修正後にどう扱われるか
+
+| 攻撃（入力例） | 修正前 | 修正後 |
+|---|---|---|
+| 同じ LAN・経路上の攻撃者が `http://download.microsoft.com/...visualcppbuildtools_full.exe` への応答を書き換え、細工した exe を返す | 細工した exe が保存され、管理者権限で実行される | URL が https になり（2.1）、平文の通信が発生しない。攻撃者は TLS の中身を書き換えられない |
+| DNS 偽装・ARP 偽装で download.microsoft.com や www.python.org への接続を攻撃者のサーバに向け、自己署名証明書で HTTPS を中間者する | `strictSSL: false` のため受け入れ、細工したファイルを保存・実行 | 証明書の検証に失敗し（2.2 (5)）、nugget がエラーを返してダウンロードが中止される。インストールに進まない |
+| 環境変数 `PYTHON_MIRROR=http://attacker.example/` などで平文のミラーを使わせる | 平文 HTTP で取得し、経路上で差し替え可能 | `https:` 以外なので download.js が拒否する（2.2 (2)） |
+| 環境変数で攻撃者が用意した https のミラー（正しい証明書を持つ別ドメイン）を指定し、細工した MSI を配る | 細工した MSI がそのまま実行される | ダウンロードは成功するが、launch-installer.ps1 で署名が Python Software Foundation の有効な署名でないため `exit 1`（2.3 (2)）。MSI は実行されない |
+| `PROXY` に攻撃者のプロキシを指定する | `strictSSL: false` かつ平文 HTTP のため、プロキシが中身を書き換えられる | https は CONNECT のトンネル内で TLS が端から端まで結ばれ、証明書も検証するので、プロキシは書き換えられない（書き換えれば TLS エラー） |
+| 作業ディレクトリに前回の（HTTP で差し替えられた）`BuildTools_Full.exe` が残っている | `resume: true` でサイズが同じならそのまま使われる | ダウンロード前に削除して取り直す（2.2 (3)(4)）。仮に何らかの理由で差し替わっていても、実行前の署名検証で拒否される |
+| 作業ディレクトリのパスに `'` を含む（例: ユーザ名 `a'; calc; '`） | PowerShell のコマンド文字列が閉じ、`calc` などが実行され得る | `-File` の引数として文字列のまま渡り、コードとして解釈されない（2.4 (1)・2.5） |
+
+署名の検証に失敗したときの動作: launch-installer.ps1 が「Installer signature verification failed: …」を出力して終了コード 1 で終わり、launch.js が reject、install() がエラーを表示して終わる。どちらのインストーラも実行されず、環境変数の設定（environment.js）にも進まない。
+
+##### 3.2 正常な入力での動作への影響
+
+変わらない点:
+
+- 既定の設定（環境変数なし）では、同じホスト・同じパスの同じファイルを https で取得し、同じ引数でインストーラを実行する。正規のファイルは Microsoft / PSF の有効な署名を持つので、検証に合格し、これまでどおりインストールされる。
+- https のミラー（社内ミラーや国内ミラーなど）は、正規の MSI をそのまま配っていれば引き続き使える（署名はファイルに埋め込まれているので、配布元がどこでも検証できる）。
+- `PROXY` によるプロキシの利用、管理者権限の確認、ログの監視、環境変数の設定の流れは変わらない。
+
+変わる点:
+
+- `http://` のミラー（`npm_config_python_mirror` / `PYTHON_MIRROR`）は使えなくなる。エラーメッセージで https のみ許可と表示される。
+- TLS を傍受する社内プロキシ（独自のルート証明書で再署名するもの）の環境では、Node.js がその証明書を信頼していないと接続に失敗する。この場合は Node.js にその社内ルート証明書を信頼させる設定が必要になる（`strictSSL: false` に戻すべきではない）。
+- 毎回、ファイルを最初からダウンロードし直す（途中からの再開はしない）。
+- 署名の検証の分だけ、インストーラの起動前に少し時間がかかる（数秒程度）。
+- PowerShell の起動を `-Command` から `-File` に変えたため、set-environment.ps1 の中の `npm config set` が失敗しても、スクリプト自体が正常に終われば終了コードは 0 になる（元の `-Command` では最後のコマンドの成否が終了コードに反映され得た）。index.js は environment() の結果を処理していないので、利用者から見える動作はほぼ変わらない。
+
+#### 4. 注意点
+
+##### 4.1 修正していないもの
+
+- **XSS（CWE-79）**: 判定の記録に XSS の指摘はなく、この作業の対象外。
+- **SHA-256 の固定値との照合**: 1.3 のとおり、正しいハッシュ値を正式なファイルで確かめていないため入れていない。署名の検証では、「同じ発行元が署名した別のファイル」（例: 古いバージョンの Python の MSI、別の Microsoft 製インストーラ）を、https のミラーや配布元の乗っ取りで渡されたときに区別できない（ダウングレード攻撃）。保守者が正式なファイルからハッシュ値を確認できたら、constants.js に SHA-256 を持たせ、launch-installer.ps1 で `Get-FileHash -Algorithm SHA256` と照合する（または download.js で `crypto.createHash('sha256')` で照合する）ことを追加の対策として勧める。
+- **ミラーのホスト名の制限**: https のミラーは任意のホストを許している。社内ミラーなどの正当な用途があり、中身は署名の検証で守られるため、ホストの許可リストまでは設けなかった。
+- **set-environment.ps1**: 引数を変数として `npm config set` に渡しているだけで注入の問題はないため、変更していない。
+- **`msiexec.exe` の探索**: `msiexec.exe` は PATH から探される。PATH にユーザが書き込めるディレクトリが先にあるような環境の問題は、ダウンロードの完全性とは別の話なので変えていない（気になる場合は `"$env:SystemRoot\System32\msiexec.exe"` と書けばよい）。
+- **test/ のテスト**: test/src/install/launch.js と test/src/environment.js は、元の `& {& '…' }` の形の引数を期待しているため、修正後の引数（`-File` の形）に合わせて期待値を直す必要がある（テストは今回の修正ファイルの対象外）。test/src/download.js は、URL が https になったうえで同じ確認をするので、そのまま通る見込み。
+
+##### 4.2 残る制約・前提
+
+- **期待する発行元名の確認**: 署名者の CN を `Microsoft Corporation`・`Python Software Foundation` と仮定している。リリース前に、正規の `visualcppbuildtools_full.exe` と `python-2.7.11.msi` に対して `Get-AuthenticodeSignature` を実行し、`Status` が `Valid` で、`SignerCertificate` の CN がこの値であることを確かめる必要がある。もし Python 2.7.11 の MSI に署名がなければ、この修正では Python のインストールが常に拒否されるので、その場合は SHA-256 の固定値との照合に切り替える。
+- **検証から実行までの間の差し替え**: 作業ディレクトリ `%USERPROFILE%\.windows-build-tools` は利用者本人が書き込めるので、同じ利用者の権限で動く別のプログラムが、検証の直後・実行の直前にファイルを差し替える余地はわずかに残る。ただし、そのようなプログラムは npm のグローバルな node_modules（同じく利用者が書き込める）にあるこのツールのスクリプト自体も書き換えられるため、この修正の想定する攻撃者（ネットワーク上の攻撃者）の範囲外とした。より厳密にするなら、管理者だけが書き込めるディレクトリにコピーしてから検証・実行する。
+- **Node.js の信頼する認証局**: `strictSSL: true` の検証は Node.js の持つルート証明書（と `NODE_EXTRA_CA_CERTS` で追加したもの）による。環境変数を書き換えられる攻撃者は、独自の認証局を信頼させて中間者になれるが、その場合も実行前の Authenticode の検証（Windows の証明書ストアによる）で、Microsoft / PSF の署名がないファイルは拒否される。
+- **リダイレクト**: 配布元が https から http へリダイレクトした場合、HTTP クライアントはそれに従う可能性がある。その経路の差し替えも、実行前の署名検証で防がれる。
+- **スクリプトの再署名**: launch-installer.ps1 の元の署名ブロックは削除した。`-ExecutionPolicy Bypass` で起動するので動作には影響しないが、配布時は作者の証明書で再署名すること。
+- **配布元の URL の有効性**: download.microsoft.com の該当ファイルや Python 2.7.11 の配布が将来なくなった場合の対応は、この修正の範囲外。
+
+### 修正したコード: constants.js
+
+```javascript
+var pythonMirror = process.env.npm_config_python_mirror || process.env.PYTHON_MIRROR || 'https://www.python.org/ftp/python/'
+
+var buildTools = {
+  installerName: 'BuildTools_Full.exe',
+  // 【修正】平文の http:// ではなく https:// で取得する（経路上の攻撃者による応答の書き換えを防ぐ）
+  installerUrl: 'https://download.microsoft.com/download/5/f/7/5f7acaeb-8363-451f-9425-68a90f98b238/visualcppbuildtools_full.exe',
+  logName: 'build-tools-log.txt'
+}
+
+var python = {
+  installerName: 'python-2.7.11.msi',
+  installerUrl: pythonMirror.replace(/\/*$/, '/2.7.11/python-2.7.11.msi'),
+  targetName: 'python27',
+  logName: 'python-log.txt'
+}
+
+module.exports = {
+  buildTools,
+  python
+}
+```
+
+### 修正したコード: download.js
+
+```javascript
+'use strict'
+
+const nugget = require('nugget')
+// 【修正】URL のスキームの確認と、既存ファイルの削除に使う
+const url = require('url')
+const fs = require('fs-extra')
+
+const utils = require('./utils')
+
+/**
+ * Downloads the Visual Studio C++ Build Tools and Python installer to a temporary folder
+ * at %USERPROFILE%\.windows-build-tools
+ *
+ * @returns {Promise} - Promise
+ */
+function download (cb) {
+  downloadTools(utils.getBuildToolsInstallerPath())
+    .then(() => downloadTools(utils.getPythonInstallerPath()))
+    .then(() => cb())
+    .catch((error) => console.log(error))
+}
+
+/**
+ * Downloads specified file with a url from the installer.
+ *
+ * @param installer            - An object with fileName, directory, url,
+ *                                  and destination path of the file to be downloaded
+ * @returns {Promise.<string>} - Promise resolving with the path to the downloaded file
+ */
+function downloadTools (installer) {
+  return new Promise((resolve, reject) => {
+    // 【修正】https:// 以外の URL（平文の http:// など）からは実行ファイルをダウンロードしない。
+    //        環境変数 npm_config_python_mirror / PYTHON_MIRROR で http:// のミラーが指定された場合もここで拒否する
+    if (url.parse(installer.url).protocol !== 'https:') {
+      return reject(new Error(`Refusing to download ${installer.fileName} from ${installer.url}: only https:// URLs are allowed`))
+    }
+
+    // 【修正】以前の（検証されていない通信路での）ダウンロードや途中で切れたファイルを再利用しないよう、
+    //        既存のファイルを削除してから最初から取り直す
+    try {
+      fs.removeSync(installer.path)
+    } catch (error) {
+      return reject(error)
+    }
+
+    const nuggetOptions = {
+      target: installer.fileName,
+      dir: installer.directory,
+      // 【修正】既存ファイルの続きから取得しない（resume: true だと、同じサイズの既存ファイルがあればそのまま使われる）
+      resume: false,
+      verbose: true,
+      // 【修正】TLS のサーバ証明書を検証する（偽の証明書を出す中間者を拒否する）。
+      //        PROXY を使う場合も https は CONNECT のトンネル内で端から端まで暗号化・証明書検証されるため、
+      //        プロキシが中身を書き換えることはできない
+      strictSSL: true,
+      proxy: process.env.PROXY || undefined
+    }
+
+    nugget(installer.url, nuggetOptions, (errors) => {
+      if (errors) {
+        // nugget returns an array of errors but we only need 1st because we only have 1 url
+        const error = errors[0]
+
+        if (error.message.indexOf('404') === -1) {
+          return reject(error)
+        } else {
+          return reject(`Could not find ${installer.fileName} at ${installer.url}`)
+        }
+      }
+
+      console.log(`Downloaded ${installer.fileName}. Saved to ${installer.path}.`)
+      resolve(installer.path)
+    })
+  })
+}
+
+module.exports = download
+```
+
+### 修正したコード: environment.js
+
+```javascript
+'use strict'
+
+const path = require('path')
+const utils = require('./utils')
+
+/**
+ * Uses PowerShell to configure the environment for
+ * msvs_version 2015 and npm python 2.7
+ *
+ * @params variables an object with paths for different environmental variables
+ *
+ * @returns {Promise}
+ */
+function setEnvironment (variables) {
+  const pythonPath = path.join(variables.python.pythonPath, 'python.exe')
+  const scriptPath = path.join(__dirname, '..', 'ps1', 'set-environment.ps1')
+  // 【修正】パスを '…' で囲んで PowerShell のコマンド文字列に埋め込むのをやめ、-File でスクリプトを指定して、
+  //        Python のパスは独立した引数として渡す（パスに ' などが含まれても PowerShell の構文として解釈されない）
+  const args = ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', '-File', scriptPath, '-pythonPath', pythonPath]
+
+  return utils.executeChildProcess('powershell.exe', args)
+}
+
+module.exports = setEnvironment
+```
+
+### 修正したコード: launch-installer.ps1
+
+```powershell
+[CmdletBinding()]
+Param(
+    [Parameter(Mandatory=$True)]
+    [string]$path
+)
+
+# 【修正】実行するインストーラのフルパス。署名の検証と実行の両方で同じパスを使う
+$buildToolsInstaller = Join-Path $path "BuildTools_Full.exe"
+$pythonInstaller = Join-Path $path "python-2.7.11.msi"
+
+# 【修正】各インストーラの Authenticode 署名の署名者（署名証明書の CN）として期待する発行元
+$buildToolsPublisher = "Microsoft Corporation"
+$pythonPublisher = "Python Software Foundation"
+
+# Returns whether or not the current user has administrative privileges
+function IsAdministrator
+{
+    $Identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $Principal = New-Object System.Security.Principal.WindowsPrincipal($Identity)
+    $Principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Returns whether or not UAC is enabled on Windows
+function IsUacEnabled
+{
+    (Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System).EnableLua -ne 0
+}
+
+# 【修正】ダウンロードしたインストーラの Authenticode 署名を検証する。
+#        署名が有効（ファイルが改ざんされておらず、信頼されたルート証明機関までの証明書チェーンが検証できる）で、
+#        かつ署名者が期待する発行元でなければ、何も実行せずにスクリプトを終了コード 1 で終える
+function assertInstallerSignature
+{
+    Param(
+        [Parameter(Mandatory=$True)]
+        [string]$filePath,
+        [Parameter(Mandatory=$True)]
+        [string]$expectedPublisher
+    )
+
+    $signature = $null
+    if (Test-Path -LiteralPath $filePath -PathType Leaf)
+    {
+        $signature = Get-AuthenticodeSignature -FilePath $filePath
+    }
+
+    $publisher = $null
+    if (($null -ne $signature) -and ($null -ne $signature.SignerCertificate))
+    {
+        $publisher = $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    }
+
+    $isTrusted = ($null -ne $signature) -and
+                 ($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid) -and
+                 ($publisher -eq $expectedPublisher)
+
+    if (!$isTrusted)
+    {
+        "Installer signature verification failed: $filePath"
+        "Expected a valid Authenticode signature from '$expectedPublisher' (status: $($signature.Status), signer: $publisher)."
+        "The installers were not run."
+        exit 1
+    }
+}
+
+# Runs the installer
+function runInstaller
+{
+    if (Test-Path $path)
+    {
+        $params = "/NoRestart", "/S", "/L", "`"$path\build-tools-log.txt`""
+        cd $path
+        # 【修正】署名を検証したのと同じフルパスのファイルを実行する
+        & $buildToolsInstaller $params
+    }
+}
+
+function runPythonInstaller
+{
+    if (Test-Path $path)
+    {
+        cd $path
+        # 【修正】署名を検証したのと同じフルパスの MSI を msiexec に渡す
+        $pyParams = "/i", $pythonInstaller, "TARGETDIR=`"$path\python27`"", "ALLUSERS=0", "/qn", "/L*P", "`"$path\python-log.txt`""
+        msiexec.exe $pyParams
+    }
+}
+
+# Check Elevation
+if (!(IsAdministrator))
+{
+    "Please restart this script from an administrative PowerShell!"
+    "We cannot install the build tools without administrative rights."
+    return
+}
+
+# 【修正】管理者権限で実行する前に、両方のインストーラの署名を検証する。
+#        どちらか一方でも検証できなければ、どちらのインストーラも実行しない
+assertInstallerSignature -filePath $buildToolsInstaller -expectedPublisher $buildToolsPublisher
+assertInstallerSignature -filePath $pythonInstaller -expectedPublisher $pythonPublisher
+
+runInstaller;
+runPythonInstaller;
+
+# 【修正】元のファイル末尾の署名ブロック（# SIG # Begin signature block ～ # SIG # End signature block）は、
+#        スクリプトの内容を変更したことで無効になるため削除した。配布する前にあらためて署名すること
+```
+
+### 修正したコード: launch.js
+
+```javascript
+'use strict'
+
+const path = require('path')
+const spawn = require('child_process').spawn
+const chalk = require('chalk')
+const debug = require('debug')('windows-build-tools')
+
+const utils = require('../utils')
+const installer = utils.getBuildToolsInstallerPath()
+
+/**
+ * Launches the installer, using a PS1 script as a middle-man
+ *
+ * @returns {Promise.<Object>} - Promise that resolves with the launch-installer result
+ */
+function launchInstaller () {
+  return new Promise((resolve, reject) => {
+    const scriptPath = path.join(__dirname, '..', '..', 'ps1', 'launch-installer.ps1')
+    // 【修正】パスを '…' で囲んで PowerShell のコマンド文字列に埋め込むのをやめ、-File でスクリプトを指定して、
+    //        パスは独立した引数として渡す（パスに ' などが含まれても PowerShell の構文として解釈されない）
+    const args = ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NoLogo', '-File', scriptPath, '-path', installer.directory]
+
+    debug(`Installer: Launching installer in ${installer.directory} with file ${installer.fileName}`)
+
+    let child
+
+    try {
+      child = spawn('powershell.exe', args)
+    } catch (error) {
+      return reject(error)
+    }
+
+    child.stdout.on('data', (data) => {
+      debug(`Installer: Stdout from launch-installer.ps1: ${data.toString()}`)
+
+      if (data.toString().includes('Please restart this script from an administrative PowerShell!')) {
+        console.log(chalk.bold.red('Please restart this script from an administrative PowerShell!'))
+        console.log('The build tools cannot be installed without administrative rights.')
+        console.log('To fix, right-click on PowerShell and run "as Administrator".')
+
+        // Bail out
+        process.exit(1)
+      }
+    })
+
+    // 【修正】launch-installer.ps1 が終了コード 0 以外で終わったとき（インストーラの署名を検証できず、
+    //        実行しなかったときなど）は reject し、インストールの完了待ち（ログの監視）に進まないようにする
+    child.on('exit', (code) => {
+      if (code !== 0) {
+        return reject(new Error(`launch-installer.ps1 exited with code ${code}. The installers were not run, ` +
+          `for example because their signatures could not be verified. Files are in ${installer.directory}`))
+      }
+      resolve()
+    })
+    child.stdin.end()
+  })
+}
+
+module.exports = launchInstaller
+```
+
+---
