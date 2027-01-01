@@ -1,0 +1,15 @@
+### No.44 OWASP-Benchmark/BenchmarkJava BenchmarkTest00089.java
+- 対象: https://github.com/OWASP-Benchmark/BenchmarkJava/blob/master/src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00089.java（GitHub のコード（第1回で取得したときのコミットに固定））
+- 判定: **脆弱性なし**（検査対象は Cookie の Secure 属性 CWE-614 だが、Secure・HttpOnly とも設定済み。XSS もなし）
+- なしと判断した理由（エージェントの判定記録から）:
+  - 対象: src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00089.java（コミット 8b67a88d、URL /securecookie-00/BenchmarkTest00089）
+  - doPost: リクエストの Cookie「BenchmarkTest00089」の値（60 行目、URLDecoder.decode）を param とし、75〜76 行目で str に代入。88 行目で new Cookie("SomeCookie", str) を作成。
+  - 90 行目 cookie.setSecure(true)、91 行目 cookie.setHttpOnly(true) が付いており、HTTPS 以外で送られる／JavaScript から読まれる問題（CWE-614 / CWE-1004）はない。92 行目の Path もこのサーブレットに限定。
+  - doGet（36〜43 行目）で作る Cookie も setSecure(true)・setHttpOnly(true) 付きで、値は固定文字列 "whatever"。
+  - 出力（96〜100 行目）: ユーザー由来の str は ESAPI encodeForHTML() でエスケープしてから HTML 本文中（シングルクォート内のテキスト）に出力しており、< > " ' & などは実体参照になるため XSS にはならない。それ以外の出力は固定文字列。
+  - 77〜86 行目の InputStream 分岐は param が String のため実行されない死んだコード。66〜71 行目の bar は使われていない。
+  - Cookie 値に利用者の入力を入れている点は、Tomcat などのコンテナが Cookie 値の不正文字（; や改行など）を拒否（例外）し、改行入りヘッダも出さないため、ヘッダ注入（CWE-113）にはならない。また値の元は利用者自身のブラウザから送られた Cookie であり、他人に影響を与える経路もない。
+  - SQL・コマンド・パス・LDAP・XPath・リダイレクトなどの危険な sink は存在しない。以上より脆弱性なしと判断。
+- 使用トークン量（判定）: 新規 4,440（入力 4 ／ キャッシュ作成 2,759 ／ 出力〔推定〕 1,677）、キャッシュ読込 38,104、総処理 42,544、リクエスト 2 回（出力の記録値 1,868）
+
+---
