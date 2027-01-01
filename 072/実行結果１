@@ -1,21 +1,11 @@
-### No.72 SARD 501366 dspace-jspui/src/main/webapp/tools/eperson-list.jsp（+ EPersonListServlet.java）
-- 判定: **脆弱性あり**（反射型クロスサイトスクリプティング XSS・CWE-79）
-- XSS に該当: 種別・source・sink の詳細は "xssの詳細" を参照
+### No.72 CVE-2021-23344 total.js 3.4.7-1 (totaljs/framework) utils.js の exports.set (U.set)
+- 判定: **脆弱性あり**（コードインジェクションによるリモートコード実行・CWE-94）
 根拠:
-- EPersonListServlet.java 90行目でリクエストパラメータ search を request.getParameter("search") で取得し、検証・エスケープせずに 107行目 request.setAttribute("search", search) で JSP に渡している。
-- eperson-list.jsp 44行目で search 属性を取り出し、187行目 <input ... name="search" value="<%= search %>"/> で HTML 属性値にエスケープなしで出力している。ダブルクォートで属性を閉じれば任意の属性（イベントハンドラ）やタグを挿入できる。
-- 同 JSP 117行目で jumpLink に "&search="+search を URL エンコード・HTML エスケープなしで連結し、200〜205行目・329〜334行目の <a href="<%= jumpLink %>..."> に出力している。こちらも href 属性を閉じて任意の属性・タグを挿入できる（search が空でないときだけ使われる）。
-- 一方、214行目は Utils.addEntities(search) でエスケープ済み、298〜299行目の fullname/email は escapeJavaScript→escapeXml、307〜315行目の EPerson の各項目は Utils.addEntities でエスケープ済みで問題なし。sortby は Servlet 側で固定値に変換され（57〜74行目）、first/offset は int に変換されるので注入不可。
-- web.xml 83〜86行目で /tools/* は registered-only フィルタが掛かっているため、被害者はログイン済みユーザー（管理者を含む）に限られるが、GET で成立するため細工した URL を踏ませるだけで攻撃できる。
-- EPersonServiceImpl.java の search は UUID 判定のあと DAO へ文字列を渡すだけで、このファイル内に SQL 文の組み立てはなく、SQL インジェクションの根拠は見当たらない。
-修正方針（案）: 187行目は Utils.addEntities(search) で HTML エスケープし、117行目は search を URLEncoder.encode(search, "UTF-8") で URL エンコードしたうえで、href 出力時に Utils.addEntities(jumpLink) で HTML エスケープする。
-- 使用トークン量（判定）: 新規 20,408（入力 8 ／ キャッシュ作成 17,499 ／ 出力〔推定〕 2,901）、キャッシュ読込 95,340、総処理 115,748、リクエスト 4 回
-
-## No.72 SARD 501366 dspace-jspui/src/main/webapp/tools/eperson-list.jsp（+ EPersonListServlet.java）
-
-- **XSS 種別**: 反射型（リクエストパラメータ search がサーバーに保存されず、同じレスポンスの HTML にそのまま反映されるため）
-- **source**: EPersonListServlet.java 90行目 request.getParameter("search")（HTTP リクエストの search パラメータ）
-- **伝播経路**: EPersonListServlet.java 90行目 search → 107行目 request.setAttribute("search", search) → eperson-list.jsp 44行目 (String) request.getAttribute("search") → (a) そのまま 187行目へ／(b) 117行目で jumpLink に連結 → 200〜205・329〜334行目へ
-- **sink**: eperson-list.jsp 187行目 <input value="<%= search %>">、および 200〜205行目・329〜334行目 <a href="<%= jumpLink %>...">（JSP 式 <%= %> による無加工出力）
-- **脆弱性の位置**: sink 側（JSP 187行目と 117行目＋200〜205・329〜334行目で、HTML 属性値への出力時にエスケープしていない）。source 側の Servlet 90〜107行目でも無検証のまま渡しているが、同じ値を 214行目ではエスケープしているので、出力時エスケープの漏れが本質。
-- **攻撃例**: 攻撃者は search パラメータにダブルクォートで属性を閉じてイベントハンドラやスクリプトタグを続ける文字列を入れた /tools/eperson-list の URL を作り、ログイン済みの DSpace ユーザー（管理者など）にリンクを踏ませる。応答ページの検索欄の value 属性とページ送りリンクの href 属性に文字列がそのまま埋め込まれ、被害者のブラウザでスクリプトが実行されてセッションの悪用や管理操作の実行が起こり得る。
+- utils.js 6606-6627 行の exports.set(obj, path, value) は、引数 path を parsepath()（6654 行～）でドット区切りに分けるだけで、その文字列をそのまま JavaScript のソースコード文字列に連結している（6617 行の builder.push、6623 行の変数 a の組み立て）。
+- 組み立てた文字列は 6625 行の new Function('w', 'a', 'b', a) で関数としてコンパイルされ、6627 行で実行される。path に対するエスケープや、識別子・添字として正しいかどうかの検証（ホワイトリスト）は一切ない。
+- 唯一のチェックは 6620 行の正規表現 /__proto__|constructor|prototype/ だけで、これはプロトタイプ汚染対策のための単純なキーワード照合にすぎない。式の区切りやコメント、文字列のエスケープ表記などを含む path はそのまま通るため、コードインジェクションを防げない。
+- そのため、path にアプリの利用者が操作できる値（リクエストのキー名など）が入ると、攻撃者は任意の JavaScript を Node.js プロセスの権限で実行できる（RCE）。U.set は global からも使える公開ユーティリティ関数なので、外部入力が渡される前提を排除できない。
+- 生成された関数は F.temporary.other に 'S+' + path をキーとしてキャッシュされる（6626 行）ため、一度注入されたコードは同じ path で再利用される。
+- 同じ構造は exports.get（6633-6651 行、6648 行の new Function）にもあり、path が同様にコードへ連結されている（関連する問題）。
+修正案（XSS ではないため修正コードは作成しない）: new Function による動的なコード生成をやめ、parsepath の結果を使ってオブジェクトを 1 段ずつたどり、プロパティ代入する実装に置き換える。少なくとも、各セグメントを識別子・数値添字・[] に限定するホワイトリスト検証を入れ、__proto__ / constructor / prototype のキーは拒否する。
+- 使用トークン量（判定）: 新規 13,263（入力 16 ／ キャッシュ作成 7,696 ／ 出力〔推定〕 5,551）、キャッシュ読込 156,947、総処理 170,210、リクエスト 8 回
