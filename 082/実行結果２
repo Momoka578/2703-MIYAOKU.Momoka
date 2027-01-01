@@ -1,0 +1,20 @@
+## No.82 CVE-2019-10744 lodash 4.17.11（lodash.js、prePatch 1f8ea07）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10744.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（プロトタイプ汚染 CWE-1321／CWE-915。汚染を足がかりに _.template でコード注入 CWE-94 に至る。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠（対象: https://raw.githubusercontent.com/lodash/lodash/1f8ea07746963a535385a5befc19fa687a627d2b/lodash.js、VERSION '4.17.11'）:
+  - 1. safeGet（lodash.js 6599-6609 行）は `__proto__` と「値が関数の constructor」だけを除外し、6608 行 `return object[key];` でそれ以外のキーは継承プロパティも含めてそのまま返す。キーが自前プロパティかどうか（hasOwnProperty）も、`prototype` キーも確認していない。
+     - このため _.defaultsDeep（12822-12825 行）→ mergeWith → baseMerge（3586-3606 行）→ baseMergeDeep（3623-3683 行、3624 行で objValue = safeGet(object, key)）→ customDefaultsMerge（5567-5575 行）の流れで、受け側 {} が継承している組み込み関数（Object.prototype.toString、valueOf、hasOwnProperty など）がそのまま objValue になり、5571 行の baseMerge(objValue, srcValue, …) で攻撃者の JSON の中身が全オブジェクト共有の組み込み関数に書き込まれる。
+     - 実測（$R/bench/pp_test.js）: _.defaultsDeep({}, JSON.parse('{"toString":{"x":"yes"}}')) の後に Object.prototype.toString.x === 'yes' となる（グローバルな組み込みオブジェクトの改変）。
+     - 一方、有名な形の {"constructor":{"prototype":{...}}} と {"__proto__":{...}} は、この版の safeGet の constructor／__proto__ の確認で止まり、_.merge／_.defaultsDeep では Object.prototype は汚染されなかった（実測）。
+  - 2. baseSet（3955-3983 行）はパスの各キーに `__proto__`／`constructor`／`prototype` の確認がない。3971 行 `objValue = nested[key]` で継承値（Object.prototype や Object）をたどり、3979 行 assignValue → 2549 行 `object[key] = value` で Object.prototype に書き込む。_.set（13659 行）、_.setWith（13687 行）、_.zipObjectDeep（8664 行）がこれを使う。
+     - 実測: _.set({}, '__proto__.polluted', 'yes')、_.set({}, 'constructor.prototype.polluted', 'yes')、_.zipObjectDeep(['__proto__.polluted'], ['yes']) のいずれでも ({}).polluted === 'yes'。
+     - 入力: パス（キー名）を外部の JSON のキーやクエリ文字列から作るアプリで、攻撃者が `__proto__.xxx` や `constructor.prototype.xxx` を渡すと、プロセス内のすべてのオブジェクトに既定値が生える（認可フラグの偽装、例外による DoS など）。
+  - 3. 汚染からコード注入（CWE-94）への連鎖: _.template（14756 行〜）は 14766 行で options を assignInWith（継承プロパティも読む）で作り、14787-14791 行で `'sourceURL' in options` が真なら options.sourceURL を改行の除去なしに `//# sourceURL=` のコメントへ連結し、14851 行 Function(importsKeys, sourceURL + 'return ' + source) で実行する。14822・14832 行の options.variable も無検査で関数の引数部に連結される。
+     - 実測（$R/bench/chain_test.js）: _.set({}, '__proto__.sourceURL', '改行＋任意の JS') の後に、無関係な _.template('hello')() を呼ぶだけで注入した JS が実行された。
+     - ベンチマーク JSON が示す位置（lodash.js 6608 行、Code injection）は、この safeGet の継承値の返却に当たる。
+  - 修正案（log のみ）: safeGet で `key == '__proto__'` に加え、`constructor`／`prototype` も（値の型によらず）除外し、継承プロパティは返さない（hasOwnProperty で自前プロパティだけ返す）。baseSet でもパス中の `__proto__`／`constructor`／`prototype` を拒否する。_.template では sourceURL の改行を空白に置き換え、variable は識別子として妥当か検査し、options は自前プロパティだけを読む。
+- 使用トークン量（判定）: 新規 40,064（入力 26 ／ キャッシュ作成 24,918 ／ 出力〔推定〕 15,120）、キャッシュ読込 383,958、総処理 424,022、リクエスト 13 回（出力の記録値 14,790）
+- 注記（親）: 途中で止まった実行（16:36、使用量の上限の 2 回目）の後、新しいエージェントで最初からやり直した結果（中断した実行.txt）。
+
+---
