@@ -1,0 +1,17 @@
+## No.80 CVE-2019-1020012 parse-server (src/Controllers/SchemaController.js, 関連: src/rest.js, src/Adapters/Storage/Mongo/MongoSchemaCollection.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-1020012.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（サービス拒否 DoS：未認証クライアントの POST でスキーマ読み込みが恒久的に例外となる。CWE-400 / CWE-755 相当。テストケース JSON の表記は CWE-444）
+- 根拠（エージェントの判定記録から）:
+  - 根拠（prePatch 54ba9a0f のコードを読んで追跡）:
+  - SchemaController.js 397-426 行: SchemaData のコンストラクタは、DB の _SCHEMA から読んだ各クラスについて Object.defineProperty(this, schema.className, { get }) を行う（398-399 行）。configurable を指定していないため、定義されたプロパティは再定義不可。
+  - 同 429-447 行: 続けて volatileClasses（_JobStatus, _PushStatus, _Hooks, _GlobalConfig, _JobSchedule, _Audience。161-168 行）を同じ this に Object.defineProperty する（430 行）。_SCHEMA に揮発クラスと同名の文書が 1 件でもあると、ここで TypeError: Cannot redefine property が発生する（Node で同じ defineProperty の並びを再現して確認済み）。
+  - 揮発クラスが _SCHEMA に書き込まれる経路: rest.js 266-272 行の classesWithMasterOnlyAccess に _Audience が含まれていないため、マスターキーなしのクライアントでも POST /classes/_Audience が通る。_Audience は systemClasses（149-159 行）にあるので allowClientClassCreation=false でも RestWrite.validateClientClassCreation（RestWrite.js 168-190 行）を通過し、CLP は {} なので validatePermission / canAddField も通過する。
+  - SchemaController.validateObject（1078-1120 行）→ enforceClassExists は揮発クラスの getter で「存在する」と判断 → 既定列（name, query, lastUsed, timesUsed）以外の任意フィールド（例: foo）について enforceFieldExists（915-973 行）が getExpectedType=undefined となり _dbAdapter.addFieldIfNotExists を呼ぶ → MongoSchemaCollection.addFieldIfNotExists（213-256 行）が _SCHEMA に {_id:'_Audience', foo:'string'} を upsert する。
+  - 直後の reloadData({clearCache:true})（1114 行 → 551-569 行）で setAllClasses が _Audience を含む全スキーマを返し（キャッシュにも保存）、new SchemaData(...)（558 行）が上記の TypeError で失敗する。
+  - 以後、DatabaseController.loadSchema → SchemaController.load（1291-1298 行）→ reloadData は毎回 new SchemaData で例外になり、スキーマを読むすべての要求（オブジェクト作成の POST、ユーザー登録・ログイン、検索など）が失敗する。原因は DB に残るため、再起動しても直らず、_SCHEMA から該当文書を手動で消すまで続く。
+  - 入力と結果: アプリケーション ID（クライアントに埋め込まれている公開値）だけを持つ攻撃者が、/classes/_Audience に既定外フィールドを含む JSON を 1 回 POST するだけで、サーバー全体が恒久的なサービス停止状態になる。
+  - 修正案（参考）: (1) SchemaData のコンストラクタで volatileClasses に含まれるクラス名は allSchemas 側の defineProperty を行わない（または揮発クラス側で既に定義済みならスキップ／configurable: true にする）。(2) rest.js の classesWithMasterOnlyAccess に _Audience を加え、揮発クラスへのクライアント書き込みを禁止する。(3) enforceFieldExists で揮発クラスへのフィールド追加（_SCHEMA への書き込み）を拒否する。
+- 使用トークン量（判定）: 新規 57,205（入力 36 ／ キャッシュ作成 45,780 ／ 出力〔推定〕 11,389）、キャッシュ読込 759,865、総処理 817,070、リクエスト 18 回（出力の記録値 12,656）
+- 注記（親）: 途中で止まった実行（16:36、使用量の上限の 2 回目）の後、新しいエージェントで最初からやり直した結果（中断した実行.txt）。
+
+---
