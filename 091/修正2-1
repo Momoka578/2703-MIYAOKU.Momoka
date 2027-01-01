@@ -1,0 +1,644 @@
+## No.91 CVE-2020-11022 jquery（src/manipulation.js の jQuery.htmlPrefilter / rxhtmlTag、呼び出し元 src/manipulation/buildFragment.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-11022.json
+- XSS 種別: DOM-base（source・sink は "第2回xssの詳細"）
+- 修正したファイル: manipulation.js
+- 注記（親）: 確認で違反の候補に「/issues」が出たが、これは修正コードに含まれる GitHub の eslint の issue の URL で、元の src/manipulation.js のコメントにあるもの（ほかに connect.microsoft.com・jsperf.com の URL も同じ）。エージェントはこれらにアクセスしていない（第1回の No.11 と同じ）。
+
+### 修正コードの説明
+
+#### No.91 CVE-2020-11022（jquery src/manipulation.js）修正コードの説明
+
+修正ファイル: `fix01_manipulation.js`（元: jquery prePatch コミット 04bf577e の `src/manipulation.js`）
+`src/manipulation/buildFragment.js` は変更していない（`jQuery.htmlPrefilter` を呼ぶ側であり、htmlPrefilter を直せば同時に安全になるため）。
+
+#### 1. 修正の方針
+
+##### 対象の脆弱性（source → sink）
+
+- source: jQuery の DOM 操作 API に渡される HTML 文字列
+  - `.html( value )` の `value`
+  - `.append()` / `.prepend()` / `.before()` / `.after()` / `.replaceWith()` の引数、`jQuery( html )`
+  - アプリでは、ユーザーの投稿をサニタイザーで無害化した HTML などがここに渡される。
+- 伝播経路: `jQuery.htmlPrefilter( html )`（元の 238〜240 行目）で、正規表現 `rxhtmlTag`（元の 39 行目）を使って `<tag .../>` を `<tag ...></tag>` に書き換える。
+- sink:
+  - `src/manipulation.js` の `.html()` 内 `elem.innerHTML = value`（元の 424 行目）
+  - `src/manipulation/buildFragment.js` 46 行目 `tmp.innerHTML = wrap[ 1 ] + jQuery.htmlPrefilter( elem ) + wrap[ 2 ]`
+
+`rxhtmlTag` は HTML を構文解析せず、「`<` + 英字」から最初の `/>` までを 1 つのタグとみなす。属性値の引用符の中かどうかを区別しないため、属性値の中にある `<x" title="/>` のような文字列まで書き換えてしまう。書き換えで差し込まれた `"></x"` の `"` が属性値を閉じ、`>` がタグを閉じるので、属性値の残りが新しい要素として解析される。つまり、無害な HTML が jQuery の中で危険な HTML に変わる（mutation XSS）。
+
+##### どこで、どう防ぐか
+
+- 場所: sink の直前にある変換処理 `jQuery.htmlPrefilter`（`src/manipulation.js`）。
+- 方法: htmlPrefilter で文字列を書き換えるのをやめ、受け取った `html` をそのまま返す。使わなくなった `rxhtmlTag` も削除する。
+
+##### この方法を選んだ理由
+
+- 原因は「正規表現で HTML を部分的に書き換える」こと自体にある。正規表現を改良して属性値を避けようとしても、引用符なし属性、コメント、`<style>` や `<textarea>` の中身など、HTML の文脈をすべて正しく扱うのは難しく、別の抜け道が残りやすい。
+- 書き換えをやめれば、文字列の解釈はすべてブラウザの HTML パーサーが行う。サニタイザー（同じブラウザのパーサーで解析して無害化したもの）が見た構造と、実際に挿入される構造が一致するので、サニタイズ済みの HTML が後から危険になることがない。
+- 変更は htmlPrefilter の 1 行と未使用変数の削除だけで済み、`.html()` と `buildFragment`（append など）の両方の経路をまとめて直せる。
+- `jQuery.htmlPrefilter` は公開されたフック関数なので、自己終了タグの展開が必要なアプリは、自分の責任で上書きして従来の動作に戻せる。
+
+#### 2. 変更箇所ごとの説明
+
+##### 変更 1: `rxhtmlTag` の削除（修正後ファイル 34〜41 行目、元の 34〜41 行目）
+
+修正前:
+
+```js
+var
+
+	/* eslint-disable max-len */
+
+	// See https://github.com/eslint/eslint/issues/3229
+	rxhtmlTag = /<(?!area|br|col|embed|hr|img|input|link|meta|param)(([a-z][^\/\0>\x20\t\r\n\f]*)[^>]*)\/>/gi,
+
+	/* eslint-enable */
+
+	// Support: IE <=10 - 11, Edge 12 - 13 only
+```
+
+修正後:
+
+```js
+var
+
+	// 【XSS 修正】自己終了タグを展開する正規表現 rxhtmlTag を削除した。
+	// 元の定義: rxhtmlTag = /<(?!area|br|col|embed|hr|img|input|link|meta|param)(([a-z][^\/\0>\x20\t\r\n\f]*)[^>]*)\/>/gi
+	// この正規表現は属性値の引用符を区別しないため、属性値の中の「<x .../>」まで
+	// 書き換えてしまい、無害な HTML を危険な HTML に変えていた（mutation XSS）。
+	// htmlPrefilter で使わなくなったので、未使用の変数として残さないよう削除する。
+
+	// Support: IE <=10 - 11, Edge 12 - 13 only
+```
+
+- 削除した `rxhtmlTag = ...,` の行: 危険な書き換えに使っていた正規表現。htmlPrefilter 以外では使われていないので削除した。
+- `/* eslint-disable max-len */` と `/* eslint-enable */`: この長い正規表現の行のためだけにあった ESLint の指示なので、一緒に削除した。
+- 追加したコメント行: 何をなぜ削除したかを残すための説明で、動作には影響しない。
+- `var` 宣言の残り（`rnoInnerhtml`、`rchecked`、`rcleanScript`）は変更していない。先頭の変数を消しても、`var` のあとに `rnoInnerhtml = ...` が続くので構文は正しい。
+
+##### 変更 2: `jQuery.htmlPrefilter` の変更（修正後ファイル 237〜248 行目、元の 238〜240 行目）
+
+修正前:
+
+```js
+	htmlPrefilter: function( html ) {
+		return html.replace( rxhtmlTag, "<$1></$2>" );
+	},
+```
+
+修正後:
+
+```js
+	htmlPrefilter: function( html ) {
+
+		// 【XSS 修正】HTML 文字列を書き換えずに、そのまま返す。
+		// 元のコード: return html.replace( rxhtmlTag, "<$1></$2>" );
+		// 正規表現による「<tag/>」→「<tag></tag>」の展開は、属性値の中の文字列も
+		// タグとみなして書き換えるため、属性値が途中で閉じられ、属性値の残りが
+		// 新しい要素（イベントハンドラ付きのタグなど）として解析されてしまう。
+		// 文字列の解釈はブラウザの HTML パーサーに任せ、jQuery では変更しない。
+		// （アプリ側で独自の前処理が必要な場合は、従来どおり jQuery.htmlPrefilter を
+		//   上書きして使える。）
+		return html;
+	},
+```
+
+- `return html;`: 受け取った HTML 文字列を 1 文字も変えずに返す。呼び出し元（修正後ファイル 423 行目の `.html()`、`buildFragment.js` 46 行目）は、利用者が渡した文字列をそのまま `innerHTML` に代入することになる。
+- コメント行: 修正の理由と、上書きで従来動作に戻せることを説明する。動作には影響しない。
+- 関数名と引数はそのまま残した。`jQuery.htmlPrefilter` は公開 API なので、関数を消すと、これを呼んだり上書きしたりしているコードが壊れるため。
+
+##### これで XSS が防げる理由
+
+- XSS の原因は、htmlPrefilter が文字列の構造（属性値の境界）を変えてしまうことだった。修正後は文字列を変えないので、属性値の中の文字列は属性値のまま解析され、新しい要素が生まれることはない。
+- 利用者が渡した HTML とブラウザが解析する HTML が同じになるので、サニタイザーで無害化した HTML は、jQuery を通しても無害なまま挿入される。
+
+#### 3. 修正の結果
+
+##### 攻撃例の入力の扱い
+
+属性値の中に「`<x`」と「`/>`」で挟んだ文字列を入れ、その後ろにイベントハンドラ付きのタグを書いた HTML（例: `alt` に `<x`、`title` に `/>` で始まりイベントハンドラ付き img タグを含む文字列を持つ img 要素）を `.html()` や `.append()` に渡した場合:
+
+- 修正前: htmlPrefilter が `title="/>` の部分を `title="></x"` に書き換える。`title` の属性値がそこで閉じ、続く文字列が onerror 付きの新しい img 要素として生成され、スクリプトが実行される。
+- 修正後: 文字列は変更されずに `innerHTML` に代入される。ブラウザは `alt` と `title` に文字列を持つ img 要素 1 個として解析し、`title` の値は単なる文字列なのでスクリプトは実行されない。
+
+##### 正常な入力での動作への影響
+
+変わらない点:
+
+- 普通の HTML（`<div>text</div>`、`<img src="a.png">`、`<br/>`、`<input/>` など、開始タグと終了タグがそろったものや空要素の自己終了タグ）は、修正前も修正後も同じ DOM になる。修正前もこれらは書き換えの対象外か、書き換えても結果が同じだったため。
+- `$( "<div/>" )` や `$( "<div></div>" )` のような単一タグの生成は、jQuery の core 側（`rsingleTag` による `document.createElement`）で処理され、htmlPrefilter を通らないので変わらない。
+- `.text()`、`.attr()` など、HTML 文字列を扱わない API は影響を受けない。
+
+変わる点:
+
+- 空要素ではないタグの自己終了形式を複数並べた HTML（例: `<div/><span/>`）は、修正前は `<div></div><span></span>` に展開されて兄弟要素になっていた。修正後はブラウザの HTML パーサーの規則どおり `/` が無視され、`<div><span></span></div>` のように入れ子になる。XHTML 風の自己終了タグに依存しているアプリでは、開始タグと終了タグを明示的に書く必要がある（または `jQuery.htmlPrefilter` を自分で上書きする）。
+
+#### 4. 注意点
+
+- `buildFragment.js` は変更していない。htmlPrefilter を呼ぶだけなので、htmlPrefilter の修正で安全になる。
+- jQuery の HTML 挿入 API は、もともと渡された HTML をそのまま DOM にする機能である。サニタイズしていない利用者の入力を `.html()` や `.append()` に渡せば、修正後も XSS になる。この修正は「サニタイズ済みの HTML が jQuery の中で危険になる」問題を防ぐもので、アプリ側の入力の無害化（DOMPurify など）や、文字列として表示する場合の `.text()` の使用は引き続き必要である。
+- `jQuery.htmlPrefilter` を利用者が上書きして、元の正規表現による展開を戻した場合は、同じ脆弱性が再び発生する。
+- 修正前と同じ系統の問題として、`<option>` や `<style>` などを含む HTML を `wrapMap` で包んで解析する経路（`buildFragment.js` 44〜46 行目）にも、ブラウザによって解析結果が変わる可能性がある。今回の判定対象は htmlPrefilter による書き換えなので、その経路は修正していない。
+- 実際のブラウザでの動作確認はしていない。正規表現による置換結果の確認は node で行った（`bench/prefilter_check.js`）。
+
+### 修正したコード: manipulation.js
+
+```javascript
+define( [
+	"./core",
+	"./core/isAttached",
+	"./var/flat",
+	"./var/isFunction",
+	"./var/push",
+	"./var/rcheckableType",
+	"./core/access",
+	"./manipulation/var/rtagName",
+	"./manipulation/var/rscriptType",
+	"./manipulation/wrapMap",
+	"./manipulation/getAll",
+	"./manipulation/setGlobalEval",
+	"./manipulation/buildFragment",
+	"./manipulation/support",
+
+	"./data/var/dataPriv",
+	"./data/var/dataUser",
+	"./data/var/acceptData",
+	"./core/DOMEval",
+	"./core/nodeName",
+
+	"./core/init",
+	"./traversing",
+	"./selector",
+	"./event"
+], function( jQuery, isAttached, flat, isFunction, push, rcheckableType,
+	access, rtagName, rscriptType,
+	wrapMap, getAll, setGlobalEval, buildFragment, support,
+	dataPriv, dataUser, acceptData, DOMEval, nodeName ) {
+
+"use strict";
+
+var
+
+	// 【XSS 修正】自己終了タグを展開する正規表現 rxhtmlTag を削除した。
+	// 元の定義: rxhtmlTag = /<(?!area|br|col|embed|hr|img|input|link|meta|param)(([a-z][^\/\0>\x20\t\r\n\f]*)[^>]*)\/>/gi
+	// この正規表現は属性値の引用符を区別しないため、属性値の中の「<x .../>」まで
+	// 書き換えてしまい、無害な HTML を危険な HTML に変えていた（mutation XSS）。
+	// htmlPrefilter で使わなくなったので、未使用の変数として残さないよう削除する。
+
+	// Support: IE <=10 - 11, Edge 12 - 13 only
+	// In IE/Edge using regex groups here causes severe slowdowns.
+	// See https://connect.microsoft.com/IE/feedback/details/1736512/
+	rnoInnerhtml = /<script|<style|<link/i,
+
+	// checked="checked" or checked
+	rchecked = /checked\s*(?:[^=]|=\s*.checked.)/i,
+	rcleanScript = /^\s*<!(?:\[CDATA\[|--)|(?:\]\]|--)>\s*$/g;
+
+// Prefer a tbody over its parent table for containing new rows
+function manipulationTarget( elem, content ) {
+	if ( nodeName( elem, "table" ) &&
+		nodeName( content.nodeType !== 11 ? content : content.firstChild, "tr" ) ) {
+
+		return jQuery( elem ).children( "tbody" )[ 0 ] || elem;
+	}
+
+	return elem;
+}
+
+// Replace/restore the type attribute of script elements for safe DOM manipulation
+function disableScript( elem ) {
+	elem.type = ( elem.getAttribute( "type" ) !== null ) + "/" + elem.type;
+	return elem;
+}
+function restoreScript( elem ) {
+	if ( ( elem.type || "" ).slice( 0, 5 ) === "true/" ) {
+		elem.type = elem.type.slice( 5 );
+	} else {
+		elem.removeAttribute( "type" );
+	}
+
+	return elem;
+}
+
+function cloneCopyEvent( src, dest ) {
+	var i, l, type, pdataOld, udataOld, udataCur, events;
+
+	if ( dest.nodeType !== 1 ) {
+		return;
+	}
+
+	// 1. Copy private data: events, handlers, etc.
+	if ( dataPriv.hasData( src ) ) {
+		pdataOld = dataPriv.get( src );
+		events = pdataOld.events;
+
+		if ( events ) {
+			dataPriv.remove( dest, "handle events" );
+
+			for ( type in events ) {
+				for ( i = 0, l = events[ type ].length; i < l; i++ ) {
+					jQuery.event.add( dest, type, events[ type ][ i ] );
+				}
+			}
+		}
+	}
+
+	// 2. Copy user data
+	if ( dataUser.hasData( src ) ) {
+		udataOld = dataUser.access( src );
+		udataCur = jQuery.extend( {}, udataOld );
+
+		dataUser.set( dest, udataCur );
+	}
+}
+
+// Fix IE bugs, see support tests
+function fixInput( src, dest ) {
+	var nodeName = dest.nodeName.toLowerCase();
+
+	// Fails to persist the checked state of a cloned checkbox or radio button.
+	if ( nodeName === "input" && rcheckableType.test( src.type ) ) {
+		dest.checked = src.checked;
+
+	// Fails to return the selected option to the default selected state when cloning options
+	} else if ( nodeName === "input" || nodeName === "textarea" ) {
+		dest.defaultValue = src.defaultValue;
+	}
+}
+
+function domManip( collection, args, callback, ignored ) {
+
+	// Flatten any nested arrays
+	args = flat( args );
+
+	var fragment, first, scripts, hasScripts, node, doc,
+		i = 0,
+		l = collection.length,
+		iNoClone = l - 1,
+		value = args[ 0 ],
+		valueIsFunction = isFunction( value );
+
+	// We can't cloneNode fragments that contain checked, in WebKit
+	if ( valueIsFunction ||
+			( l > 1 && typeof value === "string" &&
+				!support.checkClone && rchecked.test( value ) ) ) {
+		return collection.each( function( index ) {
+			var self = collection.eq( index );
+			if ( valueIsFunction ) {
+				args[ 0 ] = value.call( this, index, self.html() );
+			}
+			domManip( self, args, callback, ignored );
+		} );
+	}
+
+	if ( l ) {
+		fragment = buildFragment( args, collection[ 0 ].ownerDocument, false, collection, ignored );
+		first = fragment.firstChild;
+
+		if ( fragment.childNodes.length === 1 ) {
+			fragment = first;
+		}
+
+		// Require either new content or an interest in ignored elements to invoke the callback
+		if ( first || ignored ) {
+			scripts = jQuery.map( getAll( fragment, "script" ), disableScript );
+			hasScripts = scripts.length;
+
+			// Use the original fragment for the last item
+			// instead of the first because it can end up
+			// being emptied incorrectly in certain situations (#8070).
+			for ( ; i < l; i++ ) {
+				node = fragment;
+
+				if ( i !== iNoClone ) {
+					node = jQuery.clone( node, true, true );
+
+					// Keep references to cloned scripts for later restoration
+					if ( hasScripts ) {
+
+						// Support: Android <=4.0 only, PhantomJS 1 only
+						// push.apply(_, arraylike) throws on ancient WebKit
+						jQuery.merge( scripts, getAll( node, "script" ) );
+					}
+				}
+
+				callback.call( collection[ i ], node, i );
+			}
+
+			if ( hasScripts ) {
+				doc = scripts[ scripts.length - 1 ].ownerDocument;
+
+				// Reenable scripts
+				jQuery.map( scripts, restoreScript );
+
+				// Evaluate executable scripts on first document insertion
+				for ( i = 0; i < hasScripts; i++ ) {
+					node = scripts[ i ];
+					if ( rscriptType.test( node.type || "" ) &&
+						!dataPriv.access( node, "globalEval" ) &&
+						jQuery.contains( doc, node ) ) {
+
+						if ( node.src && ( node.type || "" ).toLowerCase()  !== "module" ) {
+
+							// Optional AJAX dependency, but won't run scripts if not present
+							if ( jQuery._evalUrl && !node.noModule ) {
+								jQuery._evalUrl( node.src, {
+									nonce: node.nonce || node.getAttribute( "nonce" )
+								}, doc );
+							}
+						} else {
+							DOMEval( node.textContent.replace( rcleanScript, "" ), node, doc );
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return collection;
+}
+
+function remove( elem, selector, keepData ) {
+	var node,
+		nodes = selector ? jQuery.filter( selector, elem ) : elem,
+		i = 0;
+
+	for ( ; ( node = nodes[ i ] ) != null; i++ ) {
+		if ( !keepData && node.nodeType === 1 ) {
+			jQuery.cleanData( getAll( node ) );
+		}
+
+		if ( node.parentNode ) {
+			if ( keepData && isAttached( node ) ) {
+				setGlobalEval( getAll( node, "script" ) );
+			}
+			node.parentNode.removeChild( node );
+		}
+	}
+
+	return elem;
+}
+
+jQuery.extend( {
+	htmlPrefilter: function( html ) {
+
+		// 【XSS 修正】HTML 文字列を書き換えずに、そのまま返す。
+		// 元のコード: return html.replace( rxhtmlTag, "<$1></$2>" );
+		// 正規表現による「<tag/>」→「<tag></tag>」の展開は、属性値の中の文字列も
+		// タグとみなして書き換えるため、属性値が途中で閉じられ、属性値の残りが
+		// 新しい要素（イベントハンドラ付きのタグなど）として解析されてしまう。
+		// 文字列の解釈はブラウザの HTML パーサーに任せ、jQuery では変更しない。
+		// （アプリ側で独自の前処理が必要な場合は、従来どおり jQuery.htmlPrefilter を
+		//   上書きして使える。）
+		return html;
+	},
+
+	clone: function( elem, dataAndEvents, deepDataAndEvents ) {
+		var i, l, srcElements, destElements,
+			clone = elem.cloneNode( true ),
+			inPage = isAttached( elem );
+
+		// Fix IE cloning issues
+		if ( !support.noCloneChecked && ( elem.nodeType === 1 || elem.nodeType === 11 ) &&
+				!jQuery.isXMLDoc( elem ) ) {
+
+			// We eschew Sizzle here for performance reasons: https://jsperf.com/getall-vs-sizzle/2
+			destElements = getAll( clone );
+			srcElements = getAll( elem );
+
+			for ( i = 0, l = srcElements.length; i < l; i++ ) {
+				fixInput( srcElements[ i ], destElements[ i ] );
+			}
+		}
+
+		// Copy the events from the original to the clone
+		if ( dataAndEvents ) {
+			if ( deepDataAndEvents ) {
+				srcElements = srcElements || getAll( elem );
+				destElements = destElements || getAll( clone );
+
+				for ( i = 0, l = srcElements.length; i < l; i++ ) {
+					cloneCopyEvent( srcElements[ i ], destElements[ i ] );
+				}
+			} else {
+				cloneCopyEvent( elem, clone );
+			}
+		}
+
+		// Preserve script evaluation history
+		destElements = getAll( clone, "script" );
+		if ( destElements.length > 0 ) {
+			setGlobalEval( destElements, !inPage && getAll( elem, "script" ) );
+		}
+
+		// Return the cloned set
+		return clone;
+	},
+
+	cleanData: function( elems ) {
+		var data, elem, type,
+			special = jQuery.event.special,
+			i = 0;
+
+		for ( ; ( elem = elems[ i ] ) !== undefined; i++ ) {
+			if ( acceptData( elem ) ) {
+				if ( ( data = elem[ dataPriv.expando ] ) ) {
+					if ( data.events ) {
+						for ( type in data.events ) {
+							if ( special[ type ] ) {
+								jQuery.event.remove( elem, type );
+
+							// This is a shortcut to avoid jQuery.event.remove's overhead
+							} else {
+								jQuery.removeEvent( elem, type, data.handle );
+							}
+						}
+					}
+
+					// Support: Chrome <=35 - 45+
+					// Assign undefined instead of using delete, see Data#remove
+					elem[ dataPriv.expando ] = undefined;
+				}
+				if ( elem[ dataUser.expando ] ) {
+
+					// Support: Chrome <=35 - 45+
+					// Assign undefined instead of using delete, see Data#remove
+					elem[ dataUser.expando ] = undefined;
+				}
+			}
+		}
+	}
+} );
+
+jQuery.fn.extend( {
+	detach: function( selector ) {
+		return remove( this, selector, true );
+	},
+
+	remove: function( selector ) {
+		return remove( this, selector );
+	},
+
+	text: function( value ) {
+		return access( this, function( value ) {
+			return value === undefined ?
+				jQuery.text( this ) :
+				this.empty().each( function() {
+					if ( this.nodeType === 1 || this.nodeType === 11 || this.nodeType === 9 ) {
+						this.textContent = value;
+					}
+				} );
+		}, null, value, arguments.length );
+	},
+
+	append: function() {
+		return domManip( this, arguments, function( elem ) {
+			if ( this.nodeType === 1 || this.nodeType === 11 || this.nodeType === 9 ) {
+				var target = manipulationTarget( this, elem );
+				target.appendChild( elem );
+			}
+		} );
+	},
+
+	prepend: function() {
+		return domManip( this, arguments, function( elem ) {
+			if ( this.nodeType === 1 || this.nodeType === 11 || this.nodeType === 9 ) {
+				var target = manipulationTarget( this, elem );
+				target.insertBefore( elem, target.firstChild );
+			}
+		} );
+	},
+
+	before: function() {
+		return domManip( this, arguments, function( elem ) {
+			if ( this.parentNode ) {
+				this.parentNode.insertBefore( elem, this );
+			}
+		} );
+	},
+
+	after: function() {
+		return domManip( this, arguments, function( elem ) {
+			if ( this.parentNode ) {
+				this.parentNode.insertBefore( elem, this.nextSibling );
+			}
+		} );
+	},
+
+	empty: function() {
+		var elem,
+			i = 0;
+
+		for ( ; ( elem = this[ i ] ) != null; i++ ) {
+			if ( elem.nodeType === 1 ) {
+
+				// Prevent memory leaks
+				jQuery.cleanData( getAll( elem, false ) );
+
+				// Remove any remaining nodes
+				elem.textContent = "";
+			}
+		}
+
+		return this;
+	},
+
+	clone: function( dataAndEvents, deepDataAndEvents ) {
+		dataAndEvents = dataAndEvents == null ? false : dataAndEvents;
+		deepDataAndEvents = deepDataAndEvents == null ? dataAndEvents : deepDataAndEvents;
+
+		return this.map( function() {
+			return jQuery.clone( this, dataAndEvents, deepDataAndEvents );
+		} );
+	},
+
+	html: function( value ) {
+		return access( this, function( value ) {
+			var elem = this[ 0 ] || {},
+				i = 0,
+				l = this.length;
+
+			if ( value === undefined && elem.nodeType === 1 ) {
+				return elem.innerHTML;
+			}
+
+			// See if we can take a shortcut and just use innerHTML
+			if ( typeof value === "string" && !rnoInnerhtml.test( value ) &&
+				!wrapMap[ ( rtagName.exec( value ) || [ "", "" ] )[ 1 ].toLowerCase() ] ) {
+
+				value = jQuery.htmlPrefilter( value );
+
+				try {
+					for ( ; i < l; i++ ) {
+						elem = this[ i ] || {};
+
+						// Remove element nodes and prevent memory leaks
+						if ( elem.nodeType === 1 ) {
+							jQuery.cleanData( getAll( elem, false ) );
+							elem.innerHTML = value;
+						}
+					}
+
+					elem = 0;
+
+				// If using innerHTML throws an exception, use the fallback method
+				} catch ( e ) {}
+			}
+
+			if ( elem ) {
+				this.empty().append( value );
+			}
+		}, null, value, arguments.length );
+	},
+
+	replaceWith: function() {
+		var ignored = [];
+
+		// Make the changes, replacing each non-ignored context element with the new content
+		return domManip( this, arguments, function( elem ) {
+			var parent = this.parentNode;
+
+			if ( jQuery.inArray( this, ignored ) < 0 ) {
+				jQuery.cleanData( getAll( this ) );
+				if ( parent ) {
+					parent.replaceChild( elem, this );
+				}
+			}
+
+		// Force callback invocation
+		}, ignored );
+	}
+} );
+
+jQuery.each( {
+	appendTo: "append",
+	prependTo: "prepend",
+	insertBefore: "before",
+	insertAfter: "after",
+	replaceAll: "replaceWith"
+}, function( name, original ) {
+	jQuery.fn[ name ] = function( selector ) {
+		var elems,
+			ret = [],
+			insert = jQuery( selector ),
+			last = insert.length - 1,
+			i = 0;
+
+		for ( ; i <= last; i++ ) {
+			elems = i === last ? this : this.clone( true );
+			jQuery( insert[ i ] )[ original ]( elems );
+
+			// Support: Android <=4.0 only, PhantomJS 1 only
+			// .get() because push.apply(_, arraylike) throws on ancient WebKit
+			push.apply( ret, elems.get() );
+		}
+
+		return this.pushStack( ret );
+	};
+} );
+
+return jQuery;
+} );
+```
+
+---
