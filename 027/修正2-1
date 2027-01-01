@@ -1,0 +1,1066 @@
+# No.27 CVE-2017-16011 jQuery（jquery/jquery prePatch 452e3276、src/core.js の rquickExpr と jQuery.fn.init）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16011.json
+- 判定（第2回）: 脆弱性あり（クロスサイトスクリプティング XSS・CWE-79）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録の「補足（XSS 以外）」の、src/core.js の jQuery.extend( true, ... )（深いコピー）のプロトタイプ汚染（CWE-1321）。XSS は "第2回修正版コード" で直してあり、その修正済みのファイルに XSS 以外の修正を加えた。
+- 修正したファイル: core.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 62,585（入力 12 ／ キャッシュ作成 36,373 ／ 出力〔推定〕 26,200）、キャッシュ読込 183,785、総処理 246,370、リクエスト 6 回（出力の記録値 24,375）
+  - うちコード（取得・読解を含む）: 新規 36,906（入力 8 ／ キャッシュ作成 18,395 ／ 出力〔推定〕 18,503）、キャッシュ読込 95,565、総処理 132,471、リクエスト 4 回（出力の記録値 16,705）
+  - うち説明: 新規 25,679（入力 4 ／ キャッシュ作成 17,978 ／ 出力〔推定〕 7,697）、キャッシュ読込 88,220、総処理 113,899、リクエスト 2 回（出力の記録値 7,670）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後（最終報告）まで）: 新規 16,356（入力 12 ／ キャッシュ作成 9,122 ／ 出力〔推定〕 7,222）、キャッシュ読込 375,305、総処理 391,661、リクエスト 6 回（出力の記録値 6,166）
+- 注記（親）: MARK END の後の確認で、Write ツールが base/core.js の 2 か所（rtrim・trim の正規表現）の \uFEFF のエスケープを BOM の文字そのものに変えていたことにエージェントが気づき、MARK REVISE を書いてから sed でエスケープの表記に戻した（動作は同じ。載せたのは戻した後のファイル。base との差分は追加した 13 行だけ）。
+
+### 修正コードの説明
+
+#### No.27 CVE-2017-16011 jQuery（jquery/jquery prePatch 452e3276）XSS 以外の修正: jQuery.extend のプロトタイプ汚染（CWE-1321）
+
+- 修正ファイル: `fix01_core.js`（src/core.js。XSS 修正済みの `base/core.js` に、XSS 以外の修正を加えたもの）
+- 行番号の表記: 「元」は prePatch の元の src/core.js、「base」は XSS 修正済みファイル（元より 4 行多い）、「修正後」は fix01_core.js の行番号。
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性
+判定の記録の補足にある、`jQuery.extend( true, ... )`（深いコピー）のプロトタイプ汚染（CWE-1321）を防ぐ。
+
+修正前の `jQuery.extend` は、コピー元 `options` のキーを `for ( name in options )` で列挙し、キー名を何も確かめずに `src = target[ name ]` を読んでいた（元 317 行目）。`JSON.parse('{"__proto__": {...}}')` で作ったオブジェクトでは、`"__proto__"` は普通の「自身のプロパティ」になり、for-in で列挙される。このとき次のことが起きる。
+
+1. `src = target[ "__proto__" ]` は、target のプロトタイプ（普通のオブジェクトなら `Object.prototype`、配列なら `Array.prototype`）を返す。
+2. 深いコピーで `copy` が普通のオブジェクトの場合、`jQuery.isPlainObject( Object.prototype )` は true になる（`constructor` を自身のプロパティとして持ち、列挙できるプロパティがないため）。そのため `clone = src`、つまり `clone = Object.prototype` になる（元 332 行目）。`copy` が配列で target が配列の場合は、`jQuery.isArray( Array.prototype )` が true のため `clone = Array.prototype` になる（元 329 行目）。
+3. `jQuery.extend( deep, clone, copy )`（元 336 行目）の再帰で、`Object.prototype`（または `Array.prototype`）に攻撃者のプロパティが書き込まれる。ページ内のすべてのオブジェクトがそのプロパティを継承するため、設定値の判定（`if ( options.isAdmin )` など）や、他のコードの動作が攻撃者の思いどおりに変わる。
+
+##### 防ぐ場所と方法
+`jQuery.extend` のキーの列挙ループ（`for ( name in options )`）の先頭で、キーが `"__proto__"` なら `continue` で読み飛ばす。`src = target[ name ]` を読む前に飛ばすので、target のプロトタイプが `src` や `clone` に入ることがなくなる。
+
+##### この方法を選んだ理由
+- **原因に直接効く**: 普通のオブジェクトや配列の target から、全体で共有される組み込みのプロトタイプ（`Object.prototype`・`Array.prototype`）にたどり着くキーは `"__proto__"` だけである。`"constructor"` は `Object` や `Array` の関数を返すが、関数は `isPlainObject` も `isArray` も通らないので、新しい `{}` が clone になり、汚染にはつながらない（4 の注意点を参照）。そのため `"__proto__"` を止めれば、この経路はふさがる。
+- **深いコピーも浅いコピーも同じ 1 か所で防げる**: 浅いコピーでも `target[ "__proto__" ] = copy` は「プロパティのコピー」ではなく「target のプロトタイプの差し替え」になり、利用者の意図しない動作である。ループの先頭で飛ばせば、深い・浅いのどちらも防げる。
+- **入れ子にも効く**: 深いコピーの再帰は同じ `jQuery.extend` を呼ぶので、`{"a": {"__proto__": {...}}}` のような入れ子の中の `"__proto__"` も同じ判定で飛ばされる。
+- **正常な動作への影響が最小**: `"__proto__"` は、データのキーとしてコピーする意味がない（修正前も、自身のプロパティとしては target にコピーされず、プロトタイプの差し替えになっていた）。ほかのキーの動作は一切変わらない。
+
+##### 検討して採らなかった方法
+- `core_hasOwn.call( options, name )` で自身のプロパティだけに絞る方法: `JSON.parse` で作った `"__proto__"` は自身のプロパティなので、これでは防げない。また、継承したプロパティもコピーする今の仕様が変わってしまう。
+- `src === Object.prototype` のときだけ clone に使わない方法: `Array.prototype` など、ほかのプロトタイプが漏れる。キーで止めるほうが確実で単純である。
+- `jQuery.isPlainObject` を変えて `Object.prototype` を通さないようにする方法: `isPlainObject` は多くの箇所から呼ばれており、影響が広い。また、浅いコピーのプロトタイプ差し替えは防げない。
+
+#### 2. 変更箇所ごとの説明
+
+##### src/core.js（fix01_core.js）: jQuery.extend のキーの列挙ループ
+- 場所: 元 316〜317 行目（base 320〜321 行目）。修正後は 320〜334 行目（321〜333 行目を追加。330〜332 行目が判定、321〜329 行目がコメント、333 行目が空行）。
+- 変更はこの 1 か所だけ。XSS 修正の部分（`rquickExpr` の【XSS 修正】コメントの箇所、52〜56 行目）は変えていない。
+
+修正前（base 320〜322 行目。元 316〜318 行目）:
+
+```js
+			for ( name in options ) {
+				src = target[ name ];
+				copy = options[ name ];
+```
+
+修正後（fix01_core.js 320〜335 行目）:
+
+```js
+			for ( name in options ) {
+				// 【修正】キー "__proto__" はコピーせずに読み飛ばす（プロトタイプ汚染 CWE-1321 の防止）。
+				// （…コメント 9 行…）
+				if ( name === "__proto__" ) {
+					continue;
+				}
+
+				src = target[ name ];
+				copy = options[ name ];
+```
+
+各行の働き:
+- 321〜329 行目（コメント）: 修正の理由を書いた。`JSON.parse` で `"__proto__"` が自身のプロパティになること、修正前は `src` が target のプロトタイプを指して深いコピーで書き込み先になっていたこと、浅いコピーでもプロトタイプが差し替わること、再帰でも同じ判定を通ることを説明している。
+- 330 行目 `if ( name === "__proto__" ) {`: 列挙中のキー名が `"__proto__"` かどうかを調べる。`for-in` のキーは常に文字列なので、厳密等価 `===` で比べれば十分である。
+- 331 行目 `continue;`: そのキーについては何もせず、次のキーに進む。`src = target[ name ]`（334 行目）も `copy = options[ name ]`（335 行目）も実行されない。そのため、
+  - 深いコピーで `clone` が `Object.prototype` / `Array.prototype` になる経路がなくなり、組み込みのプロトタイプに書き込まれない。
+  - 浅いコピーで `target[ "__proto__" ] = copy`（元 340 行目）が実行されず、target のプロトタイプも差し替わらない。
+- 332 行目 `}`: if の終わり。333 行目は空行。
+- 334 行目以降: 元のコードのまま（`src` と `copy` の取り出し、`target === copy` の無限ループ防止、深いコピーの再帰、`undefined` を持ち込まない処理）。
+
+なぜこれで防げるか: 汚染は「`target[ "__proto__" ]` を読んで、それを書き込み先として使う」ことで起きていた。キーが `"__proto__"` のときは target を読む前にループを抜けるので、プロトタイプを指す参照がこの関数の中に入らない。深いコピーの再帰は同じ関数を呼ぶため、どの深さの `"__proto__"` も同じように飛ばされる。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+| 入力例 | 修正前 | 修正後 |
+|---|---|---|
+| `jQuery.extend( true, {}, JSON.parse('{"__proto__": {"polluted": "yes"}}') )` | `src = Object.prototype` が clone になり、`Object.prototype.polluted = "yes"` が書き込まれる。以後 `({}).polluted === "yes"` | `"__proto__"` は読み飛ばされ、`Object.prototype` は変わらない。戻り値は空の `{}`、`({}).polluted === undefined` |
+| `jQuery.extend( true, {}, defaults, JSON.parse('{"opt": {"__proto__": {"isAdmin": true}}}') )`（入れ子） | `opt` の再帰の中で `clone.__proto__`（`Object.prototype`）が書き込み先になり、汚染される | 再帰の中でも `"__proto__"` が読み飛ばされる。`opt` には `"__proto__"` 以外のキーだけがコピーされる |
+| `jQuery.extend( true, [], JSON.parse('{"__proto__": ["x"]}') )`（target が配列） | `clone = Array.prototype` になり、`Array.prototype[0] = "x"`。以後 `[][0] === "x"` | 読み飛ばされ、`Array.prototype` は変わらない |
+| `jQuery.extend( {}, JSON.parse('{"__proto__": {"isAdmin": true}}') )`（浅いコピー） | 戻り値のプロトタイプが `{isAdmin: true}` に差し替わり、`result.isAdmin === true`（継承） | 読み飛ばされ、戻り値は `{}`、`result.isAdmin === undefined` |
+
+##### 正常な入力での動作への影響
+- 変わらない点:
+  - `"__proto__"` 以外のキーは、深いコピー・浅いコピーとも修正前とまったく同じように扱われる（`"constructor"`・`"prototype"`・`"toString"` などのキーも同じ）。
+  - `jQuery.extend` の 1 引数の形（jQuery 自身や `jQuery.fn` への拡張）、`jQuery.fn.extend`、jQuery 内部での利用（設定値の合成など）は、`"__proto__"` というキーを使わないので影響がない。
+  - 戻り値、引数の解釈（先頭の true、target が文字列などの場合の `{}` への置き換え）、`undefined` を持ち込まない処理、無限ループ防止は変わらない。
+  - 処理の負担は、キー 1 個ごとに文字列の比較が 1 回増えるだけである。
+- 変わる点:
+  - コピー元に `"__proto__"` という自身のプロパティがあっても、無視される。修正前はこのキーで target のプロトタイプが差し替わったり、組み込みのプロトタイプに書き込まれたりしていたが、修正後は何も起きない。正常な用途で `jQuery.extend` を使ってプロトタイプを差し替えることは想定されていないので、実質的な影響はない。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）は対象外**: 判定の主対象である `rquickExpr` と `jQuery.fn.init` の XSS は、別の作業で修正済み（base/core.js の【XSS 修正】の箇所）。この作業ではその部分を変えていない。`$(html, props)` の処理（`for ( match in context )` で `attr` などを呼ぶ部分）も、XSS 側の話なので触っていない。
+- **`"constructor"` / `"prototype"` のキーは止めていない**: target が普通のオブジェクトや配列なら、`target.constructor` は `Object` / `Array` の関数で、`isPlainObject` も `isArray` も通らない。そのため clone は新しい `{}` になり、`{"constructor": {"prototype": {...}}}` を渡しても組み込みのプロトタイプは汚染されない（target に `constructor` という自身のプロパティができるだけ）。これらのキーを止めると、`"constructor"` という名前のデータを持つ正常な JSON まで壊れるため、止めなかった。
+  - ただし、開発者が **関数（クラス）を target にして**、信頼できないデータを深いコピーした場合（`jQuery.extend( true, SomeClass, untrusted )`）は、`"prototype"` のキーで `SomeClass.prototype` に書き込まれる。関数への拡張は `jQuery.extend` の本来の機能（jQuery 自身の拡張に使う）なので変えていない。信頼できないデータを関数の target に混ぜないこと。
+- **for-in は継承したプロパティも列挙する**: `options` のプロトタイプの側にある列挙可能なプロパティも、修正前と同じく target にコピーされる。これは組み込みのプロトタイプへの書き込みではなく、今の仕様でもあるため変えていない。
+- **プロトタイプのないオブジェクト（`Object.create( null )`）を target にした場合**: そのようなオブジェクトでは `"__proto__"` も普通のキーとして保存できるが、修正後は `jQuery.extend` で `"__proto__"` をコピーできない。データのキーとして `"__proto__"` を使うこと自体が危険なので、この制約は受け入れた。
+- **対象は `jQuery.extend` の中だけ**: `jQuery.extend` を通るマージ（他のファイルから `jQuery.extend( true, ... )` を呼ぶ箇所を含む）は、この修正で守られる。`jQuery.extend` を使わずに、自前でキーをオブジェクトへ代入している処理があれば、そこは今回の対象外である。
+- **すでに汚染された環境は直らない**: 別のライブラリなどで `Object.prototype` がすでに汚染されている場合、この修正では元に戻せない（その汚染されたプロパティも for-in で列挙されてコピーされうる）。
+
+### 修正したコード: core.js
+
+```javascript
+var
+	// A central reference to the root jQuery(document)
+	rootjQuery,
+
+	// The deferred used on DOM ready
+	readyList,
+
+	// Use the correct document accordingly with window argument (sandbox)
+	document = window.document,
+	location = window.location,
+
+	// Map over jQuery in case of overwrite
+	_jQuery = window.jQuery,
+
+	// Map over the $ in case of overwrite
+	_$ = window.$,
+
+	// [[Class]] -> type pairs
+	class2type = {},
+
+	// List of deleted data cache ids, so we can reuse them
+	core_deletedIds = [],
+
+	core_version = "@VERSION",
+
+	// Save a reference to some core methods
+	core_concat = core_deletedIds.concat,
+	core_push = core_deletedIds.push,
+	core_slice = core_deletedIds.slice,
+	core_indexOf = core_deletedIds.indexOf,
+	core_toString = class2type.toString,
+	core_hasOwn = class2type.hasOwnProperty,
+	core_trim = core_version.trim,
+
+	// Define a local copy of jQuery
+	jQuery = function( selector, context ) {
+		// The jQuery object is actually just the init constructor 'enhanced'
+		return new jQuery.fn.init( selector, context, rootjQuery );
+	},
+
+	// Used for matching numbers
+	core_pnum = /[+-]?(?:\d*\.|)\d+(?:[eE][+-]?\d+|)/.source,
+
+	// Used for splitting on whitespace
+	core_rnotwhite = /\S+/g,
+
+	// Make sure we trim BOM and NBSP (here's looking at you, Safari 5.0 and IE)
+	rtrim = /^[\s\uFEFF\xA0]+|[\s\uFEFF\xA0]+$/g,
+
+	// A simple way to check for HTML strings
+	// Prioritize #id over <tag> to avoid XSS via location.hash (#9521)
+	// 【XSS 修正】HTML とみなすのは、文字列の先頭（先頭の空白は除く）が「<」の場合だけにする。
+	// 修正前は先頭の [^#<]* により "div <img ...>" や "[title='<img ...>']" のように
+	// 途中に <タグ> を含むセレクタ文字列まで HTML と判定され、innerHTML で生成されてスクリプトが動いていた。
+	// 先頭の [^#<]* を \s*（空白のみ）に置き換え、途中にタグを含む文字列はセレクタとして扱う。
+	rquickExpr = /^(?:\s*(<[\w\W]+>)[^>]*|#([\w-]*))$/,
+
+	// Match a standalone tag
+	rsingleTag = /^<(\w+)\s*\/?>(?:<\/\1>|)$/,
+
+	// JSON RegExp
+	rvalidchars = /^[\],:{}\s]*$/,
+	rvalidbraces = /(?:^|:|,)(?:\s*\[)+/g,
+	rvalidescape = /\\(?:["\\\/bfnrt]|u[\da-fA-F]{4})/g,
+	rvalidtokens = /"[^"\\\r\n]*"|true|false|null|-?(?:\d+\.|)\d+(?:[eE][+-]?\d+|)/g,
+
+	// Matches dashed string for camelizing
+	rmsPrefix = /^-ms-/,
+	rdashAlpha = /-([\da-z])/gi,
+
+	// Used by jQuery.camelCase as callback to replace()
+	fcamelCase = function( all, letter ) {
+		return letter.toUpperCase();
+	},
+
+	// The ready event handler and self cleanup method
+	DOMContentLoaded = function() {
+		if ( document.addEventListener ) {
+			document.removeEventListener( "DOMContentLoaded", DOMContentLoaded, false );
+			jQuery.ready();
+		} else if ( document.readyState === "complete" ) {
+			// we're here because readyState === "complete" in oldIE
+			// which is good enough for us to call the dom ready!
+			document.detachEvent( "onreadystatechange", DOMContentLoaded );
+			jQuery.ready();
+		}
+	};
+
+jQuery.fn = jQuery.prototype = {
+	// The current version of jQuery being used
+	jquery: core_version,
+
+	constructor: jQuery,
+	init: function( selector, context, rootjQuery ) {
+		var match, elem;
+
+		// HANDLE: $(""), $(null), $(undefined), $(false)
+		if ( !selector ) {
+			return this;
+		}
+
+		// HANDLE: $(DOMElement)
+		if ( selector.nodeType ) {
+			this.context = this[0] = selector;
+			this.length = 1;
+			return this;
+		}
+
+		// Handle HTML strings
+		if ( typeof selector === "string" ) {
+			if ( selector.charAt(0) === "<" && selector.charAt( selector.length - 1 ) === ">" && selector.length >= 3 ) {
+				// Assume that strings that start and end with <> are HTML and skip the regex check
+				match = [ null, selector, null ];
+
+			} else {
+				match = rquickExpr.exec( selector );
+			}
+
+			// Match html or make sure no context is specified for #id
+			if ( match && (match[1] || !context) ) {
+
+				// HANDLE: $(html) -> $(array)
+				if ( match[1] ) {
+					context = context instanceof jQuery ? context[0] : context;
+
+					// scripts is true for back-compat
+					jQuery.merge( this, jQuery.parseHTML(
+						match[1],
+						context && context.nodeType ? context.ownerDocument || context : document,
+						true
+					) );
+
+					// HANDLE: $(html, props)
+					if ( rsingleTag.test( match[1] ) && jQuery.isPlainObject( context ) ) {
+						for ( match in context ) {
+							// Properties of context are called as methods if possible
+							if ( jQuery.isFunction( this[ match ] ) ) {
+								this[ match ]( context[ match ] );
+
+							// ...and otherwise set as attributes
+							} else {
+								this.attr( match, context[ match ] );
+							}
+						}
+					}
+
+					return this;
+
+				// HANDLE: $(#id)
+				} else {
+					elem = document.getElementById( match[2] );
+
+					// Check parentNode to catch when Blackberry 4.6 returns
+					// nodes that are no longer in the document #6963
+					if ( elem && elem.parentNode ) {
+						// Handle the case where IE and Opera return items
+						// by name instead of ID
+						if ( elem.id !== match[2] ) {
+							return rootjQuery.find( selector );
+						}
+
+						// Otherwise, we inject the element directly into the jQuery object
+						this.length = 1;
+						this[0] = elem;
+					}
+
+					this.context = document;
+					this.selector = selector;
+					return this;
+				}
+
+			// HANDLE: $(expr, $(...))
+			} else if ( !context || context.jquery ) {
+				return ( context || rootjQuery ).find( selector );
+
+			// HANDLE: $(expr, context)
+			// (which is just equivalent to: $(context).find(expr)
+			} else {
+				return this.constructor( context ).find( selector );
+			}
+
+		// HANDLE: $(function)
+		// Shortcut for document ready
+		} else if ( jQuery.isFunction( selector ) ) {
+			return rootjQuery.ready( selector );
+		}
+
+		if ( selector.selector !== undefined ) {
+			this.selector = selector.selector;
+			this.context = selector.context;
+		}
+
+		return jQuery.makeArray( selector, this );
+	},
+
+	// Start with an empty selector
+	selector: "",
+
+	// The default length of a jQuery object is 0
+	length: 0,
+
+	// The number of elements contained in the matched element set
+	size: function() {
+		return this.length;
+	},
+
+	toArray: function() {
+		return core_slice.call( this );
+	},
+
+	// Get the Nth element in the matched element set OR
+	// Get the whole matched element set as a clean array
+	get: function( num ) {
+		return num == null ?
+
+			// Return a 'clean' array
+			this.toArray() :
+
+			// Return just the object
+			( num < 0 ? this[ this.length + num ] : this[ num ] );
+	},
+
+	// Take an array of elements and push it onto the stack
+	// (returning the new matched element set)
+	pushStack: function( elems ) {
+
+		// Build a new jQuery matched element set
+		var ret = jQuery.merge( this.constructor(), elems );
+
+		// Add the old object onto the stack (as a reference)
+		ret.prevObject = this;
+		ret.context = this.context;
+
+		// Return the newly-formed element set
+		return ret;
+	},
+
+	// Execute a callback for every element in the matched set.
+	// (You can seed the arguments with an array of args, but this is
+	// only used internally.)
+	each: function( callback, args ) {
+		return jQuery.each( this, callback, args );
+	},
+
+	ready: function( fn ) {
+		// Add the callback
+		jQuery.ready.promise().done( fn );
+
+		return this;
+	},
+
+	slice: function() {
+		return this.pushStack( core_slice.apply( this, arguments ) );
+	},
+
+	first: function() {
+		return this.eq( 0 );
+	},
+
+	last: function() {
+		return this.eq( -1 );
+	},
+
+	eq: function( i ) {
+		var len = this.length,
+			j = +i + ( i < 0 ? len : 0 );
+		return this.pushStack( j >= 0 && j < len ? [ this[j] ] : [] );
+	},
+
+	map: function( callback ) {
+		return this.pushStack( jQuery.map(this, function( elem, i ) {
+			return callback.call( elem, i, elem );
+		}));
+	},
+
+	end: function() {
+		return this.prevObject || this.constructor(null);
+	},
+
+	// For internal use only.
+	// Behaves like an Array's method, not like a jQuery method.
+	push: core_push,
+	sort: [].sort,
+	splice: [].splice
+};
+
+// Give the init function the jQuery prototype for later instantiation
+jQuery.fn.init.prototype = jQuery.fn;
+
+jQuery.extend = jQuery.fn.extend = function() {
+	var options, name, src, copy, copyIsArray, clone,
+		target = arguments[0] || {},
+		i = 1,
+		length = arguments.length,
+		deep = false;
+
+	// Handle a deep copy situation
+	if ( typeof target === "boolean" ) {
+		deep = target;
+		target = arguments[1] || {};
+		// skip the boolean and the target
+		i = 2;
+	}
+
+	// Handle case when target is a string or something (possible in deep copy)
+	if ( typeof target !== "object" && !jQuery.isFunction(target) ) {
+		target = {};
+	}
+
+	// extend jQuery itself if only one argument is passed
+	if ( length === i ) {
+		target = this;
+		--i;
+	}
+
+	for ( ; i < length; i++ ) {
+		// Only deal with non-null/undefined values
+		if ( (options = arguments[ i ]) != null ) {
+			// Extend the base object
+			for ( name in options ) {
+				// 【修正】キー "__proto__" はコピーせずに読み飛ばす（プロトタイプ汚染 CWE-1321 の防止）。
+				// JSON.parse で作ったオブジェクトでは "__proto__" が普通の自身のプロパティになり、for-in で列挙される。
+				// 修正前は、次の行の src = target[ "__proto__" ] が target のプロトタイプ
+				// （普通のオブジェクトなら Object.prototype、配列なら Array.prototype）を指し、
+				// 深いコピーではそれが isPlainObject / isArray を通って clone になり、再帰の書き込み先になっていた。
+				// その結果、すべてのオブジェクトが共有する Object.prototype などにプロパティが書き込まれていた。
+				// 浅いコピーでも target[ "__proto__" ] = copy で target のプロトタイプが差し替わる。
+				// "__proto__" はデータのキーとしてコピーする意味がないため、深い・浅いに関係なく、
+				// target を読む前（src を取り出す前）に飛ばす。再帰呼び出しでも同じ判定を通るので、入れ子の中のキーも防げる。
+				if ( name === "__proto__" ) {
+					continue;
+				}
+
+				src = target[ name ];
+				copy = options[ name ];
+
+				// Prevent never-ending loop
+				if ( target === copy ) {
+					continue;
+				}
+
+				// Recurse if we're merging plain objects or arrays
+				if ( deep && copy && ( jQuery.isPlainObject(copy) || (copyIsArray = jQuery.isArray(copy)) ) ) {
+					if ( copyIsArray ) {
+						copyIsArray = false;
+						clone = src && jQuery.isArray(src) ? src : [];
+
+					} else {
+						clone = src && jQuery.isPlainObject(src) ? src : {};
+					}
+
+					// Never move original objects, clone them
+					target[ name ] = jQuery.extend( deep, clone, copy );
+
+				// Don't bring in undefined values
+				} else if ( copy !== undefined ) {
+					target[ name ] = copy;
+				}
+			}
+		}
+	}
+
+	// Return the modified object
+	return target;
+};
+
+jQuery.extend({
+	noConflict: function( deep ) {
+		if ( window.$ === jQuery ) {
+			window.$ = _$;
+		}
+
+		if ( deep && window.jQuery === jQuery ) {
+			window.jQuery = _jQuery;
+		}
+
+		return jQuery;
+	},
+
+	// Is the DOM ready to be used? Set to true once it occurs.
+	isReady: false,
+
+	// A counter to track how many items to wait for before
+	// the ready event fires. See #6781
+	readyWait: 1,
+
+	// Hold (or release) the ready event
+	holdReady: function( hold ) {
+		if ( hold ) {
+			jQuery.readyWait++;
+		} else {
+			jQuery.ready( true );
+		}
+	},
+
+	// Handle when the DOM is ready
+	ready: function( wait ) {
+
+		// Abort if there are pending holds or we're already ready
+		if ( wait === true ? --jQuery.readyWait : jQuery.isReady ) {
+			return;
+		}
+
+		// Make sure body exists, at least, in case IE gets a little overzealous (ticket #5443).
+		if ( !document.body ) {
+			return setTimeout( jQuery.ready );
+		}
+
+		// Remember that the DOM is ready
+		jQuery.isReady = true;
+
+		// If a normal DOM Ready event fired, decrement, and wait if need be
+		if ( wait !== true && --jQuery.readyWait > 0 ) {
+			return;
+		}
+
+		// If there are functions bound, to execute
+		readyList.resolveWith( document, [ jQuery ] );
+
+		// Trigger any bound ready events
+		if ( jQuery.fn.trigger ) {
+			jQuery( document ).trigger("ready").off("ready");
+		}
+	},
+
+	// See test/unit/core.js for details concerning isFunction.
+	// Since version 1.3, DOM methods and functions like alert
+	// aren't supported. They return false on IE (#2968).
+	isFunction: function( obj ) {
+		return jQuery.type(obj) === "function";
+	},
+
+	isArray: Array.isArray || function( obj ) {
+		return jQuery.type(obj) === "array";
+	},
+
+	isWindow: function( obj ) {
+		return obj != null && obj == obj.window;
+	},
+
+	isNumeric: function( obj ) {
+		return !isNaN( parseFloat(obj) ) && isFinite( obj );
+	},
+
+	type: function( obj ) {
+		return obj == null ?
+			String( obj ) :
+			class2type[ core_toString.call(obj) ] || "object";
+	},
+
+	isPlainObject: function( obj ) {
+		// Must be an Object.
+		// Because of IE, we also have to check the presence of the constructor property.
+		// Make sure that DOM nodes and window objects don't pass through, as well
+		if ( !obj || jQuery.type(obj) !== "object" || obj.nodeType || jQuery.isWindow( obj ) ) {
+			return false;
+		}
+
+		try {
+			// Not own constructor property must be Object
+			if ( obj.constructor &&
+				!core_hasOwn.call(obj, "constructor") &&
+				!core_hasOwn.call(obj.constructor.prototype, "isPrototypeOf") ) {
+				return false;
+			}
+		} catch ( e ) {
+			// IE8,9 Will throw exceptions on certain host objects #9897
+			return false;
+		}
+
+		// Own properties are enumerated firstly, so to speed up,
+		// if last one is own, then all properties are own.
+
+		var key;
+		for ( key in obj ) {}
+
+		return key === undefined || core_hasOwn.call( obj, key );
+	},
+
+	isEmptyObject: function( obj ) {
+		var name;
+		for ( name in obj ) {
+			return false;
+		}
+		return true;
+	},
+
+	error: function( msg ) {
+		throw new Error( msg );
+	},
+
+	// data: string of html
+	// context (optional): If specified, the fragment will be created in this context, defaults to document
+	// keepScripts (optional): If true, will include scripts passed in the html string
+	parseHTML: function( data, context, keepScripts ) {
+		if ( !data || typeof data !== "string" ) {
+			return null;
+		}
+		if ( typeof context === "boolean" ) {
+			keepScripts = context;
+			context = false;
+		}
+		context = context || document;
+
+		var parsed = rsingleTag.exec( data ),
+			scripts = !keepScripts && [];
+
+		// Single tag
+		if ( parsed ) {
+			return [ context.createElement( parsed[1] ) ];
+		}
+
+		parsed = context.createDocumentFragment();
+		jQuery.clean( [ data ], context, parsed, scripts );
+		if ( scripts ) {
+			jQuery( scripts ).remove();
+		}
+		return jQuery.merge( [], parsed.childNodes );
+	},
+
+	parseJSON: function( data ) {
+		// Attempt to parse using the native JSON parser first
+		if ( window.JSON && window.JSON.parse ) {
+			return window.JSON.parse( data );
+		}
+
+		if ( data === null ) {
+			return data;
+		}
+
+		if ( typeof data === "string" ) {
+
+			// Make sure leading/trailing whitespace is removed (IE can't handle it)
+			data = jQuery.trim( data );
+
+			if ( data ) {
+				// Make sure the incoming data is actual JSON
+				// Logic borrowed from http://json.org/json2.js
+				if ( rvalidchars.test( data.replace( rvalidescape, "@" )
+					.replace( rvalidtokens, "]" )
+					.replace( rvalidbraces, "")) ) {
+
+					return ( new Function( "return " + data ) )();
+				}
+			}
+		}
+
+		jQuery.error( "Invalid JSON: " + data );
+	},
+
+	// Cross-browser xml parsing
+	parseXML: function( data ) {
+		var xml, tmp;
+		if ( !data || typeof data !== "string" ) {
+			return null;
+		}
+		try {
+			if ( window.DOMParser ) { // Standard
+				tmp = new DOMParser();
+				xml = tmp.parseFromString( data , "text/xml" );
+			} else { // IE
+				xml = new ActiveXObject( "Microsoft.XMLDOM" );
+				xml.async = "false";
+				xml.loadXML( data );
+			}
+		} catch( e ) {
+			xml = undefined;
+		}
+		if ( !xml || !xml.documentElement || xml.getElementsByTagName( "parsererror" ).length ) {
+			jQuery.error( "Invalid XML: " + data );
+		}
+		return xml;
+	},
+
+	noop: function() {},
+
+	// Evaluates a script in a global context
+	// Workarounds based on findings by Jim Driscoll
+	// http://weblogs.java.net/blog/driscoll/archive/2009/09/08/eval-javascript-global-context
+	globalEval: function( data ) {
+		if ( data && jQuery.trim( data ) ) {
+			// We use execScript on Internet Explorer
+			// We use an anonymous function so that context is window
+			// rather than jQuery in Firefox
+			( window.execScript || function( data ) {
+				window[ "eval" ].call( window, data );
+			} )( data );
+		}
+	},
+
+	// Convert dashed to camelCase; used by the css and data modules
+	// Microsoft forgot to hump their vendor prefix (#9572)
+	camelCase: function( string ) {
+		return string.replace( rmsPrefix, "ms-" ).replace( rdashAlpha, fcamelCase );
+	},
+
+	nodeName: function( elem, name ) {
+		return elem.nodeName && elem.nodeName.toLowerCase() === name.toLowerCase();
+	},
+
+	// args is for internal usage only
+	each: function( obj, callback, args ) {
+		var value,
+			i = 0,
+			length = obj.length,
+			isArray = isArraylike( obj );
+
+		if ( args ) {
+			if ( isArray ) {
+				for ( ; i < length; i++ ) {
+					value = callback.apply( obj[ i ], args );
+
+					if ( value === false ) {
+						break;
+					}
+				}
+			} else {
+				for ( i in obj ) {
+					value = callback.apply( obj[ i ], args );
+
+					if ( value === false ) {
+						break;
+					}
+				}
+			}
+
+		// A special, fast, case for the most common use of each
+		} else {
+			if ( isArray ) {
+				for ( ; i < length; i++ ) {
+					value = callback.call( obj[ i ], i, obj[ i ] );
+
+					if ( value === false ) {
+						break;
+					}
+				}
+			} else {
+				for ( i in obj ) {
+					value = callback.call( obj[ i ], i, obj[ i ] );
+
+					if ( value === false ) {
+						break;
+					}
+				}
+			}
+		}
+
+		return obj;
+	},
+
+	// Use native String.trim function wherever possible
+	trim: core_trim && !core_trim.call("\uFEFF\xA0") ?
+		function( text ) {
+			return text == null ?
+				"" :
+				core_trim.call( text );
+		} :
+
+		// Otherwise use our own trimming functionality
+		function( text ) {
+			return text == null ?
+				"" :
+				( text + "" ).replace( rtrim, "" );
+		},
+
+	// results is for internal usage only
+	makeArray: function( arr, results ) {
+		var ret = results || [];
+
+		if ( arr != null ) {
+			if ( isArraylike( Object(arr) ) ) {
+				jQuery.merge( ret,
+					typeof arr === "string" ?
+					[ arr ] : arr
+				);
+			} else {
+				core_push.call( ret, arr );
+			}
+		}
+
+		return ret;
+	},
+
+	inArray: function( elem, arr, i ) {
+		var len;
+
+		if ( arr ) {
+			if ( core_indexOf ) {
+				return core_indexOf.call( arr, elem, i );
+			}
+
+			len = arr.length;
+			i = i ? i < 0 ? Math.max( 0, len + i ) : i : 0;
+
+			for ( ; i < len; i++ ) {
+				// Skip accessing in sparse arrays
+				if ( i in arr && arr[ i ] === elem ) {
+					return i;
+				}
+			}
+		}
+
+		return -1;
+	},
+
+	merge: function( first, second ) {
+		var l = second.length,
+			i = first.length,
+			j = 0;
+
+		if ( typeof l === "number" ) {
+			for ( ; j < l; j++ ) {
+				first[ i++ ] = second[ j ];
+			}
+		} else {
+			while ( second[j] !== undefined ) {
+				first[ i++ ] = second[ j++ ];
+			}
+		}
+
+		first.length = i;
+
+		return first;
+	},
+
+	grep: function( elems, callback, inv ) {
+		var retVal,
+			ret = [],
+			i = 0,
+			length = elems.length;
+		inv = !!inv;
+
+		// Go through the array, only saving the items
+		// that pass the validator function
+		for ( ; i < length; i++ ) {
+			retVal = !!callback( elems[ i ], i );
+			if ( inv !== retVal ) {
+				ret.push( elems[ i ] );
+			}
+		}
+
+		return ret;
+	},
+
+	// arg is for internal usage only
+	map: function( elems, callback, arg ) {
+		var value,
+			i = 0,
+			length = elems.length,
+			isArray = isArraylike( elems ),
+			ret = [];
+
+		// Go through the array, translating each of the items to their
+		if ( isArray ) {
+			for ( ; i < length; i++ ) {
+				value = callback( elems[ i ], i, arg );
+
+				if ( value != null ) {
+					ret[ ret.length ] = value;
+				}
+			}
+
+		// Go through every key on the object,
+		} else {
+			for ( i in elems ) {
+				value = callback( elems[ i ], i, arg );
+
+				if ( value != null ) {
+					ret[ ret.length ] = value;
+				}
+			}
+		}
+
+		// Flatten any nested arrays
+		return core_concat.apply( [], ret );
+	},
+
+	// A global GUID counter for objects
+	guid: 1,
+
+	// Bind a function to a context, optionally partially applying any
+	// arguments.
+	proxy: function( fn, context ) {
+		var tmp, args, proxy;
+
+		if ( typeof context === "string" ) {
+			tmp = fn[ context ];
+			context = fn;
+			fn = tmp;
+		}
+
+		// Quick check to determine if target is callable, in the spec
+		// this throws a TypeError, but we will just return undefined.
+		if ( !jQuery.isFunction( fn ) ) {
+			return undefined;
+		}
+
+		// Simulated bind
+		args = core_slice.call( arguments, 2 );
+		proxy = function() {
+			return fn.apply( context || this, args.concat( core_slice.call( arguments ) ) );
+		};
+
+		// Set the guid of unique handler to the same of original handler, so it can be removed
+		proxy.guid = fn.guid = fn.guid || jQuery.guid++;
+
+		return proxy;
+	},
+
+	// Multifunctional method to get and set values of a collection
+	// The value/s can optionally be executed if it's a function
+	access: function( elems, fn, key, value, chainable, emptyGet, raw ) {
+		var i = 0,
+			length = elems.length,
+			bulk = key == null;
+
+		// Sets many values
+		if ( jQuery.type( key ) === "object" ) {
+			chainable = true;
+			for ( i in key ) {
+				jQuery.access( elems, fn, i, key[i], true, emptyGet, raw );
+			}
+
+		// Sets one value
+		} else if ( value !== undefined ) {
+			chainable = true;
+
+			if ( !jQuery.isFunction( value ) ) {
+				raw = true;
+			}
+
+			if ( bulk ) {
+				// Bulk operations run against the entire set
+				if ( raw ) {
+					fn.call( elems, value );
+					fn = null;
+
+				// ...except when executing function values
+				} else {
+					bulk = fn;
+					fn = function( elem, key, value ) {
+						return bulk.call( jQuery( elem ), value );
+					};
+				}
+			}
+
+			if ( fn ) {
+				for ( ; i < length; i++ ) {
+					fn( elems[i], key, raw ? value : value.call( elems[i], i, fn( elems[i], key ) ) );
+				}
+			}
+		}
+
+		return chainable ?
+			elems :
+
+			// Gets
+			bulk ?
+				fn.call( elems ) :
+				length ? fn( elems[0], key ) : emptyGet;
+	},
+
+	now: function() {
+		return ( new Date() ).getTime();
+	}
+});
+
+jQuery.ready.promise = function( obj ) {
+	if ( !readyList ) {
+
+		readyList = jQuery.Deferred();
+
+		// Catch cases where $(document).ready() is called after the browser event has already occurred.
+		// we once tried to use readyState "interactive" here, but it caused issues like the one
+		// discovered by ChrisS here: http://bugs.jquery.com/ticket/12282#comment:15
+		if ( document.readyState === "complete" ) {
+			// Handle it asynchronously to allow scripts the opportunity to delay ready
+			setTimeout( jQuery.ready );
+
+		// Standards-based browsers support DOMContentLoaded
+		} else if ( document.addEventListener ) {
+			// Use the handy event callback
+			document.addEventListener( "DOMContentLoaded", DOMContentLoaded, false );
+
+			// A fallback to window.onload, that will always work
+			window.addEventListener( "load", jQuery.ready, false );
+
+		// If IE event model is used
+		} else {
+			// Ensure firing before onload, maybe late but safe also for iframes
+			document.attachEvent( "onreadystatechange", DOMContentLoaded );
+
+			// A fallback to window.onload, that will always work
+			window.attachEvent( "onload", jQuery.ready );
+
+			// If IE and not a frame
+			// continually check to see if the document is ready
+			var top = false;
+
+			try {
+				top = window.frameElement == null && document.documentElement;
+			} catch(e) {}
+
+			if ( top && top.doScroll ) {
+				(function doScrollCheck() {
+					if ( !jQuery.isReady ) {
+
+						try {
+							// Use the trick by Diego Perini
+							// http://javascript.nwbox.com/IEContentLoaded/
+							top.doScroll("left");
+						} catch(e) {
+							return setTimeout( doScrollCheck, 50 );
+						}
+
+						// and execute any waiting functions
+						jQuery.ready();
+					}
+				})();
+			}
+		}
+	}
+	return readyList.promise( obj );
+};
+
+// Populate the class2type map
+jQuery.each("Boolean Number String Function Array Date RegExp Object Error".split(" "), function(i, name) {
+	class2type[ "[object " + name + "]" ] = name.toLowerCase();
+});
+
+function isArraylike( obj ) {
+	var length = obj.length,
+		type = jQuery.type( obj );
+
+	if ( jQuery.isWindow( obj ) ) {
+		return false;
+	}
+
+	if ( obj.nodeType === 1 && length ) {
+		return true;
+	}
+
+	return type === "array" || type !== "function" &&
+		( length === 0 ||
+		typeof length === "number" && length > 0 && ( length - 1 ) in obj );
+}
+
+// All jQuery objects should point back to these
+rootjQuery = jQuery(document);
+```
+
+---
