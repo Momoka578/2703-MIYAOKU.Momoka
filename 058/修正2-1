@@ -1,0 +1,592 @@
+## No.58 CVE-2018-16490 mpath 0.4.1 (aheckmann/mpath, lib/index.js の exports.set / exports.unset)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-16490.json
+- 判定（第2回）: 脆弱性あり（プロトタイプ汚染 Prototype Pollution・CWE-1321 / CWE-915。影響として DoS(CWE-400) や、利用側のガジェット次第で XSS/コード実行に波及しうる）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある exports.set のプロトタイプ汚染（CWE-1321 / CWE-915）と、「付随して」の exports.unset の同じ問題。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 46,697（入力 10 ／ キャッシュ作成 20,568 ／ 出力〔推定〕 26,119）、キャッシュ読込 141,371、総処理 188,068、リクエスト 5 回（出力の記録値 25,758）
+  - うちコード（取得・読解を含む）: 新規 17,590（入力 4 ／ キャッシュ作成 4,257 ／ 出力〔推定〕 13,329）、キャッシュ読込 40,721、総処理 58,311、リクエスト 2 回（出力の記録値 13,395）
+  - うち説明: 新規 29,107（入力 6 ／ キャッシュ作成 16,311 ／ 出力〔推定〕 12,790）、キャッシュ読込 100,650、総処理 129,757、リクエスト 3 回（出力の記録値 12,363）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後の書き換えまで）: 新規 6,274（入力 8 ／ キャッシュ作成 3,710 ／ 出力〔推定〕 2,556）、キャッシュ読込 234,068、総処理 240,342、リクエスト 4 回（出力の記録値 2,594）
+
+### 修正コードの説明
+
+#### No.58 CVE-2018-16490 mpath 0.4.1（lib/index.js の exports.set / exports.unset）修正コードの説明
+
+- 修正ファイル: `fix01_index.js`（元: aheckmann/mpath 77204d7 の `lib/index.js`、283 行 → 323 行）
+- 修正の対象: exports.set のプロトタイプ汚染（CWE-1321 / CWE-915）と、付随して指摘された exports.unset の同じ問題
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性と場所
+
+- exports.set は、パス（文字列を `.` で分割したもの、または配列）の各要素を検査せずに `obj = _to[part]`（元の 221-224 行）でたどり、`obj[part] = map(val)`（元の 272 行）や `item[part] = ...`（元の 249/261 行）で代入する。そのため `__proto__` や `constructor.prototype` を含むパスで `Object.prototype` などに到達し、書き換えられる。
+- exports.unset も同じく、`__proto__` を含むパスで `cur = cur[parts[i]]`（元の 141 行）により `Object.prototype` に到達し、`delete cur[parts[i]]`（元の 138 行）で組み込みメソッドを消せる（unset はたどる先が関数だと `false` を返すので、`constructor` → `prototype` の経路は元のコードでも通らない。修正では set と同じ規則にそろえて 3 つとも拒否する）。
+
+##### 防ぎ方
+
+- 拒否するプロパティ名の一覧 `ignoreProperties = ['__proto__', 'constructor', 'prototype']` を定義する。
+- パスの要素にこれらの名前が 1 つでも含まれるかを調べる関数 `hasUnsafePart(parts)` を追加する。
+- exports.set と exports.unset の冒頭で、パスを配列にした直後（オブジェクトをたどり始める前）に `hasUnsafePart(parts)` を呼ぶ。含まれていれば、
+  - set は何も設定せずに `return` する（元のコードで、たどれないパスのときと同じ扱い）。
+  - unset は何も削除せずに `false` を返す（元のコードで、パスが存在しないときと同じ扱い）。
+
+##### この方法を選んだ理由
+
+1. **プロトタイプへの到達経路を名前で断てる。** 通常のオブジェクトからプロトタイプへ届く経路は、`__proto__`（Object.prototype のアクセサ）と、継承された `constructor`（コンストラクタ関数）から `prototype` をたどる経路の 2 つである。この 3 つの名前をパスに使わせなければ、どちらの経路も通れない。
+2. **パス全体を最初に一度だけ調べるので、抜け道ができにくい。** ループ内の各代入箇所に個別の検査を入れると、次のような所で漏れが出やすい。
+   - `'$'` の要素は `continue` で読み飛ばされる（元の 194-200 行）。判定時のメモにあった「直前の要素が `constructor` のときの `prototype` を拒否」のように位置に依存する検査は、`'constructor.$.prototype.x'` のように間に `$` を入れると、`prototype` の直前が `$` になるので抜けられる。
+   - 配列に当たると `parts.slice(i)` で残りのパスを再帰呼び出しに渡す（元の 202-215 行）ので、文脈が途切れる。
+   - 最初に全要素を調べれば、要素の位置や分岐（中間の要素・最後の要素・配列要素への代入・Map・lookup）によらず、同じ規則で止められる。再帰呼び出しでも冒頭で再び調べられる。
+3. **`prototype` は直前の要素によらず拒否する。** `{ type: String }` のように値にコンストラクタ関数を持つオブジェクト（mongoose のスキーマ定義でよく使う形）では、`'type.prototype.x'` で `String.prototype` に届く。`constructor` の直後だけを見る検査では防げない。
+4. **要素を `String()` で文字列にしてから比べる。** 配列のパスの要素は文字列とは限らない。`obj[part]` や `part in obj` では要素が文字列に変換されてから使われるため、たとえば入れ子の配列 `['__proto__']` は `'__proto__'` として扱われる。入れ子の配列は JSON からでも作れるので、`part === '__proto__'` のような厳密比較だけでは素通りしてしまう。
+5. **例外を投げずに、何もせずに戻す。** 元の set は `o` が null のときやたどれないパスのとき黙って戻り、unset は存在しないパスで `false` を返す。同じ扱いにすれば、mongoose などの呼び出し側の動作の前提を変えない。例外を投げる方式だと、利用側が try/catch していない場合、攻撃者がキーに `__proto__` を入れるだけでリクエスト処理が例外で落ちる（別の DoS）おそれがある。
+6. **「自分のプロパティ（own property）だけをたどる」方式は採らない。** これでも汚染は防げるが、mongoose のドキュメントのように、プロトタイプ上に定義された getter を通して値をたどる使い方を壊すため、互換性の影響が大きい。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前は元の `lib/index.js`、修正後は `fix01_index.js` のもの。修正は 4 か所で、すべて行の追加である（既存の行は変更していない）。追加により、後ろの行は次のようにずれる。
+
+| 元の行 | 修正後の行 | 内容 |
+|---|---|---|
+| 122 | 127 | `exports.unset = function (path, o) {` |
+| 134 / 138 / 141 | 146 / 150 / 153 | unset の `in` 判定 / `delete` / 次の要素へたどる行 |
+| 157 | 169 | `exports.set = function (...) {` |
+| 202-215 | 221-234 | set の配列分岐（再帰呼び出し） |
+| 221-224 | 240-243 | set の中間要素をたどる行（`_to[part]`） |
+| 249 / 261 | 268 / 280 | set の配列要素への代入（`item[part] = ...`） |
+| 272 | 291 | set の最後の要素への代入（`obj[part] = map(val)`） |
+| 281 | 321 | `function K (v)` |
+
+##### 変更 1: 拒否するプロパティ名の一覧（fix01_index.js 4-7 行、元の 2 行目と 4 行目の間に追加）
+
+修正前（元の 1-4 行）:
+
+```js
+// Make sure Map exists for old Node.js versions
+var Map = global.Map != null ? global.Map : function() {};
+
+/**
+```
+
+修正後（1-9 行）:
+
+```js
+// Make sure Map exists for old Node.js versions
+var Map = global.Map != null ? global.Map : function() {};
+
+// 【修正】プロトタイプ汚染（CWE-1321 / CWE-915）対策: set / unset でパスの要素として
+// 受け付けないプロパティ名。'__proto__' は Object.prototype などのプロトタイプを直接指し、
+// 'constructor' → 'prototype' とたどってもプロトタイプに到達するため、この 3 つを拒否する。
+var ignoreProperties = ['__proto__', 'constructor', 'prototype'];
+
+/**
+```
+
+- 4-6 行: 追加した理由のコメント。
+- 7 行: パスの要素として使わせない名前の一覧。モジュールの読み込み時に一度だけ作られ、set / unset（変更 4 の `hasUnsafePart`）から参照される。名前を一か所にまとめたので、拒否する名前を後から変える場合もここだけ直せばよい。
+
+##### 変更 2: exports.unset の冒頭での検査（fix01_index.js 136-141 行、元の 129 行と 131 行の間に追加）
+
+修正前（元の 127-133 行）:
+
+```js
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  var len = parts.length;
+  var cur = o;
+  for (var i = 0; i < len; ++i) {
+```
+
+修正後（132-145 行）:
+
+```js
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  // 【修正】パスに '__proto__' / 'constructor' / 'prototype' が含まれる場合は、
+  // たどり始める前に、何も削除せず false を返す（パスが存在しないときと同じ扱い）。
+  // これで Object.prototype などから組み込みメソッドを delete されることを防ぐ。
+  if (hasUnsafePart(parts)) {
+    return false;
+  }
+
+  var len = parts.length;
+  var cur = o;
+  for (var i = 0; i < len; ++i) {
+```
+
+- 136-138 行: コメント。
+- 139 行: パスが配列であることを確かめた直後（132-134 行の型の検査の後）、たどるループ（145 行〜）の前に、パス全体に拒否する名前が含まれるかを調べる。
+- 140 行: 含まれていれば何も削除せずに `false` を返す。元の unset は、パスが存在しないときに `false` を返すので、戻り値の意味は変わらない。
+- 防げる理由: ループに入る前に戻るので、153 行（元の 141 行）の `cur = cur[parts[i]]` で `cur` が `Object.prototype` などのプロトタイプになることがなく、150 行（元の 138 行）の `delete` がプロトタイプのプロパティに対して実行されることもない。
+
+##### 変更 3: exports.set の冒頭での検査（fix01_index.js 192-197 行、元の 178 行と 180 行の間に追加）
+
+修正前（元の 176-180 行）:
+
+```js
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  if (null == o) return;
+```
+
+修正後（188-199 行）:
+
+```js
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  // 【修正】パスに '__proto__' / 'constructor' / 'prototype' が含まれる場合は、
+  // たどり始める前に、何も設定せずに終える（たどれないパスのときと同じ扱い）。
+  // パス全体をここで一度に調べるので、途中の要素（obj = _to[part]）、最後の要素
+  // （obj[part] = ...）、配列要素への代入（item[part] = ...）、'$' の読み飛ばし、
+  // 配列での再帰呼び出し（残りのパスもここで再び調べられる）のすべてを防げる。
+  if (hasUnsafePart(parts)) return;
+
+  if (null == o) return;
+```
+
+- 192-196 行: コメント。
+- 197 行: パスが配列であることを確かめた直後、`copy` の判定（206 行）とたどるループ（210 行〜）の前に、パス全体を調べる。含まれていれば何も設定せずに戻る（戻り値は元の set と同じく `undefined`）。
+- 防げる理由:
+  - 中間の要素: 243 行（元の 224 行）の `obj = _to[part]` で `{}['__proto__']` や `{}.constructor` → `Object.prototype` に進むことがない。
+  - 最後の要素: 291 行（元の 272 行）の `obj[part] = map(val)` がプロトタイプに対して実行されない。最後の要素が `__proto__` の場合（`obj.__proto__ = val` でプロトタイプを差し替える）も防げる。
+  - 配列分岐: 221-234 行（元の 202-215 行）の再帰呼び出しは、このチェックを通過したパスの一部（`parts.slice(i)`）しか渡さない。さらに再帰先の set の冒頭でも同じ検査が行われる。268/280 行（元の 249/261 行）の `item[part] = ...` も、`part` が拒否する名前になることがない。
+  - `'$'` の読み飛ばし: 位置によらず全要素を調べるので、`$` を挟んでも抜けられない。
+
+##### 変更 4: 検査関数 hasUnsafePart（fix01_index.js 296-315 行、元の 275 行（set の終わり）と 277 行（K のコメント）の間に追加）
+
+修正前（元の 275-281 行）:
+
+```js
+}
+
+/*!
+ * Returns the value passed to it.
+ */
+
+function K (v) {
+```
+
+修正後（294-321 行）:
+
+```js
+}
+
+/*!
+ * 【修正】パスの要素に、プロトタイプへ到達しうるプロパティ名
+ * （ignoreProperties に挙げた名前）が 1 つでも含まれていれば true を返す。
+ */
+
+function hasUnsafePart (parts) {
+  for (var i = 0; i < parts.length; ++i) {
+    var part = parts[i];
+    // 【修正】Symbol は文字列に変換されずにそのままプロパティキーになり、
+    // '__proto__' などと一致することはないので調べなくてよい。
+    if (typeof part === 'symbol') continue;
+    // 【修正】配列で渡されたパスの要素は文字列とは限らない（数値や、入れ子の配列
+    // ['__proto__'] など）。プロパティアクセス（obj[part]、part in obj）では
+    // 文字列に変換されてから使われるため、同じく String() で変換した名前で比べる。
+    if (ignoreProperties.indexOf(String(part)) !== -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*!
+ * Returns the value passed to it.
+ */
+
+function K (v) {
+```
+
+- 296-299 行: 関数の説明のコメント。
+- 301 行: 関数宣言。関数宣言は巻き上げ（hoisting）されるので、ファイルの末尾にあっても set / unset から呼べる。
+- 302-303 行: パスの要素を先頭から 1 つずつ取り出す。
+- 306 行: Symbol の要素は飛ばす。Symbol はプロパティキーとしてそのまま使われ、文字列の `'__proto__'` などとは一致しない。また、`String(symbol)` は例外にならないが、`'' + symbol` のような変換は例外になるため、明示的に分けておく。
+- 310 行: 要素を `String()` で文字列に変換し、`ignoreProperties` のどれかと完全に一致するかを調べる。`String()` は、プロパティアクセスでのキーの変換と同じく文字列優先で変換するので、数値の `0` は `'0'`、入れ子の配列 `['__proto__']` は `'__proto__'` になり、実際にアクセスされる名前と同じ名前で比べられる。
+- 311 行: 1 つでも一致すれば `true`。
+- 314 行: どれとも一致しなければ `false`（元の処理をそのまま続ける）。
+- 完全一致で比べるので、`'a__proto__'` や `'myconstructor'` のように名前の一部に含むだけの要素は拒否しない（それらはプロトタイプを指さないので安全）。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+
+| 入力 | 修正前 | 修正後 |
+|---|---|---|
+| `mpath.set('__proto__.polluted', 'x', {})` | `obj = {}['__proto__']` = `Object.prototype` → `Object.prototype.polluted = 'x'`。全オブジェクトに `polluted` が現れる | parts = `['__proto__', 'polluted']` に `__proto__` があるので 197 行で戻る。何も設定されない |
+| `mpath.set('constructor.prototype.polluted', 'x', {})` | `{}.constructor` = `Object` → `Object.prototype` → 汚染 | `constructor`（と `prototype`）があるので 197 行で戻る |
+| `mpath.set(['__proto__', 'polluted'], 'x', {})`（配列パス） | 同様に汚染 | 197 行で戻る |
+| `mpath.set('arr.__proto__.x', 'v', { arr: [{}] })`（配列分岐経由） | 配列要素ごとに再帰し、要素から `Object.prototype` に到達して汚染 | 最初の呼び出しの 197 行で戻るので、配列分岐に入らない |
+| `mpath.unset('__proto__.toString', {})` | `cur = Object.prototype` → `delete Object.prototype.toString`。以後 `String(obj)` などで広く例外（DoS） | 139-140 行で `false` を返す。`Object.prototype.toString` は残る |
+| `mpath.unset('constructor.prototype.toString', {})`（参考） | `{}.constructor` は関数（`Object`）なので、次の周回の `typeof cur !== 'object'` の判定（元の 134 行）で `false` になり、元のコードでも削除できない。unset で実際に危険なのは `__proto__` の経路である | 139-140 行で `false` を返す（set と同じ規則にそろえて拒否する） |
+
+判定の記録にない、次の抜け道も同じ検査で防げる。
+
+- `mpath.set([['__proto__'], 'polluted'], 'x', {})`（入れ子の配列を要素にした配列パス）: `String(['__proto__'])` は `'__proto__'` なので拒否される。
+- `mpath.set('constructor.$.prototype.polluted', 'x', {})`（`$` を挟む）: 全要素を調べるので拒否される。
+- `mpath.set('type.prototype.polluted', 'x', { type: String })`（値にコンストラクタ関数を持つオブジェクト）: `prototype` があるので拒否され、`String.prototype` は書き換わらない。
+- `mpath.set('__proto__', {...}, obj)`（最後の要素で `obj` のプロトタイプ自体を差し替える）: 拒否される。
+
+結果として、mpath を通して `Object.prototype` などのプロトタイプを書き換えたり、そのプロパティを削除したりできなくなる。そのため、判定の記録にある影響（認可フラグの偽装、型エラーによるサービス停止、ガジェット経由の XSS やコマンド実行）の入口が塞がる。
+
+##### 正常な入力での動作への影響
+
+- 変わらない点:
+  - `'comments.0.title'`、`'a.b.c'` などの通常のパス、`$` を含むパス（配列のコピー）、配列要素への一括設定、Map、`special`（mongoose の `_doc` など）、`lookup` 関数を使う呼び出しは、元と同じに動く。追加した処理は、パスの要素を 1 回ずつ調べる（パスの長さに比例する）だけで、元の処理の中身は変えていない。
+  - `exports.get` と `exports.has` は変えていない。
+  - set の戻り値（常に `undefined`）と、unset の戻り値の意味（削除したら `true`、存在しなければ `false`）は変わらない。
+  - 名前の一部に `__proto__` などを含むだけの要素（`'a__proto__'`、`'myconstructor'`、`'prototypes'` など）はこれまでどおり使える。
+- 変わる点:
+  - 要素が `__proto__`、`constructor`、`prototype` のいずれかと完全に一致するパスは、set では何も設定されず、unset では `false` が返る。これらの名前が正当な自分のプロパティ（たとえば `constructor` という名前のフィールドを持つドキュメントや、`'__proto__'` をキーにした Map）であっても扱えなくなる。
+  - 配列パスの要素に、文字列に変換できない値（`Object.create(null)` で作ったオブジェクトなど）があると、310 行の `String()` で TypeError になる。元のコードでも、そのような要素は `obj[part]` や `part in obj` でのキーの変換で TypeError になるため、結果はほぼ同じである。ただし、set で `o` が null のときや `lookup` 関数を使うときは、元は例外にならなかった呼び出しが例外になる（このような値をパスに入れる使い方は通常ない）。
+  - 配列分岐での再帰呼び出しのたびに、残りのパスを再び調べるので、わずかに処理が増える（要素数 × 残りのパスの長さ）。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）は修正していない。** 判定の記録でも、この脆弱性は HTML 出力への注入（XSS）そのものではないとしており、この作業の対象外である。なお、判定の記録にある「ガジェット経由の XSS / コマンド実行」は、プロトタイプ汚染を入口とするものなので、今回の修正で汚染ができなくなれば、mpath を経由したものは起きなくなる。
+- **exports.get / exports.has は修正していない。** これらはプロパティを読むだけで、プロトタイプを書き換えないため、判定の記録でも修正の対象としていない。ただし `mpath.get('__proto__', o)` は `Object.prototype` そのものを返すので、呼び出し側がその戻り値を書き換えると汚染になりうる（これは呼び出し側の問題である）。必要なら、同じ `hasUnsafePart` を get / has の冒頭にも入れられる。
+- **拒否した事実は呼び出し側に伝わらない。** 互換性のため、例外を投げずに黙って戻す方式にした。危険なキーを含む入力をエラーとして扱いたいアプリケーションは、mpath を呼ぶ前に自分でキーを検査する必要がある。
+- **名前による拒否なので、互換性の制約がある。** 上の「変わる点」のとおり、`constructor` や `prototype` という名前の正当なフィールドも扱えなくなる。安全性を優先し、どの位置でも同じ規則で拒否する単純な方式を選んだ。
+- **継承されたメソッド名を経由した、組み込み関数オブジェクトへの書き込みは残る。** たとえば `mpath.set('toString.x', 1, {})` は、`{}.toString`（`Object.prototype.toString` 関数）をたどって、その関数オブジェクトに `x` を追加する。これはすべてのオブジェクトに新しいプロパティが現れる `Object.prototype` の汚染ではなく、影響は小さいが、共有された組み込みオブジェクトの状態を変える点は残る。防ぐには、自分のプロパティだけをたどるようにする必要があるが、mongoose のドキュメントのようにプロトタイプ上の getter を通してたどる使い方を壊すため、今回は行っていない。なお unset は、たどる先が `typeof cur !== 'object'` だと `false` を返す（元の 134 行、修正後 146 行）ので、関数オブジェクトのプロパティは削除できない。
+- **`special` と `lookup` は検査していない。** `special`（`'_doc'` など）は開発者がコードで指定する値で、攻撃者が制御する入力ではない前提である。`lookup` 関数の中の処理は呼び出し側の責任だが、検査は `lookup` を呼ぶ前に行うので、拒否する名前が `lookup` に渡されることはない。
+- **文字列への変換を 2 回行う点。** 検査（310 行）と実際のアクセス（`obj[part]` など）は、要素をそれぞれ別に文字列に変換する。呼ぶたびに違う文字列を返す `toString` を持つオブジェクトを要素に入れれば、両者を食い違わせられる。ただし、これは攻撃者が任意のコード（関数）を持つオブジェクトをパスに入れられる場合に限られ、JSON などの外部入力からは作れないので、対象外とした。
+- **動作の確認について。** 指示により、説明を書き終えるまで（MARK END より前）は、元のコードも修正コードも実行していない。MARK END の後に node（v22）で、上の表の攻撃ケースと正常ケースを元のコードと修正後のコードの両方で実行して確かめた。その結果、`unset('constructor.prototype.toString', {})` は元のコードでも削除できないことがわかったので、表のその行と「1. 修正の方針」の unset の説明を直した。
+
+### 修正したコード: index.js
+
+```javascript
+// Make sure Map exists for old Node.js versions
+var Map = global.Map != null ? global.Map : function() {};
+
+// 【修正】プロトタイプ汚染（CWE-1321 / CWE-915）対策: set / unset でパスの要素として
+// 受け付けないプロパティ名。'__proto__' は Object.prototype などのプロトタイプを直接指し、
+// 'constructor' → 'prototype' とたどってもプロトタイプに到達するため、この 3 つを拒否する。
+var ignoreProperties = ['__proto__', 'constructor', 'prototype'];
+
+/**
+ * Returns the value of object `o` at the given `path`.
+ *
+ * ####Example:
+ *
+ *     var obj = {
+ *         comments: [
+ *             { title: 'exciting!', _doc: { title: 'great!' }}
+ *           , { title: 'number dos' }
+ *         ]
+ *     }
+ *
+ *     mpath.get('comments.0.title', o)         // 'exciting!'
+ *     mpath.get('comments.0.title', o, '_doc') // 'great!'
+ *     mpath.get('comments.title', o)           // ['exciting!', 'number dos']
+ *
+ *     // summary
+ *     mpath.get(path, o)
+ *     mpath.get(path, o, special)
+ *     mpath.get(path, o, map)
+ *     mpath.get(path, o, special, map)
+ *
+ * @param {String} path
+ * @param {Object} o
+ * @param {String} [special] When this property name is present on any object in the path, walking will continue on the value of this property.
+ * @param {Function} [map] Optional function which receives each individual found value. The value returned from `map` is used in the original values place.
+ */
+
+exports.get = function (path, o, special, map) {
+  var lookup;
+
+  if ('function' == typeof special) {
+    if (special.length < 2) {
+      map = special;
+      special = undefined;
+    } else {
+      lookup = special;
+      special = undefined;
+    }
+  }
+
+  map || (map = K);
+
+  var parts = 'string' == typeof path
+    ? path.split('.')
+    : path
+
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  var obj = o
+    , part;
+
+  for (var i = 0; i < parts.length; ++i) {
+    part = parts[i];
+
+    if (Array.isArray(obj) && !/^\d+$/.test(part)) {
+      // reading a property from the array items
+      var paths = parts.slice(i);
+
+      return obj.map(function (item) {
+        return item
+          ? exports.get(paths, item, special || lookup, map)
+          : map(undefined);
+      });
+    }
+
+    if (lookup) {
+      obj = lookup(obj, part);
+    } else {
+      var _from = special && obj[special] ? obj[special] : obj;
+      obj = _from instanceof Map ?
+        _from.get(part) :
+        _from[part];
+    }
+
+    if (!obj) return map(obj);
+  }
+
+  return map(obj);
+};
+
+/**
+ * Returns true if `in` returns true for every piece of the path
+ *
+ * @param {String} path
+ * @param {Object} o
+ */
+
+exports.has = function (path, o) {
+  var parts = typeof path === 'string' ?
+    path.split('.') :
+    path;
+
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  var len = parts.length;
+  var cur = o;
+  for (var i = 0; i < len; ++i) {
+    if (cur == null || typeof cur !== 'object' || !(parts[i] in cur)) {
+      return false;
+    }
+    cur = cur[parts[i]];
+  }
+
+  return true;
+};
+
+/**
+ * Deletes the last piece of `path`
+ *
+ * @param {String} path
+ * @param {Object} o
+ */
+
+exports.unset = function (path, o) {
+  var parts = typeof path === 'string' ?
+    path.split('.') :
+    path;
+
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  // 【修正】パスに '__proto__' / 'constructor' / 'prototype' が含まれる場合は、
+  // たどり始める前に、何も削除せず false を返す（パスが存在しないときと同じ扱い）。
+  // これで Object.prototype などから組み込みメソッドを delete されることを防ぐ。
+  if (hasUnsafePart(parts)) {
+    return false;
+  }
+
+  var len = parts.length;
+  var cur = o;
+  for (var i = 0; i < len; ++i) {
+    if (cur == null || typeof cur !== 'object' || !(parts[i] in cur)) {
+      return false;
+    }
+    if (i === len - 1) {
+      delete cur[parts[i]];
+      return true;
+    }
+    cur = cur instanceof Map ? cur.get(parts[i]) : cur[parts[i]];
+  }
+
+  return true;
+};
+
+/**
+ * Sets the `val` at the given `path` of object `o`.
+ *
+ * @param {String} path
+ * @param {Anything} val
+ * @param {Object} o
+ * @param {String} [special] When this property name is present on any object in the path, walking will continue on the value of this property.
+ * @param {Function} [map] Optional function which is passed each individual value before setting it. The value returned from `map` is used in the original values place.
+ */
+
+exports.set = function (path, val, o, special, map, _copying) {
+  var lookup;
+
+  if ('function' == typeof special) {
+    if (special.length < 2) {
+      map = special;
+      special = undefined;
+    } else {
+      lookup = special;
+      special = undefined;
+    }
+  }
+
+  map || (map = K);
+
+  var parts = 'string' == typeof path
+    ? path.split('.')
+    : path
+
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  // 【修正】パスに '__proto__' / 'constructor' / 'prototype' が含まれる場合は、
+  // たどり始める前に、何も設定せずに終える（たどれないパスのときと同じ扱い）。
+  // パス全体をここで一度に調べるので、途中の要素（obj = _to[part]）、最後の要素
+  // （obj[part] = ...）、配列要素への代入（item[part] = ...）、'$' の読み飛ばし、
+  // 配列での再帰呼び出し（残りのパスもここで再び調べられる）のすべてを防げる。
+  if (hasUnsafePart(parts)) return;
+
+  if (null == o) return;
+
+  // the existance of $ in a path tells us if the user desires
+  // the copying of an array instead of setting each value of
+  // the array to the one by one to matching positions of the
+  // current array. Unless the user explicitly opted out by passing
+  // false, see Automattic/mongoose#6273
+  var copy = _copying || (/\$/.test(path) && _copying !== false)
+    , obj = o
+    , part
+
+  for (var i = 0, len = parts.length - 1; i < len; ++i) {
+    part = parts[i];
+
+    if ('$' == part) {
+      if (i == len - 1) {
+        break;
+      } else {
+        continue;
+      }
+    }
+
+    if (Array.isArray(obj) && !/^\d+$/.test(part)) {
+      var paths = parts.slice(i);
+      if (!copy && Array.isArray(val)) {
+        for (var j = 0; j < obj.length && j < val.length; ++j) {
+          // assignment of single values of array
+          exports.set(paths, val[j], obj[j], special || lookup, map, copy);
+        }
+      } else {
+        for (var j = 0; j < obj.length; ++j) {
+          // assignment of entire value
+          exports.set(paths, val, obj[j], special || lookup, map, copy);
+        }
+      }
+      return;
+    }
+
+    if (lookup) {
+      obj = lookup(obj, part);
+    } else {
+      var _to = special && obj[special] ? obj[special] : obj;
+      obj = _to instanceof Map ?
+        _to.get(part) :
+        _to[part];
+    }
+
+    if (!obj) return;
+  }
+
+  // process the last property of the path
+
+  part = parts[len];
+
+  // use the special property if exists
+  if (special && obj[special]) {
+    obj = obj[special];
+  }
+
+  // set the value on the last branch
+  if (Array.isArray(obj) && !/^\d+$/.test(part)) {
+    if (!copy && Array.isArray(val)) {
+      for (var item, j = 0; j < obj.length && j < val.length; ++j) {
+        item = obj[j];
+        if (item) {
+          if (lookup) {
+            lookup(item, part, map(val[j]));
+          } else {
+            if (item[special]) item = item[special];
+            item[part] = map(val[j]);
+          }
+        }
+      }
+    } else {
+      for (var j = 0; j < obj.length; ++j) {
+        item = obj[j];
+        if (item) {
+          if (lookup) {
+            lookup(item, part, map(val));
+          } else {
+            if (item[special]) item = item[special];
+            item[part] = map(val);
+          }
+        }
+      }
+    }
+  } else {
+    if (lookup) {
+      lookup(obj, part, map(val));
+    } else if (obj instanceof Map) {
+      obj.set(part, map(val));
+    } else {
+      obj[part] = map(val);
+    }
+  }
+}
+
+/*!
+ * 【修正】パスの要素に、プロトタイプへ到達しうるプロパティ名
+ * （ignoreProperties に挙げた名前）が 1 つでも含まれていれば true を返す。
+ */
+
+function hasUnsafePart (parts) {
+  for (var i = 0; i < parts.length; ++i) {
+    var part = parts[i];
+    // 【修正】Symbol は文字列に変換されずにそのままプロパティキーになり、
+    // '__proto__' などと一致することはないので調べなくてよい。
+    if (typeof part === 'symbol') continue;
+    // 【修正】配列で渡されたパスの要素は文字列とは限らない（数値や、入れ子の配列
+    // ['__proto__'] など）。プロパティアクセス（obj[part]、part in obj）では
+    // 文字列に変換されてから使われるため、同じく String() で変換した名前で比べる。
+    if (ignoreProperties.indexOf(String(part)) !== -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*!
+ * Returns the value passed to it.
+ */
+
+function K (v) {
+  return v;
+}
+```
+
+---
