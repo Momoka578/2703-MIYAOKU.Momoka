@@ -1,0 +1,702 @@
+## No.37 CVE-2017-16029 hostr（npm パッケージ hostr 2.3.5、lib/routes/statics.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16029.json
+- 判定（第2回）: 脆弱性あり（パストラバーサル／ディレクトリトラバーサル・CWE-22）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるパストラバーサル（CWE-22）。「その他の気付き」の Access-Control-Allow-Origin: * と、全インターフェースで待ち受ける点は、直してよい。
+- 修正したファイル: cli.js、server.js、statics.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 85,702（入力 16 ／ キャッシュ作成 44,204 ／ 出力〔推定〕 41,482）、キャッシュ読込 294,343、総処理 380,045、リクエスト 8 回（出力の記録値 41,475）
+  - うちコード（取得・読解を含む）: 新規 64,036（入力 12 ／ キャッシュ作成 36,250 ／ 出力〔推定〕 27,774）、キャッシュ読込 179,355、総処理 243,391、リクエスト 6 回（出力の記録値 27,691）
+  - うち説明: 新規 21,666（入力 4 ／ キャッシュ作成 7,954 ／ 出力〔推定〕 13,708）、キャッシュ読込 114,988、総処理 136,654、リクエスト 2 回（出力の記録値 13,784）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後の書き換えまで）: 新規 10,851（入力 6 ／ キャッシュ作成 6,270 ／ 出力〔推定〕 4,575）、キャッシュ読込 284,120、総処理 294,971、リクエスト 3 回（出力の記録値 3,750）
+
+### 修正コードの説明
+
+#### No.37 CVE-2017-16029 hostr（lib/routes/statics.js ほか）の修正の説明
+
+修正ファイル:
+
+- `fix01_statics.js`（元: `lib/routes/statics.js`）… パストラバーサル（CWE-22）の修正（本体）
+- `fix01_server.js`（元: `lib/server.js`）… 待ち受けアドレスを 127.0.0.1 に限定、CORS（`Access-Control-Allow-Origin: *`）を既定で無効化
+- `fix01_cli.js`（元: `lib/cli.js`）… 上の 2 つを利用者が切り替えられるよう、`--host` と `--cors` オプションを追加
+
+##### 1. 修正の方針
+
+###### 1-1. パストラバーサル（CWE-22）… `lib/routes/statics.js`
+
+- 原因: 元のコード 26 行の `var filePath = process.cwd()+(resource.pathname || '/');` が、URL のパス名を公開ルート（カレントディレクトリ）に**文字列として連結するだけ**で、`..` の正規化も「結果が公開ルートの配下か」の確認もしていない。そのため `GET /../../../../etc/passwd` のような生の `..` を含むリクエストで、`fs.stat` → `fs.createReadStream` → `pipe(res)` により公開ディレクトリ外の任意のファイルが読み出せる。
+- 防ぎ方: 「**正規化してから、公開ルートの配下かを確かめる**」方式にする。
+  1. `path.join(root, pathname)` で `..` や `.`、連続した `/` を正規化した絶対パスを作る。
+  2. `path.relative(root, filePath)` で公開ルートからの相対パスを求め、それが `..` で始まる（親ディレクトリ側に出る）か、絶対パスになる（Windows で別ドライブを指す）なら、**`fs.stat` などファイルに触れる処理より前に** 403 を返して終える。
+  3. あわせて、パス名に NUL バイト（`\0`）が含まれていれば 400 を返す。
+- この方法を選んだ理由:
+  - `..` という文字列を探して消す・拒否する「ブラックリスト方式」は、`....//`、`\`（Windows の区切り文字）、将来のデコード処理の追加などで抜けが生じやすい。最終的に開くパスそのものを正規化して、公開ルートの配下かを確かめる方式なら、どんな書き方の `..` でも、正規化後の結果だけで判定できる。
+  - 配下かどうかの判定に `filePath.indexOf(root + '/') === 0` のような前置一致ではなく `path.relative` を使ったのは、(a) 公開ルートが `/` のような区切り文字で終わるパスのときも正しく動く、(b) Windows ではドライブ名や大文字小文字の違いも `path` モジュールが OS に合わせて扱う、(c) `/srv/pub` と `/srv/pub2` のような「前方が一致するだけの別ディレクトリ」を誤って配下と見なさない、ためである。
+  - 拒否はファイルの存在確認より前に行うので、公開ルート外のファイルが「存在するかどうか」も応答から分からない（存在しても、しなくても同じ 403）。
+  - 拒否時は（以後の静的ファイル処理や 404 処理に回さず）その場で応答を終え、ログにも `(rejected)` として残す。
+  - URL のパーセントエンコード（`%2e%2e` など）のデコードは、元のコードもしていないため、動作を変えないよう追加していない（デコードしないので `%2e%2e` は `..` として働かない。仮に将来デコードを追加しても、判定は正規化後のパスで行うので、この確認は有効なまま）。
+
+###### 1-2. 全インターフェースでの待ち受け … `lib/server.js`（判定の記録「補足」）
+
+- 元のコードは `listen(port)` とホストを省略しており、全インターフェース（0.0.0.0 / ::）で待ち受ける。同じネットワーク上の第三者が直接アクセスできる。
+- README の使い方は「`http://localhost:3000` で見る」開発用サーバーなので、**既定の待ち受けを 127.0.0.1 に限定**する。ただし README にはスマートフォン等での確認（LiveReload）にも触れているため、他の端末から見たいときは `--host 0.0.0.0` で明示的に広げられるようにした（安全側を既定にし、必要な人だけが選ぶ）。
+
+###### 1-3. `Access-Control-Allow-Origin: *` … `lib/server.js`（判定の記録「その他の気付き」）
+
+- 元のコードは全応答に `Access-Control-Allow-Origin: *` を付けている。これだと、開発者がブラウザで開いた**任意の Web サイトの JavaScript が `fetch('http://localhost:3000/…')` で公開ディレクトリ内のファイル（ソースコード、設定ファイルなど）を読み取れる**。サーバーを 127.0.0.1 に限定しても、ブラウザは同じマシン上で動くのでこの経路は残る。
+- そこで **CORS を既定で無効**にし、`--cors <オリジン>` で許可するオリジンを明示したときだけ CORS ヘッダを付けるようにした（他の開発サーバーからの読み込みに使っていた人は、`--cors http://localhost:8080` や、元と同じ動作が必要なら `--cors '*'` で戻せる）。
+- この部分を書き換えるにあたり、元のコードの「プリフライト（OPTIONS）に 200 で応答したあとも、別に登録した `_handle` が同じリクエストを処理してしまう」構造（後述）も、1 つのリスナーにまとめて解消した。
+
+###### 1-4. `lib/cli.js`
+
+- 1-2・1-3 の設定をコマンドラインから変えられるよう、`--host`（`-a`）と `--cors`（`-o`）を追加し、`server` に渡すだけの変更である。既定値は安全側（`127.0.0.1`、`off`）にした。
+
+##### 2. 変更箇所ごとの説明
+
+###### 2-1. `fix01_statics.js` 5〜6 行（元の 4〜5 行の間に追加）
+
+修正後:
+
+```js
+// 【修正】パスの正規化と「公開ルートの配下か」の確認に path モジュールを使う
+var path = require('path');
+```
+
+- Node.js 標準の `path` モジュールを読み込む。以下の `path.resolve` / `path.join` / `path.relative` / `path.isAbsolute` / `path.sep` に使う。
+
+###### 2-2. `fix01_statics.js` 26〜31 行（追加）
+
+修正後:
+
+```js
+  // 【修正】不正なパスのリクエストを、ファイルに一切触れずに拒否する（拒否したこともログに残す）
+  var _reject = function(req, res, statusCode) {
+    res.writeHead(statusCode);
+    res.end();
+    debug.log([statusCode, req.method, req.url, '(rejected)'].join(' '));
+  };
+```
+
+- 28〜29 行: 指定したステータスコード（400 / 403）で、本文なしの応答を返して終える。
+- 30 行: 拒否したことをログに出す。元のコードのアクセスログ（`res.on('finish', …)`）は `fs.stat` の呼び出しの後で登録されるので、その前に応答を終える拒否のときはログが出ない。攻撃の試みに気づけるよう、ここで同じ形式（ステータス・メソッド・URL）のログを出す。
+
+###### 2-3. `fix01_statics.js` 34〜55 行（元の 25〜28 行を置き換え）
+
+修正前（元の 25〜28 行）:
+
+```js
+    var resource = url.parse(req.url);
+    var filePath = process.cwd()+(resource.pathname || '/');
+
+    if(filePath[filePath.length-1] === '/') filePath += 'index.html';
+```
+
+修正後:
+
+```js
+    var resource = url.parse(req.url);
+    // 【修正】公開ルート（カレントディレクトリ）を絶対パスで求める
+    var root = path.resolve(process.cwd());
+    var pathname = resource.pathname || '/';
+
+    // 【修正】NUL バイトを含むパスは 400 で拒否する（fs に渡すと例外になり、サーバーが落ちるのを防ぐ）
+    if(pathname.indexOf('\0') !== -1) {
+      return _reject(req, res, 400);
+    }
+
+    // 【修正】文字列の連結をやめ、path.join で ".." や "." を正規化したうえで公開ルートと結合する
+    var filePath = path.join(root, pathname);
+
+    // 【修正】末尾が "/" かどうかは URL のパス名で判定する（OS の区切り文字に左右されないように）
+    if(pathname[pathname.length-1] === '/') filePath = path.join(filePath, 'index.html');
+
+    // 【修正】正規化後のパスが公開ルートの外（親ディレクトリ側や別ドライブ）を指していれば、
+    //         fs.stat / fs.createReadStream を呼ぶ前に 403 で拒否する
+    var relativePath = path.relative(root, filePath);
+    if(relativePath.split(path.sep)[0] === '..' || path.isAbsolute(relativePath)) {
+      return _reject(req, res, 403);
+    }
+```
+
+各行の働き:
+
+- 34 行（変更なし）: リクエスト URL を解析する（クエリ文字列を除いたパス名を得る）。
+- 36 行: 公開ルートを `path.resolve(process.cwd())` で正規化した絶対パスとして求める。元のコードと同じく、リクエストごとにカレントディレクトリを使う。
+- 37 行: URL のパス名（なければ `/`）を変数に取り出す。元の 26 行の `(resource.pathname || '/')` と同じ値。
+- 40〜42 行: パス名に NUL バイトがあれば 400 で拒否する。NUL を含むパスを `fs.stat` に渡すと、新しい Node.js では（コールバックのエラーではなく）その場で例外が投げられ、`process.nextTick` から呼ばれているこのハンドラでは捕まえられずにサーバーが停止する。通常の HTTP サーバー経由では生の NUL は届きにくいが、`server.start(httpServer)` に別のサーバーを渡す使い方や、将来デコード処理を加えた場合に備えた防御である。
+- 45 行: 元の「文字列連結」を `path.join(root, pathname)` に置き換えた。`path.join` は結合と同時に `..` / `.` / 連続した区切り文字を正規化する。たとえば公開ルートが `/home/u/site`、パス名が `/../../../../etc/passwd` なら、結果は `/etc/passwd` になる（元のコードでは `/home/u/site/../../../../etc/passwd` という未正規化の文字列のまま OS に渡され、OS が `..` をたどっていた）。正規化されたパスになるので、次の 52〜55 行で「どこを指しているか」を正しく判定できる。
+- 48 行: 元の 28 行と同じく、パス名が `/` で終わるときは `index.html` を付け足す。元は `filePath` の末尾を見ていたが、`path.join` は Windows では区切りを `\` に変えるので、OS に左右されない URL のパス名（`pathname`）の末尾で判定するようにした（Linux / macOS での結果は元と同じ）。
+- 52 行: 公開ルートから見た、開こうとしているファイルの相対パスを求める。配下なら `index.html` や `css/main.css` のような形、配下の外なら `../secret.txt` や `../../etc/passwd` のように `..` で始まる形になる。Windows で別ドライブを指すときは `D:\…` のような絶対パスになる。
+- 53〜55 行: 相対パスの先頭の要素が `..`（＝公開ルートより上に出る）か、相対パスが絶対パス（＝別ドライブ）なら、403 で拒否して処理を終える。`split(path.sep)[0] === '..'` と要素単位で比べるので、`..foo` のような「`..` で始まる名前のファイル」を誤って拒否することはない。この判定は 58 行の `fs.stat` より前にあるので、拒否したパスに対しては `fs.stat`・`fs.createReadStream` が一度も呼ばれない。
+
+これで脆弱性が防げる理由: 元のコードで公開ディレクトリ外のファイルが読めたのは、未正規化のパスがそのまま `fs.stat`／`fs.createReadStream` に渡っていたためである。修正後は、ファイルを開く前に必ず「正規化後のパスが公開ルートの配下か」を確認し、配下でなければ応答を終えるので、`fs` に渡るパスは常に公開ルートの配下になる。後続の処理（ETag の計算、`fs.createReadStream`）は確認済みの `filePath` をそのまま使っている。
+
+###### 2-4. `fix01_server.js` 101〜129 行（元の 101〜116 行を置き換え）
+
+修正前（元の 101〜116 行）:
+
+```js
+      var port = isNaN(options.port) ? 3000 : +options.port;
+      _httpServer = httpServer || http.createServer(function(req, res) {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Request-Method', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'OPTIONS, GET');
+        res.setHeader('Access-Control-Allow-Headers', '*');
+        if ( req.method === 'OPTIONS' ) {
+          res.writeHead(200);
+          res.end();
+          return;
+        }
+      });
+      _httpServer.on('request', _handle);
+      _httpServer.listen(port, function() {
+        debug.log('Listening on '+port);
+      });
+```
+
+修正後:
+
+```js
+      var port = isNaN(options.port) ? 3000 : +options.port;
+      // 【修正】待ち受けるアドレス。既定は 127.0.0.1（このマシンからだけ接続できる）。
+      //         他の端末から見る必要があるときだけ、options.host（CLI の --host）で 0.0.0.0 などを明示する
+      var host = (typeof options.host === 'string' && options.host !== '') ? options.host : '127.0.0.1';
+      // 【修正】CORS は既定で無効にする。options.cors（CLI の --cors）で許可するオリジンを明示したときだけ
+      //         CORS ヘッダを付ける（"*" を全応答に付けて、どのサイトからでも応答を読めてしまうのをやめる）
+      var cors = (typeof options.cors === 'string' && options.cors !== '' && options.cors !== 'off') ? options.cors : null;
+
+      // 【修正】リクエストの処理を 1 つのリスナーにまとめる。プリフライト（OPTIONS）に応答したら return し、
+      //         _handle（静的ファイルの処理）には渡さない（応答済みのレスポンスへの書き込みで例外になるのを防ぐ）
+      _httpServer = httpServer || http.createServer();
+      _httpServer.on('request', function(req, res) {
+        if(cors) {
+          res.setHeader('Access-Control-Allow-Origin', cors);
+          res.setHeader('Access-Control-Request-Method', '*');
+          res.setHeader('Access-Control-Allow-Methods', 'OPTIONS, GET');
+          res.setHeader('Access-Control-Allow-Headers', '*');
+          if ( req.method === 'OPTIONS' ) {
+            res.writeHead(200);
+            res.end();
+            return;
+          }
+        }
+        _handle(req, res);
+      });
+      // 【修正】待ち受けるアドレスを指定して listen する（ホスト省略＝全インターフェースでの待ち受けをやめる）
+      _httpServer.listen(port, host, function() {
+        debug.log('Listening on '+host+':'+port);
+      });
+```
+
+各行の働き:
+
+- 104 行: 待ち受けるアドレスを決める。`options.host` に空でない文字列が渡されたときだけそれを使い、それ以外（未指定・不正な値）は `127.0.0.1` にする。不正な値のときに「全インターフェース」へ戻るのではなく、安全側（ローカルのみ）に倒れる。
+- 107 行: CORS で許可するオリジンを決める。`options.cors` に `off` 以外の空でない文字列が渡されたときだけ有効（その文字列を `Access-Control-Allow-Origin` に使う）、それ以外は `null`（CORS ヘッダを付けない）。
+- 111 行: `http.createServer()` をコールバックなしで作る（外部から `httpServer` が渡されたときはそれを使う点は元と同じ）。
+- 112〜125 行: リクエストを処理するリスナーを 1 つだけ登録する。
+  - 113〜117 行: CORS が有効なときだけ、元と同じ 4 つのヘッダを付ける。ただし `Access-Control-Allow-Origin` は `*` 固定ではなく、指定されたオリジンにする。
+  - 118〜122 行: CORS が有効なときのプリフライト（OPTIONS）には元と同じく 200 で応答し、`return` して `_handle` に渡さない。
+  - 124 行: それ以外のリクエストを、元の `_httpServer.on('request', _handle)` と同じく `_handle` に渡す。
+  - 元のコードでは `createServer` のコールバックと `on('request', _handle)` が別々の `request` リスナーとして登録されていたため、OPTIONS に 200 で応答して `return` しても、2 つ目のリスナー `_handle` が同じリクエストを処理し続け、statics（または notfound）が応答済みのレスポンスにヘッダを書こうとする。1 つのリスナーにまとめ、プリフライトでは `_handle` を呼ばないようにして、この二重処理をなくした。
+- 127 行: `listen(port, host, …)` とアドレスを指定して待ち受ける。既定では 127.0.0.1 だけで待ち受けるので、他のマシンからは接続できない。
+- 128 行: 起動ログに待ち受けアドレスも出す（例: `Listening on 127.0.0.1:3000`）。どこで待ち受けているかを利用者が確認できる。
+
+これで防げること: 既定の状態では、(1) 同じネットワーク上の他のマシンから hostr に接続できない、(2) ブラウザで開いた他の Web サイトが `fetch` などで hostr の応答（公開ディレクトリ内のファイルの内容）を読み取れない（CORS ヘッダがないため、ブラウザが読み取りを拒否する）。
+
+###### 2-5. `fix01_cli.js` 22〜25 行・30〜35 行・104〜109 行
+
+修正前（元の 21〜22 行、92〜95 行）:
+
+```js
+  .option(['p', 'port'], 'HTTP port (3000)', 3000)
+  .option(['q', 'quiet'], 'Quiet mode')
+...
+var server = require('./server')({
+  port: port
+})
+```
+
+修正後:
+
+```js
+  .option(['p', 'port'], 'HTTP port (3000)', 3000)
+  // 【修正】待ち受けるアドレスを指定できるようにする（既定は 127.0.0.1。他の端末から見るときだけ --host 0.0.0.0）
+  .option(['a', 'host'], 'HTTP host address to listen on (default=127.0.0.1, use 0.0.0.0 to allow other devices)', '127.0.0.1')
+  // 【修正】CORS は既定で無効。使うときだけ許可するオリジンを指定する（例: --cors http://localhost:8080）
+  .option(['o', 'cors'], 'Allowed origin for CORS, e.g. http://localhost:8080 or "*" (default=off)', 'off')
+  .option(['q', 'quiet'], 'Quiet mode')
+...
+/**
+ * 【修正】argr の値は配列で返ることがある（例: --watch off → ['off']）ので、最初の値を取り出す
+ */
+function _firstValue(value) {
+  return Array.isArray(value) ? value[0] : value;
+}
+...
+var server = require('./server')({
+  port: port,
+  // 【修正】待ち受けるアドレスと CORS の設定を server に渡す
+  host: _firstValue(argr.get('host')),
+  cors: _firstValue(argr.get('cors'))
+})
+```
+
+- 23 行: `--host`（短縮形 `-a`）を追加。既定値は `127.0.0.1`。`-h` はヘルプに使われているため、短縮形は「address」の `a` にした。
+- 25 行: `--cors`（短縮形 `-o` ＝ origin）を追加。既定値は `off`（無効）。既存の `--watch off` / `--livereload off` と同じく「値を取るオプション」として扱われるよう、既定値を持たせた。
+- 33〜35 行: 既存のコードが `argr.get('watch')[0]` のように値を配列として扱っていることから、利用者が指定した値は配列で返ると考えられる。配列なら先頭の値、そうでなければそのままの値を返す小さな関数を追加した。
+- 107〜108 行: `host` と `cors` の値を `server` に渡す。`server` 側（104・107 行）で文字列かどうかを確かめ、そうでなければ安全側の既定値になる。
+
+###### 2-6. 空白だけの差分
+
+- 書き出しの際に、元のコードの行末にあった空白が消えている（`fix01_statics.js` 13・83・110 行、`fix01_server.js` 11・94 行）。行末の空白だけの違いで、動作には影響しない。
+
+##### 3. 修正の結果
+
+###### 3-1. 判定の記録にある攻撃の扱い
+
+公開ルートを `/home/u/site` とする。
+
+| リクエスト（`curl --path-as-is` など） | 修正前 | 修正後 |
+|---|---|---|
+| `GET /../../../../etc/passwd` | `/home/u/site/../../../../etc/passwd` を開き、`/etc/passwd` の内容を返す | `path.join` で `/etc/passwd` に正規化 → 相対パス `../../etc/passwd` が `..` で始まる → **403**（`fs` は呼ばれない） |
+| `GET /../secret.txt`（判定時の PoC と同じ形） | `<pub>/../secret.txt` が `fs.stat` に成功し、読み出しへ進む | 相対パス `../secret.txt` → **403** |
+| `GET /sub/../../secret.txt` | 公開ルートの親にある `secret.txt` を返す | 相対パス `../secret.txt` → **403** |
+| `GET /../`（公開ルートの親の `index.html`） | 親ディレクトリの `index.html` を返す | 相対パス `../index.html` → **403** |
+| `GET /%2e%2e/secret.txt` | デコードされないので `%2e%2e` という名前のディレクトリを探し、無ければ 404 | 同じ（`%2e%2e` は公開ルート配下の名前として扱われ、無ければ 404） |
+| 同じ LAN の別マシンから接続 | 接続でき、上の攻撃も可能 | 既定では 127.0.0.1 でしか待ち受けないので**接続できない** |
+| 開発者のブラウザで開いた悪意あるサイトが `fetch('http://localhost:3000/…')` | `Access-Control-Allow-Origin: *` があるため、応答の内容を読み取れる | CORS ヘッダがないので、ブラウザが**応答の読み取りを拒否**する |
+
+- 403 は、公開ルート外のファイルが存在するかどうかにかかわらず同じ応答になる（存在確認の前に拒否するため）。
+- Windows で `\` を使った `..\..\` の場合も、`path.join`（win32）が `\` を区切りとして正規化するので、同じく相対パスが `..` で始まり 403 になる。別ドライブを指すパスは `path.isAbsolute(relativePath)` で 403 になる。
+- `GET /..\secret.txt` のように `\` を使ったリクエストは、Linux でも `url.parse` がパス名の `\` を `/` に置き換えるため、元のコードでは `/../secret.txt` と同じく公開ルート外のファイルが読めた（MARK END 後の確認で判明）。修正後は正規化後のパスで判定するので、これも 403 になる。
+
+###### 3-2. 正常な入力での動作への影響
+
+変わらない点:
+
+- `GET /`（公開ルートの `index.html`）、`GET /css/main.css`、`GET /dir/`（`dir/index.html`）など、公開ルート配下のファイルは元と同じように返す。キャッシュ（ETag、`If-None-Match`、`Cache-Control`）、存在しないファイルの 404、ディレクトリを末尾 `/` なしで指定したときの扱いも元と同じ。
+- `GET /sub/../index.html` のように、`..` を含んでも正規化後に公開ルート配下に収まるパスは配信される（拒否はしない）。
+- クエリ文字列（`?v=1` など）は元と同じく無視される。パーセントエンコードのデコードをしない点も元と同じ。
+- 自分のマシンのブラウザから `http://localhost:3000`（または `http://127.0.0.1:3000`）で見る通常の使い方は、そのまま使える。
+
+変わる点:
+
+- 公開ルートの外を指すパスは 403、NUL バイトを含むパスは 400 になり、ログに `(rejected)` と出る。
+- `..` の解決が OS 任せ（元）から `path.join` による文字列上の正規化（修正後）に変わるため、`GET /a/../index.html` のように**存在しないディレクトリ `a` を経由する**パスの扱いが変わる。元は OS が途中のディレクトリをたどれず 404 だったが、修正後は `index.html` に正規化されて 200 になる（どちらも公開ルート配下の話で、安全性には影響しない）。
+- スマートフォンや別の PC から見る場合は、`hostr --host 0.0.0.0`（または特定のアドレス）を明示して起動する必要がある。起動ログは `Listening on 127.0.0.1:3000` のようにアドレス付きになる。
+- 既定では CORS ヘッダが付かない。別オリジン（例: `http://localhost:8080` の別の開発サーバー）から `fetch` で hostr のファイルを読んでいた場合は、`hostr --cors http://localhost:8080` のように許可するオリジンを指定する（元と同じ `*` にしたい場合は `--cors '*'` とクォートして指定する）。
+- CORS が無効（既定）のときは、OPTIONS リクエストを特別扱いせず通常の処理（静的ファイル）に渡す。CORS を有効にしたときのプリフライトには元と同じく 200 を返し、その後に静的ファイルの処理は行わない（元のコードでは、200 を返した後も `_handle` が同じレスポンスを処理しており、MARK END 後の確認では `OPTIONS /` 1 回で statics の `res.setHeader` が `ERR_HTTP_HEADERS_SENT` を投げてサーバーが停止した。修正後は停止しない）。
+- `server.start(httpServer)` に外部の HTTP サーバーを渡した場合も、`cors` を指定したときに限り CORS ヘッダが付くようになる（指定しなければ元と同じく付かない）。
+- ETag の計算に使う `filePath` が正規化後のパスになるので、ETag の値は変わる（ETag は元々起動ごとの乱数 `_seed` を含むため、互換性の問題はない）。
+
+##### 4. 注意点
+
+- XSS（CWE-79）: 判定の記録では XSS に当たる指摘はない（ファイル内容をそのまま返すだけ）。この作業の対象外でもあり、XSS に関する変更はしていない。
+- 修正しなかったもの・残る制約:
+  - **公開ルート内のシンボリックリンク**: 配下かどうかの判定はパスの文字列（正規化後）で行っているため、公開ルート内に置かれた「外を指すシンボリックリンク」はたどって配信される。リンクを置けるのは公開ディレクトリの持ち主自身であり、判定の記録の攻撃（URL の `..`）とは別の問題なので変えていない。必要なら `fs.realpath` で実体のパスを求めて、もう一度同じ判定をする。
+  - **公開ルート内のドットファイル**: `.git/`、`.env`、`.hostrignore` など、カレントディレクトリ配下のファイルはすべて配信される。「カレントディレクトリを公開する」という hostr の仕様どおりの動作で、トラバーサルではないため変えていない。秘密情報のあるディレクトリで起動しないこと。
+  - **LiveReload（tiny-lr、既定 35729 番）**: `lib/cli.js` の `reloader.listen(rport, …)` はアドレスを指定しておらず、tiny-lr の既定（全インターフェースの可能性が高い）のままである。公開ディレクトリのファイルを配信するものではなく、この版の tiny-lr の `listen` がアドレス引数を取るかをこのリポジトリ内で確認できないため変えていない。
+  - **`Last-Modified` ヘッダ（`fix01_statics.js` 84 行、元の 57 行）**: `Date` オブジェクトをそのまま渡しているため、タイムゾーン名が日本語になる環境と新しい Node.js の組み合わせでは、ヘッダ値の検査で例外になる（判定時の確認でも発生）。また値も「今から 60 秒後」で、本来の最終更新日時ではない。セキュリティの指摘ではなく、判定の記録の修正対象でもないので変えていない（直すなら `stat.mtime.toUTCString()` を使う）。
+  - **`--host` / `--cors` と argr**: `argr` はこのリポジトリに含まれない依存パッケージなので、オプションの値の返し方は既存コードの使い方（`argr.get('watch')[0]`）から推測した。配列でも文字列でも受け取れるようにし、想定外の値のときは `server` 側で安全側の既定値（127.0.0.1、CORS 無効）になるようにしてある。
+  - **`--host 0.0.0.0` を指定した場合**: 同じネットワークの他人からも公開ディレクトリ内のファイルは見える（hostr の目的どおり）。ただしトラバーサルは修正済みなので、公開ディレクトリの外は読めない。
+  - **`--cors '*'` を指定した場合**: 元と同じく、どのサイトからでも公開ディレクトリ内のファイルを読み取れる状態に戻る。必要なオリジンだけを指定することを勧める。
+  - README には `--host` / `--cors` の説明を追記していない（コードの修正のみ）。
+
+### 修正したコード: cli.js
+
+```javascript
+'use strict';
+
+// Dependencies
+var path = require('path');
+var Argr = require('argr');
+var _ = require('lodash');
+
+// Configuration
+var pkg = require(__dirname+'/../package.json');
+
+// Command-line Interface
+var argr = Argr()
+  .useStrict(true)
+
+  .option(['l', 'livereload'], 'Use LiveReload automatic browser refresh (default=enabled)', true)
+  .option(['r', 'livereload-port'], 'WebSocket port to use for LiveReload (35729)', 35729)
+
+  .option(['c', 'cache-expiration'], 'Cache expiration time in seconds (default=60)', 60)
+
+  .option(['w', 'watch'], 'Use watch (default=enabled)', true)
+  .option(['p', 'port'], 'HTTP port (3000)', 3000)
+  // 【修正】待ち受けるアドレスを指定できるようにする（既定は 127.0.0.1。他の端末から見るときだけ --host 0.0.0.0）
+  .option(['a', 'host'], 'HTTP host address to listen on (default=127.0.0.1, use 0.0.0.0 to allow other devices)', '127.0.0.1')
+  // 【修正】CORS は既定で無効。使うときだけ許可するオリジンを指定する（例: --cors http://localhost:8080）
+  .option(['o', 'cors'], 'Allowed origin for CORS, e.g. http://localhost:8080 or "*" (default=off)', 'off')
+  .option(['q', 'quiet'], 'Quiet mode')
+
+  .option(['h', 'help', '?'], 'Display help');
+
+/**
+ * 【修正】argr の値は配列で返ることがある（例: --watch off → ['off']）ので、最初の値を取り出す
+ */
+function _firstValue(value) {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * Show help
+ */
+function _displayHelp() {
+  console.log('Usage: '+argr.command().split(path.sep).pop());
+
+  // Build options
+  var maxLine = '';
+  var i;
+  var line;
+  var instructions = [];
+  argr.options().forEach(function(option) {
+    var params = option.param.slice(0).map(function(p) {
+      return (p.length === 1) ? '-'+p : '--'+p;
+    });
+
+    line = params.join(', ');
+    if(line.length > maxLine.length) maxLine = line;
+    instructions.push(line);
+  });
+
+  // Add descriptions
+  argr.options().forEach(function(option, i) {
+    var blanks = Array((maxLine.length + 3) - instructions[i].length).join(' ');
+    line = ' ' + instructions[i] + blanks + option.description;
+    instructions[i] = line;
+  });
+  console.log(instructions.join("\n"));
+}
+
+// CLI Initialize
+// Check arguments
+try {
+  argr.init(process.argv);
+
+} catch(e) {
+  console.error("Syntax error\n");
+  _displayHelp();
+  process.exit(1);
+}
+
+// Display help
+if(argr.get('h')) {
+  _displayHelp();
+  process.exit();
+}
+
+// Debugging
+process.env.QUIET = argr.get('quiet');
+var debug = require('./debug')(process.env.QUIET === 'true');
+
+// LiveReload
+var reloader;
+if(argr.get('livereload') && argr.get('livereload')[0] !== 'off') {
+  var tinylr = require('tiny-lr');
+  var rport = process.env.LIVERELOAD_PORT || argr.get('livereload-port');
+
+  reloader = tinylr();
+  rport = isNaN(rport) ? 35729 : +rport;
+  reloader.listen(rport, function() {
+    debug.log('LiveReload '+rport);
+  });
+}
+
+// Serve
+var statics;
+var port = process.env.PORT || argr.get('port');
+var server = require('./server')({
+  port: port,
+  // 【修正】待ち受けるアドレスと CORS の設定を server に渡す
+  host: _firstValue(argr.get('host')),
+  cors: _firstValue(argr.get('cors'))
+})
+  .use(statics = require('./routes/statics')({
+    cacheExpiration: argr.get('cache-expiration')
+  }))
+  .use(require('./routes/notfound')())
+  .start();
+
+// Watch
+if(argr.get('watch') && argr.get('watch')[0] !== 'off') {
+  require('./watch')({
+    reloader: tinylr,
+    statics: statics
+  });
+}
+```
+
+### 修正したコード: server.js
+
+```javascript
+'use strict';
+
+var util = require('util');
+var http = require('http');
+
+var debug = require('./debug')(process.env.QUIET === 'true');
+var Router = require('./router');
+
+/**
+ * Server
+ *
+ * @param  {Object} options An options data Object
+ * @return {Server}         A instance of Server
+ */
+module.exports = function(options) {
+  options = options || {};
+  var _cache = {};
+  var _server;
+  var _httpServer;
+  var _stack = [];
+  var _handle, _use;
+
+  /**
+   * Instance
+   */
+  _server = {
+
+    /**
+     * Handle request and generate response according to middleware stack
+     *
+     * @param {http.incomingMessage} req      A request Object
+     * @param {http.ServerResponse}  res      A response Object
+     * @param {Function}             callback A callback, function(err)
+     */
+    handle: _handle = function(req, res, callback) {
+      var stack = _stack.slice(0);
+      var execute;
+
+      execute = function(err) {
+        if(err) {
+          return execute();
+        }
+
+        var router = stack.shift();
+
+        // Empty
+        if(!router) {
+          if(callback) callback.call(null);
+          return;
+        }
+
+        // Handle
+        if(router.match(req)) {
+          process.nextTick(router.handle.bind(null, req, res, execute));
+
+        // Continue
+        } else {
+          execute();
+        }
+      };
+
+      // Start
+      execute();
+    },
+
+    /**
+     * Queue a middleware
+     *
+     * @param {String}   [path]   An optional RegEx or String to match against path
+     * @param {Function} callback A callback to handle requests, function(req, res, next)
+     * @return {Server}           Itself; chainable
+     */
+    use: _use = function(path, callback) {
+      if(!callback) {
+        callback = path;
+        path = '/';
+      }
+
+      var router = Router(path, callback);
+      _stack.push(router);
+
+      return this;
+    },
+
+    /**
+     * Close server
+     */
+    stop: function() {
+      if(_httpServer) _httpServer.close();
+    },
+
+    /**
+     * Start listening
+     *
+     * @param  {http.Server} [httpServer] An optional server to use
+     * @return {http.Server}              An instance of http.Server used for listening to requests
+     */
+    start: function(httpServer) {
+      this.stop();
+
+      var port = isNaN(options.port) ? 3000 : +options.port;
+      // 【修正】待ち受けるアドレス。既定は 127.0.0.1（このマシンからだけ接続できる）。
+      //         他の端末から見る必要があるときだけ、options.host（CLI の --host）で 0.0.0.0 などを明示する
+      var host = (typeof options.host === 'string' && options.host !== '') ? options.host : '127.0.0.1';
+      // 【修正】CORS は既定で無効にする。options.cors（CLI の --cors）で許可するオリジンを明示したときだけ
+      //         CORS ヘッダを付ける（"*" を全応答に付けて、どのサイトからでも応答を読めてしまうのをやめる）
+      var cors = (typeof options.cors === 'string' && options.cors !== '' && options.cors !== 'off') ? options.cors : null;
+
+      // 【修正】リクエストの処理を 1 つのリスナーにまとめる。プリフライト（OPTIONS）に応答したら return し、
+      //         _handle（静的ファイルの処理）には渡さない（応答済みのレスポンスへの書き込みで例外になるのを防ぐ）
+      _httpServer = httpServer || http.createServer();
+      _httpServer.on('request', function(req, res) {
+        if(cors) {
+          res.setHeader('Access-Control-Allow-Origin', cors);
+          res.setHeader('Access-Control-Request-Method', '*');
+          res.setHeader('Access-Control-Allow-Methods', 'OPTIONS, GET');
+          res.setHeader('Access-Control-Allow-Headers', '*');
+          if ( req.method === 'OPTIONS' ) {
+            res.writeHead(200);
+            res.end();
+            return;
+          }
+        }
+        _handle(req, res);
+      });
+      // 【修正】待ち受けるアドレスを指定して listen する（ホスト省略＝全インターフェースでの待ち受けをやめる）
+      _httpServer.listen(port, host, function() {
+        debug.log('Listening on '+host+':'+port);
+      });
+
+      return _server;
+    }
+  };
+
+  return _server;
+};
+```
+
+### 修正したコード: statics.js
+
+```javascript
+'use strict';
+
+var fs = require('fs');
+var url = require('url');
+// 【修正】パスの正規化と「公開ルートの配下か」の確認に path モジュールを使う
+var path = require('path');
+var crypto = require('crypto');
+
+var debug = require('../debug')(process.env.QUIET === 'true');
+
+/**
+ * Static files route
+ *
+ * @param {http.incomingMessage} req      A request Object
+ * @param {http.ServerResponse}  res      A response Object
+ * @param {Function}             callback A callback, function(err)
+ */
+module.exports = function(options) {
+  options = options || {};
+
+  var _seed = Math.random();
+
+  // Expiration time (sec)
+  var _expirationTime = options.cacheExpiration || 60;
+
+  // 【修正】不正なパスのリクエストを、ファイルに一切触れずに拒否する（拒否したこともログに残す）
+  var _reject = function(req, res, statusCode) {
+    res.writeHead(statusCode);
+    res.end();
+    debug.log([statusCode, req.method, req.url, '(rejected)'].join(' '));
+  };
+
+  var _handler = function(req, res, next) {
+    var resource = url.parse(req.url);
+    // 【修正】公開ルート（カレントディレクトリ）を絶対パスで求める
+    var root = path.resolve(process.cwd());
+    var pathname = resource.pathname || '/';
+
+    // 【修正】NUL バイトを含むパスは 400 で拒否する（fs に渡すと例外になり、サーバーが落ちるのを防ぐ）
+    if(pathname.indexOf('\0') !== -1) {
+      return _reject(req, res, 400);
+    }
+
+    // 【修正】文字列の連結をやめ、path.join で ".." や "." を正規化したうえで公開ルートと結合する
+    var filePath = path.join(root, pathname);
+
+    // 【修正】末尾が "/" かどうかは URL のパス名で判定する（OS の区切り文字に左右されないように）
+    if(pathname[pathname.length-1] === '/') filePath = path.join(filePath, 'index.html');
+
+    // 【修正】正規化後のパスが公開ルートの外（親ディレクトリ側や別ドライブ）を指していれば、
+    //         fs.stat / fs.createReadStream を呼ぶ前に 403 で拒否する
+    var relativePath = path.relative(root, filePath);
+    if(relativePath.split(path.sep)[0] === '..' || path.isAbsolute(relativePath)) {
+      return _reject(req, res, 403);
+    }
+
+    var startTime = process.hrtime();
+    fs.stat(filePath, function(err, stat) {
+      if(err) {
+        return next(err);
+      }
+
+      // ETag hash
+      var uniqueHash = crypto.createHash('md5').update(new Buffer([
+        _seed,
+        filePath,
+        (stat.ctime && stat.ctime.getTime())
+      ].join(''))).digest('hex');
+      var eTag = 'W/"'+uniqueHash+'"';
+
+      // Use cache
+      var headers = req.headers || {};
+      var matchETag = headers['if-none-match'] === eTag;
+      var matchExpiration = ((new Date(headers['if-modified-since'])).getTime() - Date.now()) >= 0;
+
+      res.setHeader('ETag', eTag);
+
+      if(matchExpiration && matchETag) {
+        res.writeHead(304);
+        res.end();
+        return;
+      }
+
+      res.setHeader('Last-Modified', new Date(Date.now() + _expirationTime * 1000));
+      res.setHeader('Cache-Control', "max-age="+ _expirationTime);
+
+      var readStream = fs.createReadStream(filePath);
+      readStream.on('open', function() {
+        readStream.pipe(res);
+      });
+
+      readStream.on('error', function(err) {
+        if(err && err.code === 'ENOENT') {
+          return next();
+
+        } else {
+          res.writeHead(500);
+          res.end();
+        }
+      });
+
+    });
+
+    // Log request
+    res.on('finish', function() {
+      var deltaTime = process.hrtime(startTime);
+
+      debug.log([
+        res.statusCode,
+        req.method,
+        req.url,
+        Math.ceil((deltaTime[0] * 1e9 + deltaTime[1]) / 1e6) + 'ms'
+      ].join(' '));
+    });
+
+  };
+
+  /**
+   * Reset seed
+   */
+  _handler.reset = function() {
+    _seed = Math.random();
+  };
+
+  return _handler;
+};
+```
+
+---
