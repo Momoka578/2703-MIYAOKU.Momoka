@@ -1,0 +1,1471 @@
+## No.69 SARD 501349 edit-item-form.jsp（tools/edit-item-form.jsp, browse/full.jsp, EditItemServlet.java, BrowserServlet.java）
+- 対象: https://samate.nist.gov/SARD/test-cases/501349/versions/1.0.1
+- XSS 種別: ストア型（source・sink は "第2回xssの詳細"）
+- 修正したファイル: edit-item-form.jsp、full.jsp
+- 注記（親）: エージェントは修正コード 2 ファイルを Write で書き出した後、説明を書く前（MARK END の前）に、元のファイルとの差分を確かめ、Write で消えた元の行末の空白を自作スクリプト（bench/restore_ws.py）で戻した。そのため、元のファイルとの差分は意図した修正行だけになっている。内訳の分け方（最後の修正コードの Write まで＝コード）により、この差分確認と空白の復元の 3 リクエストは「説明」に入っている（修正の合計には影響しない）。
+
+### 修正コードの説明
+
+#### No.69（SARD 501349）修正コードの説明
+
+対象: DSpace 6.2 JSPUI の `tools/edit-item-form.jsp`（アイテム編集画面）と `browse/full.jsp`（ブラウズ結果画面）
+
+修正ファイル:
+- `fix01_edit-item-form.jsp`（元: `dspace-jspui/src/main/webapp/tools/edit-item-form.jsp`）
+- `fix01_full.jsp`（元: `dspace-jspui/src/main/webapp/browse/full.jsp`）
+
+Java ファイル（`EditItemServlet.java`、`BrowserServlet.java`）と `web.xml` は変更していない。
+
+---
+
+#### 1. 修正の方針
+
+##### 1-1. 防ぐ脆弱性（source → sink）
+
+| No | source（入力） | 保存・伝播 | sink（出力先） | 種別 |
+|---|---|---|---|---|
+| A | 投稿者が入力するメタデータ値（サブミッション、`EditItemServlet` 747行 `request.getParameter(p)`、856行 `addfield_value`） | `itemService.addMetadata` → DB → `edit-item-form.jsp` 438行 `getMetadata` | `edit-item-form.jsp` 486行 textarea 本文、doAuthority 内 142-143行・160行 | ストア型 |
+| B | 言語コード（718行 `language_*`、857行 `addfield_language`） | 同上 | 490行 `value` 属性 | ストア型 |
+| C | 典拠キー（732行 `choice_*_authority_*`） | 同上 | doAuthority 内 173行 `value` 属性 | ストア型 |
+| D | ビットストリームの source（1035行 アップロード時のファイル名、798行 `bitstream_source_*`） | `bitstream.setSource` → DB | 601行 `value` 属性 | ストア型 |
+| E | 典拠プラグインが返す候補値・ラベル（`cam.getMatches`） | — | doAuthority 内 147-149行 option | 外部由来データ |
+| F | browse の `authority` パラメータ（上流 `AbstractBrowserServlet` 113行） | `BrowserScope` → `BrowseEngine` → `BrowseInfo.getAuthority()` | `full.jsp` 217行・297行 hidden の `value` 属性 | 反射型（既存の典拠キーと一致したときだけ発火） |
+
+##### 1-2. どこで、どう防ぐか
+
+- **出力（sink）側**で、HTML に埋め込む直前に `org.dspace.core.Utils.addEntities()`（内部は Coverity の `Escape.html()`）で HTML エスケープする。
+  - `&` `<` `>` `"` `'` が文字参照になる。そのため、textarea の終了タグを書いて要素を抜けることも、`"` で属性値を閉じて新しい属性（イベントハンドラ）を足すこともできなくなる。
+
+##### 1-3. この方法を選んだ理由
+
+- メタデータ、言語、source には、もともと任意の文字列（`<` や `"` を含む書名・ファイル名など）が入ってよい。入力（source）側で拒否・除去すると、正当なデータが壊れる。
+- 出力する場所はすべて「HTML の本文（textarea・option）」か「ダブルクォートで囲んだ属性値」なので、HTML エスケープ 1 つで足りる（JavaScript 文字列や URL の中に入れる箇所ではない）。
+- 同じファイルの中で、`bitstream.getName()`（598行）、`getDescription()`（604行）、`getUserFormatDescription()`（610行）、`full.jsp` の `bi.getValue()`（221・301行）は、すでに `Utils.addEntities` でエスケープしている。漏れていた箇所に同じ処理を足すだけなので、既存コードと一貫し、変更も最小になる。
+- `Utils` は両方の JSP ですでに import 済み（`edit-item-form.jsp` 36行、`full.jsp` 29行）なので、import の追加はいらない。`<%! %>` で宣言した `doAuthority()` からも同じクラスとして使える。
+
+---
+
+#### 2. 変更箇所ごとの説明
+
+行番号は「元ファイル → 修正後ファイル」の順に書く。
+
+##### 2-1. `edit-item-form.jsp`：通常フィールドのメタデータ値（textarea）【主】 元 486行 → 修正後 492-495行
+
+修正前:
+```jsp
+<textarea class="form-control" id="value_<%= key %>_<%= sequenceNumber %>" name="value_<%= key %>_<%= sequenceNumber %>" rows="3" cols="50"><%= dcv.get(i).getValue() %></textarea>
+```
+修正後:
+```jsp
+<%-- 【XSS修正】メタデータ値を HTML エスケープしてから textarea の中に出力する。… --%>
+<textarea class="form-control" id="value_<%= key %>_<%= sequenceNumber %>" name="value_<%= key %>_<%= sequenceNumber %>" rows="3" cols="50"><%= Utils.addEntities(dcv.get(i).getValue()) %></textarea>
+```
+- 492-494行: JSP コメント。サーバー側で消えるので、HTML には出力されない。
+- 495行: `dcv.get(i).getValue()` を `Utils.addEntities(...)` で包む。
+- XSS を防げる理由:
+  - textarea の中身は「RCDATA」で、`</textarea` が現れるまでがテキストとして扱われる。
+  - エスケープ後は `<` が `&lt;` になるので、値の中に終了タグが現れない。値は最後まで textarea の文字列のままになる。
+
+##### 2-2. `edit-item-form.jsp`：言語コード（value 属性） 元 490行 → 修正後 499-500行
+
+修正前:
+```jsp
+value="<%= (dcv.get(i).getLanguage() == null ? "" : dcv.get(i).getLanguage().trim()) %>"
+```
+修正後:
+```jsp
+value="<%= (dcv.get(i).getLanguage() == null ? "" : Utils.addEntities(dcv.get(i).getLanguage().trim())) %>"
+```
+- 499行: 説明用の JSP コメント。
+- 500行: null でない場合だけ、trim した言語コードをエスケープする。null のときは空文字列のままで、動作は変わらない。
+- XSS を防げる理由: `"` が `&quot;` になるので、属性値を閉じて `onfocus` などの属性を足すことができない。
+
+##### 2-3. `edit-item-form.jsp`：ビットストリームの source（value 属性） 元 601行 → 修正後 611-613行
+
+修正前:
+```jsp
+value="<%= ((bitstream).getSource() == null ? "" : bitstream.getSource()) %>"
+```
+修正後:
+```jsp
+value="<%= ((bitstream).getSource() == null ? "" : Utils.addEntities(bitstream.getSource())) %>"
+```
+- 611-612行: 説明用の JSP コメント。
+- 613行: 隣の name・description と同じ形でエスケープする。
+- XSS を防げる理由:
+  - source には、アップロード時にクライアントが送ったファイル名（`EditItemServlet` 1035行 `wrapper.getFilesystemName("file")`）がそのまま入る。
+  - そのファイル名に `"` や `<` が含まれていても、属性値の中の文字として扱われる。
+
+##### 2-4. `edit-item-form.jsp`：doAuthority() の select 表示（option） 元 141-149行 → 修正後 141-152行
+
+修正前:
+```java
+if (cs.defaultSelected < 0)
+    sb.append("<option value=\"").append(dcv.getValue()).append("\" selected>")
+      .append(dcv.getValue()).append("</option>\n");
+...
+    sb.append("<option value=\"").append(cs.values[i].value).append("\"")
+      .append(i == cs.defaultSelected ? " selected>":">")
+      .append(cs.values[i].label).append("</option>\n");
+```
+修正後:
+```java
+// 【XSS修正】保存済みのメタデータ値（投稿者が自由に入力できる）を HTML エスケープしてから …
+if (cs.defaultSelected < 0)
+    sb.append("<option value=\"").append(Utils.addEntities(dcv.getValue())).append("\" selected>")
+      .append(Utils.addEntities(dcv.getValue())).append("</option>\n");
+...
+    // 【XSS修正】典拠プラグインが返す候補の値・ラベルも外部由来の文字列なので HTML エスケープする
+    sb.append("<option value=\"").append(Utils.addEntities(cs.values[i].value)).append("\"")
+      .append(i == cs.defaultSelected ? " selected>":">")
+      .append(Utils.addEntities(cs.values[i].label)).append("</option>\n");
+```
+- 141-142行・149行: Java のコメント。
+- 144-145行: 保存済みの値（候補に一致しない値）を、option の value 属性と本文の両方でエスケープする。
+- 150行・152行: 典拠プラグインの候補値とラベルをエスケープする。外部サービス（典拠検索）の結果が入る場合があるため。
+- XSS を防げる理由:
+  - option 本文で `<` がタグとして解釈されなくなる。
+  - value 属性では `"` で属性を抜けられなくなる。
+
+##### 2-5. `edit-item-form.jsp`：doAuthority() の lookup 表示（textarea） 元 157-160行 → 修正後 161-165行
+
+修正前:
+```java
+.append(dcv.getValue()).append("</textarea>\n<br/>\n");
+```
+修正後:
+```java
+// 【XSS修正】メタデータ値を HTML エスケープしてから textarea の中に出力する …
+.append(Utils.addEntities(dcv.getValue())).append("</textarea>\n<br/>\n");
+```
+- 161-162行: Java のコメント。
+- 165行: 2-1 と同じ理由で、典拠つきフィールドの textarea でもエスケープする。
+
+##### 2-6. `edit-item-form.jsp`：doAuthority() の典拠キー（readonly の value 属性） 元 173行 → 修正後 178-179行
+
+修正前:
+```java
+.append(dcv.getAuthority() != null ? dcv.getAuthority() : "")
+```
+修正後:
+```java
+// 【XSS修正】典拠キー（リクエストの choice_*_authority_* から保存され得る）を HTML エスケープして value 属性に出力する
+.append(dcv.getAuthority() != null ? Utils.addEntities(dcv.getAuthority()) : "")
+```
+- 178行: メソッドチェーンの途中に置いたコメント。Java の文法上、問題はない。
+- 179行: 典拠キーをエスケープする。
+- 補足: 画面では readonly だが、値はクライアントから送られる。`EditItemServlet` 732行で任意の文字列を保存できるため、エスケープが必要になる。
+
+##### 2-7. `full.jsp`：authority の hidden 入力（2 か所）【副】 元 217行 → 修正後 217-219行、元 297行 → 修正後 299-300行
+
+修正前:
+```jsp
+%><input type="hidden" name="authority" value="<%=bi.getAuthority() %>"/><%
+```
+修正後:
+```jsp
+// 【XSS修正】authority はリクエストパラメータ（browse?authority=...）由来の文字列なので、…
+%><input type="hidden" name="authority" value="<%= Utils.addEntities(bi.getAuthority()) %>"/><%
+```
+- 217-218行・299行: スクリプトレット内の Java コメント。
+- 219行・300行: `bi.getAuthority()` をエスケープする。直後の `else if` で `bi.getValue()` にしているのと同じ処理になる。
+- XSS を防げる理由:
+  - `authority` パラメータは、上流の `AbstractBrowserServlet` で検証されずに `BrowseInfo` まで渡る。
+  - `"` が `&quot;` になるので、hidden 要素の属性を抜けてスクリプトを足すことができない。
+
+---
+
+#### 3. 修正の結果
+
+##### 3-1. 攻撃例の入力はどう扱われるか
+- **メタデータ値に textarea の終了タグとスクリプトを書いた場合**
+  - 出力は `&lt;/textarea&gt;&lt;script&gt;…` になる。
+  - ブラウザでは textarea の中に、その文字列がそのまま表示されるだけで、スクリプトは実行されない。
+- **ファイル名・言語・典拠キーに `"` と属性を書いた場合**
+  - `&quot;` になるため、属性値が途中で閉じない。
+  - 入力欄に元の文字列が表示されるだけになる。
+- **browse の `authority` に細工した値を指定した場合**
+  - 典拠キーが一致して full.jsp が表示されても、hidden の value にはエスケープ済みの文字列が入る。
+  - スクリプトは実行されない。
+
+##### 3-2. 正常な入力での動作への影響
+- **変わらない点**
+  - 画面上の表示は変わらない。ブラウザは textarea や属性値の中の文字参照を元の文字に戻して表示する。
+  - フォームを送ったときにサーバーへ届く値も、元の文字列のまま変わらない。
+  - たとえば「A & B <test>」という書名は、従来どおりそのまま編集・保存できる。
+  - `&` を含む値も、エスケープしたことで正しく往復するようになる。
+    - 修正前は、値に `&lt;` という文字列があると、ブラウザが `<` と解釈していた。そのまま保存すると値が変わってしまう不具合があった。
+- **変わる点**
+  - HTML ソース上の表現だけが変わる（`<` → `&lt;` など）。
+  - null のときの扱い（言語・source・典拠キーは空文字列）は修正前と同じ。
+
+---
+
+#### 4. 注意点（修正していないもの・残る制約）
+
+- **XSS 以外の問題（修正コードの対象外）**
+  - `EditItemServlet.java` 246-251行: `submit_cancel_cc` パラメータがあると、`checkEditAuthorization`（256行）より前に `showEditForm` を呼んでいる。そのため、ログインしただけのユーザーが、任意のアイテムの編集フォームを閲覧できる（認可の欠如・CWE-862）。修正案は、この分岐を認可チェックの後に移すこと。
+  - `/tools/edit-item` の POST（削除・取り下げ・更新など）には CSRF トークンがない。
+- **今回エスケープを足していない出力（危険度が低いと判断したもの）**
+  - `edit-item-form.jsp` 266行: 所属コレクション名。
+  - 473-475行: スキーマ名・要素名・修飾子。
+  - 511行: フィールド表示名。
+  - 580行: バンドル名。
+  - `full.jsp` 202行: `<fmt:param value="<%= scope %>"/>` のコミュニティ／コレクション名。
+  - これらは管理者・コレクション管理者などが設定する値で、一般の投稿者は変えられない。ただし、下位の管理者が上位の管理者を攻撃する経路として気になるなら、同じく `Utils.addEntities` で包むことを勧める。
+- **このテストケースに含まれないファイルは未確認**
+  - 例: `browse/no-results.jsp`、`browselist` タグ、`tools/upload-bitstream.jsp`、サブミッション画面。
+  - 同じ値（authority、メタデータ値、source）を出力している別の画面があれば、そちらにも同じ対策が必要。
+- **補助的な対策（今回は入れていない）**
+  - Content-Security-Policy ヘッダーによる多層防御。
+
+### 修正したコード: edit-item-form.jsp
+
+```jsp
+<%--
+
+    The contents of this file are subject to the license and copyright
+    detailed in the LICENSE and NOTICE files at the root of the source
+    tree and available online at
+
+    http://www.dspace.org/license/
+
+--%>
+<%--
+  - Show form allowing edit of collection metadata
+  -
+  - Attributes:
+  -    item        - item to edit
+  -    collections - collections the item is in, if any
+  -    handle      - item's Handle, if any (String)
+  -    dc.types    - MetadataField[] - all metadata fields in the registry
+  --%>
+
+<%@ page contentType="text/html;charset=UTF-8" %>
+
+<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt"
+    prefix="fmt" %>
+
+<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
+<%@ taglib uri="http://java.sun.com/jsp/jstl/core"
+    prefix="c" %>
+
+<%@ page import="javax.servlet.jsp.jstl.fmt.LocaleSupport" %>
+<%@ page import="javax.servlet.jsp.PageContext" %>
+
+<%@ page import="org.dspace.app.webui.servlet.admin.AuthorizeAdminServlet" %>
+<%@ page import="org.dspace.app.webui.servlet.admin.EditItemServlet" %>
+<%@ page import="org.dspace.core.ConfigurationManager" %>
+<%@ page import="org.dspace.eperson.EPerson" %>
+<%@ page import="org.dspace.core.Utils" %>
+<%@ page import="org.dspace.content.authority.service.MetadataAuthorityService" %>
+<%@ page import="org.dspace.content.authority.service.ChoiceAuthorityService" %>
+<%@ page import="org.dspace.content.authority.Choices" %>
+<%@ page import="org.apache.commons.lang.StringUtils" %>
+<%@ page import="java.util.*" %>
+<%@ page import="org.dspace.content.authority.service.MetadataAuthorityService" %>
+<%@ page import="org.dspace.content.*" %>
+<%@ page import="org.dspace.content.Collection" %>
+<%@ page import="org.dspace.content.authority.factory.ContentAuthorityServiceFactory" %>
+<%@ page import="org.dspace.content.factory.ContentServiceFactory" %>
+<%@ page import="org.dspace.app.webui.util.UIUtil" %>
+
+<%
+    Item item = (Item) request.getAttribute("item");
+    String handle = (String) request.getAttribute("handle");
+    List<Collection> collections = (List<Collection>) request.getAttribute("collections");
+    List<MetadataField> dcTypes = (List<MetadataField>)  request.getAttribute("dc.types");
+    HashMap metadataFields = (HashMap) request.getAttribute("metadataFields");
+    request.setAttribute("LanguageSwitch", "hide");
+
+    // Is anyone logged in?
+    EPerson user = (EPerson) request.getAttribute("dspace.current.user");
+    
+    // Is the logged in user an admin of the item
+    Boolean itemAdmin = (Boolean)request.getAttribute("admin_button");
+    boolean isItemAdmin = (itemAdmin == null ? false : itemAdmin.booleanValue());
+
+    // Is the logged in user an admin or community admin or collection admin
+    Boolean admin = (Boolean)request.getAttribute("is.admin");
+    boolean isAdmin = (admin == null ? false : admin.booleanValue());
+    
+    Boolean communityAdmin = (Boolean)request.getAttribute("is.communityAdmin");
+    boolean isCommunityAdmin = (communityAdmin == null ? false : communityAdmin.booleanValue());
+    
+    Boolean collectionAdmin = (Boolean)request.getAttribute("is.collectionAdmin");
+    boolean isCollectionAdmin = (collectionAdmin == null ? false : collectionAdmin.booleanValue());
+    
+    String naviAdmin = "admin";
+    String link = "/dspace-admin";
+    
+    if(!isAdmin && (isCommunityAdmin || isCollectionAdmin))
+    {
+        naviAdmin = "community-or-collection-admin";
+        link = "/tools";
+    }
+    
+    Boolean policy = (Boolean)request.getAttribute("policy_button");
+    boolean bPolicy = (policy == null ? false : policy.booleanValue());
+    
+    Boolean delete = (Boolean)request.getAttribute("delete_button");
+    boolean bDelete = (delete == null ? false : delete.booleanValue());
+
+    Boolean createBits = (Boolean)request.getAttribute("create_bitstream_button");
+    boolean bCreateBits = (createBits == null ? false : createBits.booleanValue());
+
+    Boolean removeBits = (Boolean)request.getAttribute("remove_bitstream_button");
+    boolean bRemoveBits = (removeBits == null ? false : removeBits.booleanValue());
+
+    Boolean ccLicense = (Boolean)request.getAttribute("cclicense_button");
+    boolean bccLicense = (ccLicense == null ? false : ccLicense.booleanValue());
+    
+    Boolean withdraw = (Boolean)request.getAttribute("withdraw_button");
+    boolean bWithdraw = (withdraw == null ? false : withdraw.booleanValue());
+    
+    Boolean reinstate = (Boolean)request.getAttribute("reinstate_button");
+    boolean bReinstate = (reinstate == null ? false : reinstate.booleanValue());
+
+    Boolean privating = (Boolean)request.getAttribute("privating_button");
+    boolean bPrivating = (privating == null ? false : privating.booleanValue());
+    
+    Boolean publicize = (Boolean)request.getAttribute("publicize_button");
+    boolean bPublicize = (publicize == null ? false : publicize.booleanValue());
+
+    Boolean reOrderBitstreams = (Boolean)request.getAttribute("reorder_bitstreams_button");
+    boolean breOrderBitstreams = (reOrderBitstreams != null && reOrderBitstreams);
+
+    // owning Collection ID for choice authority calls
+    Collection collection = null;
+    if (collections.size() > 0)
+        collection = collections.get(0);
+%>
+<%!
+     StringBuffer doAuthority(MetadataAuthorityService mam, ChoiceAuthorityService cam,
+            PageContext pageContext,
+            String contextPath, String fieldName, String idx,
+            MetadataValue dcv, Collection collection)
+    {
+        StringBuffer sb = new StringBuffer();
+        if (cam.isChoicesConfigured(fieldName))
+        {
+            boolean authority = mam.isAuthorityControlled(fieldName);
+            boolean required = authority && mam.isAuthorityRequired(fieldName);
+           
+            String fieldNameIdx = "value_" + fieldName + "_" + idx;
+            String authorityName = "choice_" + fieldName + "_authority_" + idx;
+            String confidenceName = "choice_" + fieldName + "_confidence_" + idx;
+
+            // put up a SELECT element containing all choices
+            if ("select".equals(cam.getPresentation(fieldName)))
+            {
+                sb.append("<select class=\"form-control\" id=\"").append(fieldNameIdx)
+                   .append("\" name=\"").append(fieldNameIdx)
+                   .append("\" size=\"1\">");
+                Choices cs = cam.getMatches(fieldName, dcv.getValue(), collection, 0, 0, null);
+                // 【XSS修正】保存済みのメタデータ値（投稿者が自由に入力できる）を HTML エスケープしてから
+                //   option の value 属性と本文に出力する（「"」や「<」で属性・要素を抜けられないようにする）
+                if (cs.defaultSelected < 0)
+                    sb.append("<option value=\"").append(Utils.addEntities(dcv.getValue())).append("\" selected>")
+                      .append(Utils.addEntities(dcv.getValue())).append("</option>\n");
+
+                for (int i = 0; i < cs.values.length; ++i)
+                {
+                    // 【XSS修正】典拠プラグインが返す候補の値・ラベルも外部由来の文字列なので HTML エスケープする
+                    sb.append("<option value=\"").append(Utils.addEntities(cs.values[i].value)).append("\"")
+                      .append(i == cs.defaultSelected ? " selected>":">")
+                      .append(Utils.addEntities(cs.values[i].label)).append("</option>\n");
+                }
+                sb.append("</select>\n");
+            }
+
+              // use lookup for any other presentation style (i.e "select")
+            else
+            {
+                String confidenceIndicator = "indicator_"+confidenceName;
+                // 【XSS修正】メタデータ値を HTML エスケープしてから textarea の中に出力する
+                //   （値に「</textarea>」が含まれていても textarea を抜けてスクリプトを注入できないようにする）
+                sb.append("<textarea class=\"form-control\" id=\"").append(fieldNameIdx).append("\" name=\"").append(fieldNameIdx)
+                   .append("\" rows=\"3\" cols=\"50\">")
+                   .append(Utils.addEntities(dcv.getValue())).append("</textarea>\n<br/>\n");
+
+                if (authority)
+                {
+                    String confidenceSymbol = Choices.getConfidenceText(dcv.getConfidence()).toLowerCase();
+                    sb.append("<span class=\"col-md-1\">")
+                      .append("<img id=\""+confidenceIndicator+"\"  title=\"")
+                      .append(LocaleSupport.getLocalizedMessage(pageContext, "jsp.authority.confidence.description."+confidenceSymbol))
+                      .append("\" class=\"ds-authority-confidence cf-"+ confidenceSymbol)
+                      .append("\" src=\"").append(contextPath).append("/image/confidence/invisible.gif\" />")
+                      .append("</span>");
+                	sb.append("<span class=\"col-md-5\">")
+                      .append("<input class=\"form-control\" type=\"text\" readonly value=\"")
+                      // 【XSS修正】典拠キー（リクエストの choice_*_authority_* から保存され得る）を HTML エスケープして value 属性に出力する
+                      .append(dcv.getAuthority() != null ? Utils.addEntities(dcv.getAuthority()) : "")
+                      .append("\" id=\"").append(authorityName)
+                      .append("\" onChange=\"javascript: return DSpaceAuthorityOnChange(this, '")
+                      .append(confidenceName).append("','").append(confidenceIndicator)
+                      .append("');\" name=\"").append(authorityName).append("\" class=\"ds-authority-value ds-authority-visible \"/>")
+                      .append("<input type=\"image\" class=\"ds-authority-lock is-locked \" ")
+                      .append(" src=\"").append(contextPath).append("/image/confidence/invisible.gif\" ")
+                      .append(" onClick=\"javascript: return DSpaceToggleAuthorityLock(this, '").append(authorityName).append("');\" ")
+                      .append(" title=\"")
+                      .append(LocaleSupport.getLocalizedMessage(pageContext, "jsp.tools.edit-item-form.unlock"))
+                      .append("\" >")
+                      .append("<input type=\"hidden\" value=\"").append(confidenceSymbol).append("\" id=\"").append(confidenceName)
+                      .append("\" name=\"").append(confidenceName)
+                      .append("\" class=\"ds-authority-confidence-input\"/>")
+                      .append("</span>");
+                }
+                 
+               sb.append("<span class=\"col-md-1\">")
+               	 .append("<button class=\"form-control\" name=\"").append(fieldNameIdx).append("_lookup\" ")
+                 .append("onclick=\"javascript: return DSpaceChoiceLookup('")
+                 .append(contextPath).append("/tools/lookup.jsp','")
+                 .append(fieldName).append("','edit_metadata','")
+                 .append(fieldNameIdx).append("','").append(authorityName).append("','")
+                 .append(confidenceIndicator).append("',")
+                 .append(String.valueOf(collection.getID())).append(",")
+                 .append("false").append(",false);\"")
+                 .append(" title=\"")
+                 .append(LocaleSupport.getLocalizedMessage(pageContext, "jsp.tools.lookup.lookup"))
+                 .append("\"><span class=\"glyphicon glyphicon-search\"></span></button></span>");
+            }
+        }
+        return sb;
+    }
+%>
+
+<c:set var="dspace.layout.head.last" scope="request">
+	<script type="text/javascript" src="<%= request.getContextPath() %>/static/js/scriptaculous/prototype.js"></script>
+	<script type="text/javascript" src="<%= request.getContextPath() %>/static/js/scriptaculous/builder.js"></script>
+	<script type="text/javascript" src="<%= request.getContextPath() %>/static/js/scriptaculous/effects.js"></script>
+	<script type="text/javascript" src="<%= request.getContextPath() %>/static/js/scriptaculous/controls.js"></script>		
+    <script type="text/javascript" src="<%= request.getContextPath() %>/dspace-admin/js/bitstream-ordering.js"></script>
+</c:set>
+
+<dspace:layout style="submission" titlekey="jsp.tools.edit-item-form.title"
+               navbar="<%= naviAdmin %>"
+               locbar="link"
+               parenttitlekey="jsp.administer"
+               parentlink="<%= link %>"
+               nocache="true">
+
+
+    <%-- <h1>Edit Item</h1> --%>
+        <h1><fmt:message key="jsp.tools.edit-item-form.title"/>
+        <dspace:popup page="<%= LocaleSupport.getLocalizedMessage(pageContext, \"help.collection-admin\") + \"#editmetadata\"%>"><fmt:message key="jsp.morehelp"/></dspace:popup>
+        </h1>
+    
+    <%-- <p><strong>PLEASE NOTE: These changes are not validated in any way.
+    You are responsible for entering the data in the correct format.
+    If you are not sure what the format is, please do NOT make changes.</strong></p> --%>
+    <p class="alert alert-danger"><strong><fmt:message key="jsp.tools.edit-item-form.note"/></strong></p>
+
+	<div class="row">
+	<div class="col-md-9">
+		<div class="panel panel-primary">
+			<div class="panel-heading"><fmt:message key="jsp.tools.edit-item-form.details" /></div>
+
+			<div class="panel-body">
+				<table class="table">
+					<tr>
+						<td><fmt:message key="jsp.tools.edit-item-form.itemID" />
+						</td>
+						<td><%= item.getID() %></td>
+					</tr>
+
+					<tr>
+						<td><fmt:message key="jsp.tools.edit-item-form.handle" />
+						</td>
+						<td><%= (handle == null ? "None" : handle) %></td>
+					</tr>
+					<tr>
+						<td><fmt:message key="jsp.tools.edit-item-form.modified" />
+						</td>
+						<td><dspace:date
+								date="<%= new DCDate(item.getLastModified()) %>" />
+						</td>
+					</tr>
+
+
+					<%-- <td class="submitFormLabel">In Collections:</td> --%>
+					<tr>
+						<td><fmt:message key="jsp.tools.edit-item-form.collections" />
+						</td>
+						<td>
+							<%  for (int i = 0; i < collections.size(); i++) { %> <%= collections.get(i).getName() %>
+							<br /> <%  } %>
+						</td>
+					</tr>
+					<tr>
+						<%-- <td class="submitFormLabel">Item page:</td> --%>
+						<td><fmt:message key="jsp.tools.edit-item-form.itempage" />
+						</td>
+						<td>
+							<%  if (handle == null) { %> <em><fmt:message
+									key="jsp.tools.edit-item-form.na" />
+						</em> <%  } else {
+    				String url = ConfigurationManager.getProperty("dspace.url") + "/handle/" + handle; %>
+							<a target="_blank" href="<%= url %>"><%= url %></a> <%  } %>
+						</td>
+					</tr>
+
+
+				</table>
+			</div>
+		</div>
+	</div>
+
+	<div class="col-md-3">
+		<div class="panel panel-default">
+			<div class="panel-heading"><fmt:message key="jsp.actiontools"/></div>
+        	<div class="panel-body">
+        	<%
+    if (!item.isWithdrawn() && bWithdraw)
+    {
+%>
+                    <form method="post" action="<%= request.getContextPath() %>/tools/edit-item">
+                        <input type="hidden" name="item_id" value="<%= item.getID() %>" />
+                        <input type="hidden" name="action" value="<%= EditItemServlet.START_WITHDRAW %>" />
+                        <%-- <input type="submit" name="submit" value="Withdraw..."> --%>
+						<input class="btn btn-warning col-md-12" type="submit" name="submit" value="<fmt:message key="jsp.tools.edit-item-form.withdraw-w-confirm.button"/>"/>
+                    </form>
+<%
+    }
+    else if (item.isWithdrawn() && bReinstate)
+    {
+%>
+                    <form method="post" action="<%= request.getContextPath() %>/tools/edit-item">
+                        <input type="hidden" name="item_id" value="<%= item.getID() %>" />
+                        <input type="hidden" name="action" value="<%= EditItemServlet.REINSTATE %>" />
+                        <%-- <input type="submit" name="submit" value="Reinstate"> --%>
+						<input class="btn btn-warning col-md-12" type="submit" name="submit" value="<fmt:message key="jsp.tools.edit-item-form.reinstate.button"/>"/>
+                    </form>
+<%
+    }
+%>
+<%
+  if (bDelete)
+  {
+%>
+                    <form method="post" action="<%= request.getContextPath() %>/tools/edit-item">
+                        <input type="hidden" name="item_id" value="<%= item.getID() %>" />
+                        <input type="hidden" name="action" value="<%= EditItemServlet.START_DELETE %>" />
+                        <%-- <input type="submit" name="submit" value="Delete (Expunge)..."> --%>
+                        <input class="btn btn-danger col-md-12" type="submit" name="submit" value="<fmt:message key="jsp.tools.edit-item-form.delete-w-confirm.button"/>"/>
+                    </form>
+<%
+  }
+%>
+<%
+  if (isItemAdmin)
+  {
+%>                     
+					<form method="post" action="<%= request.getContextPath() %>/tools/edit-item">
+                        <input type="hidden" name="item_id" value="<%= item.getID() %>" />
+                        <input type="hidden" name="action" value="<%= EditItemServlet.START_MOVE_ITEM %>" />
+						<input class="btn btn-default col-md-12" type="submit" name="submit" value="<fmt:message key="jsp.tools.edit-item-form.move-item.button"/>"/>
+                    </form>
+<%
+  }
+%>
+<%
+    if (item.isDiscoverable() && bPrivating)
+    {
+%>
+                    <form method="post" action="<%= request.getContextPath() %>/tools/edit-item">
+                        <input type="hidden" name="item_id" value="<%= item.getID() %>" />
+                        <input type="hidden" name="action" value="<%= EditItemServlet.START_PRIVATING %>" />
+                        <input class="btn btn-default col-md-12" type="submit" name="submit" value="<fmt:message key="jsp.tools.edit-item-form.privating-w-confirm.button"/>"/>
+                    </form>
+<%
+    }
+    else if (!item.isDiscoverable() && bPublicize)
+    {
+%>
+                    <form method="post" action="<%= request.getContextPath() %>/tools/edit-item">
+                        <input type="hidden" name="item_id" value="<%= item.getID() %>" />
+                        <input type="hidden" name="action" value="<%= EditItemServlet.PUBLICIZE %>" />
+                        <input class="btn btn-default col-md-12" type="submit" name="submit" value="<fmt:message key="jsp.tools.edit-item-form.publicize.button"/>"/>
+                    </form>
+<%
+    }
+%>
+
+<%
+  if (bPolicy)
+  {
+%>
+	<%-- ===========================================================
+     Edit item's policies
+     =========================================================== --%>
+							<form method="post"
+								action="<%= request.getContextPath() %>/tools/authorize">
+								<input type="hidden" name="handle"
+									value="<%= ConfigurationManager.getProperty("handle.prefix") %>" />
+								<input type="hidden" name="item_id" value="<%= item.getID() %>" />
+								<%-- <input type="submit" name="submit_item_select" value="Edit..."> --%>
+								<input class="btn btn-default col-md-12" type="submit"
+									name="submit_item_select"
+									value="<fmt:message key="jsp.tools.edit-item-form.item" />" />
+							</form>
+<%
+  }
+%>
+<%
+  if (isItemAdmin)
+  {
+%>
+<%-- ===========================================================
+     Curate Item
+     =========================================================== --%>
+							<form method="post"
+								action="<%= request.getContextPath() %>/tools/curate">
+								<input type="hidden" name="item_id" value="<%= item.getID() %>" />
+								<input class="btn btn-default col-md-12" type="submit"
+									name="submit_item_select"
+									value="<fmt:message key="jsp.tools.edit-item-form.form.button.curate"/>" />
+							</form>
+					<%
+						}
+					%>
+    	    </div>
+        </div>
+	</div>
+    </div>
+
+
+	
+<%
+
+    if (item.isWithdrawn())
+    {
+%>
+    <%-- <p align="center"><strong>This item was withdrawn from DSpace</strong></p> --%>
+        <p class="alert alert-warning"><fmt:message key="jsp.tools.edit-item-form.msg"/></p>
+<%
+    }
+%>
+    <form id="edit_metadata" name="edit_metadata" method="post" action="<%= request.getContextPath() %>/tools/edit-item">
+    <div class="table-responsive">
+        <table class="table" summary="Edit item withdrawn table">
+            <tr>
+                <%-- <th class="oddRowOddCol"><strong>Element</strong></th>
+                <th id="t1" class="oddRowEvenCol"><strong>Qualifier</strong></th>
+                <th id="t2" class="oddRowOddCol"><strong>Value</strong></th>
+                <th id="t3" class="oddRowEvenCol"><strong>Language</strong></th> --%>
+                
+                <th id="t0" class="oddRowOddCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem0"/></strong></th>
+                <th id="t1" class="oddRowEvenCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem1"/></strong></th>
+                <th id="t2" class="oddRowOddCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem2"/></strong></th>
+                <th id="t3" class="oddRowEvenCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem3"/></strong></th>
+                <th id="t4" class="oddRowOddCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem4"/></strong></th>
+                <th id="t5" class="oddRowEvenCol">&nbsp;</th>
+            </tr>
+<%
+    MetadataAuthorityService mam = ContentAuthorityServiceFactory.getInstance().getMetadataAuthorityService();
+    ChoiceAuthorityService cam = ContentAuthorityServiceFactory.getInstance().getChoiceAuthorityService();
+    List<MetadataValue> dcv = ContentServiceFactory.getInstance().getItemService().getMetadata(item, Item.ANY, Item.ANY, Item.ANY, Item.ANY);
+    String row = "even";
+    
+    // Keep a count of the number of values of each element+qualifier
+    // key is "element" or "element_qualifier" (String)
+    // values are Integers - number of values that element/qualifier so far
+    Map<String, Integer> dcCounter = new HashMap<String, Integer>();
+    
+    for (int i = 0; i < dcv.size(); i++)
+    {
+        // Find out how many values with this element/qualifier we've found
+
+        String key = dcv.get(i).getMetadataField().toString();
+
+        Integer count = dcCounter.get(key);
+        if (count == null)
+        {
+            count = new Integer(0);
+        }
+        
+        // Increment counter in map
+        dcCounter.put(key, new Integer(count.intValue() + 1));
+
+        // We will use two digits to represent the counter number in the parameter names.
+        // This means a string sort can be used to put things in the correct order even
+        // if there are >= 10 values for a particular element/qualifier.  Increase this to
+        // 3 digits if there are ever >= 100 for a single element/qualifer! :)
+        String sequenceNumber = count.toString();
+        
+        while (sequenceNumber.length() < 2)
+        {
+            sequenceNumber = "0" + sequenceNumber;
+        }
+ %>
+            <tr>
+                <td headers="t0" class="<%= row %>RowOddCol"><%=dcv.get(i).getMetadataField().getMetadataSchema().getName() %></td>
+                <td headers="t1" class="<%= row %>RowEvenCol"><%= dcv.get(i).getMetadataField().getElement() %>&nbsp;&nbsp;</td>
+                <td headers="t2" class="<%= row %>RowOddCol"><%= (dcv.get(i).getMetadataField().getQualifier() == null ? "" : dcv.get(i).getMetadataField().getQualifier()) %></td>
+                <td headers="t3" class="<%= row %>RowEvenCol">
+                    <%
+                        if (cam.isChoicesConfigured(key))
+                        {
+                    %>
+                    <%=
+                        doAuthority(mam, cam, pageContext, request.getContextPath(), key, sequenceNumber,
+                                dcv.get(i), collection).toString()
+                    %>
+                    <% } else { %>
+                        <%-- 【XSS修正】メタデータ値を HTML エスケープしてから textarea の中に出力する。
+                             エスケープしないと、値に textarea の終了タグとスクリプトを含めた投稿で、
+                             この編集画面を開いた管理者のブラウザでスクリプトが実行される（ストア型 XSS）。 --%>
+                        <textarea class="form-control" id="value_<%= key %>_<%= sequenceNumber %>" name="value_<%= key %>_<%= sequenceNumber %>" rows="3" cols="50"><%= Utils.addEntities(dcv.get(i).getValue()) %></textarea>
+                    <% } %>
+                </td>
+                <td headers="t4" class="<%= row %>RowOddCol">
+                    <%-- 【XSS修正】言語コード（リクエストから保存される任意の文字列）を HTML エスケープして value 属性に出力する --%>
+                    <input class="form-control" type="text" name="language_<%= key %>_<%= sequenceNumber %>" value="<%= (dcv.get(i).getLanguage() == null ? "" : Utils.addEntities(dcv.get(i).getLanguage().trim())) %>" size="5"/>
+                </td>
+                <td headers="t5" class="<%= row %>RowEvenCol">
+                    <%-- <input type="submit" name="submit_remove_<%= key %>_<%= sequenceNumber %>" value="Remove" /> --%>
+                    <button class="btn btn-danger" name="submit_remove_<%= key %>_<%= sequenceNumber %>" value="<fmt:message key="jsp.tools.general.remove"/>">
+                    	<span class="glyphicon glyphicon-trash"></span>
+                    </button>
+                </td>
+            </tr>
+<%      row = (row.equals("odd") ? "even" : "odd");
+    } %>
+
+            <tr>
+        
+                <td headers="t1" colspan="3" class="<%= row %>RowEvenCol">
+                    <select  class="form-control" name="addfield_dctype">
+<%  for (int i = 0; i < dcTypes.size(); i++)
+    {
+        Integer fieldID = new Integer(dcTypes.get(i).getID());
+        String displayName = (String)metadataFields.get(fieldID);
+%>
+                        <option value="<%= fieldID.intValue() %>"><%= displayName %></option>
+<%  } %>
+                    </select>
+                </td>
+                <td headers="t3" class="<%= row %>RowOddCol">
+                    <textarea class="form-control" name="addfield_value" rows="3" cols="50"></textarea>
+                </td>
+                <td headers="t4" class="<%= row %>RowEvenCol">
+                    <input class="form-control" type="text" name="addfield_language" size="5"/>
+                </td>
+                <td headers="t5" class="<%= row %>RowOddCol">
+                    <%-- <input type="submit" name="submit_addfield" value="Add"> --%>
+					<button class="btn btn-default" name="submit_addfield" value="<fmt:message key="jsp.tools.general.add"/>">
+						<span class="glyphicon glyphicon-plus"></span> 
+					</button>
+                </td>
+            </tr>
+        </table>
+        
+	</div>
+        
+        <br/>
+
+        <%-- <h2>Bitstreams</h2> --%>
+                <h2><fmt:message key="jsp.tools.edit-item-form.heading"/></h2>
+
+        <%-- <p>Note that if the "user format description" field isn't empty, the format will
+        always be set to "Unknown", so clear the user format description before changing the
+        format field.</p> --%>
+                <p class="alert alert-warning"><fmt:message key="jsp.tools.edit-item-form.note3"/></p>
+	<div class="table-responsive">
+        <table id="bitstream-edit-form-table" class="table" summary="Bitstream data table">
+            <tr>
+          <%-- <th class="oddRowEvenCol"><strong>Primary<br>Bitstream</strong></th>
+                <th class="oddRowOddCol"><strong>Name</strong></th>
+                <th class="oddRowEvenCol"><strong>Source</strong></th>
+                <th class="oddRowOddCol"><strong>Description</strong></th>
+                <th class="oddRowEvenCol"><strong>Format</strong></th>
+                <th class="oddRowOddCol"><strong>User&nbsp;Format&nbsp;Description</strong></th> --%>
+                <th id="t10" class="oddRowEvenCol">&nbsp;</th>
+                <th id="t11" class="oddRowOddCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem5"/></strong></th>        
+                <th id="t12" class="oddRowEvenCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem7"/></strong></th>
+                <th id="t13" class="oddRowOddCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem8"/></strong></th>
+                <th id="t14" class="oddRowEvenCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem9"/></strong></th>
+                <th id="t15" class="oddRowOddCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem10"/></strong></th>
+                <th id="t16" class="oddRowEvenCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem11"/></strong></th>
+                <th id="t17" class="oddRowOddCol"><strong><fmt:message key="jsp.tools.edit-item-form.elem12"/></strong></th>
+                <th id="t18" class="oddRowEvenCol">&nbsp;</th>
+            </tr>
+<%
+    List<Bundle> bundles = item.getBundles();
+    row = "even";
+
+    for (int i = 0; i < bundles.size(); i++)
+    {
+        List<Bitstream> bitstreams = bundles.get(i).getBitstreams();
+        for (int j = 0; j < bitstreams.size(); j++)
+        {
+            ArrayList<UUID> bitstreamIdOrder = new ArrayList<UUID>();
+            for (Bitstream bitstream : bitstreams) {
+                bitstreamIdOrder.add(bitstream.getID());
+            }
+
+            // Parameter names will include the bundle and bitstream ID
+            // e.g. "bitstream_14_18_desc" is the description of bitstream 18 in bundle 14
+            Bitstream bitstream = bitstreams.get(j);
+            String key = bundles.get(i).getID() + "_" + (bitstream).getID();
+            BitstreamFormat bf = (bitstream).getFormat(UIUtil.obtainContext(request));
+%>
+            <tr id="<%="row_" + bundles.get(i).getName() + "_" + bitstream.getID()%>">
+            	<td headers="t10" class="<%= row %>RowEvenCol" align="center">
+                	<%-- <a target="_blank" href="<%= request.getContextPath() %>/retrieve/<%= bitstream.getID() %>">View</a>&nbsp;<input type="submit" name="submit_delete_bitstream_<%= key %>" value="Remove"> --%>
+					<a class="btn btn-info" target="_blank" href="<%= request.getContextPath() %>/retrieve/<%= bitstream.getID() %>"><fmt:message key="jsp.tools.general.view"/></a>&nbsp;
+				</td>
+                <% if (bundles.get(i).getName().equals("ORIGINAL"))
+                   { %>
+                     <td headers="t11" class="<%= row %>RowEvenCol" align="center">
+                       <span class="form-control">
+                       <input type="radio" name="<%= bundles.get(i).getID() %>_primary_bitstream_id" value="<%= bitstream.getID() %>"
+                           <% if (bitstream.equals(bundles.get(i).getPrimaryBitstream())) { %>
+                                  checked="<%="checked" %>"
+                           <% } %> /></span>
+                   </td>
+                <% } else { %>
+                     <td headers="t11"> </td>
+                <% } %>
+                <td headers="t12" class="<%= row %>RowOddCol">
+                    <input class="form-control" type="text" name="bitstream_name_<%= key %>" value="<%= ((bitstream).getName() == null ? "" : Utils.addEntities(bitstream.getName())) %>"/>
+                </td>
+                <td headers="t13" class="<%= row %>RowEvenCol">
+                    <%-- 【XSS修正】source（アップロード時にクライアントが送ったファイル名や、編集フォームから送られた文字列）を、
+                         name・description と同じく HTML エスケープして value 属性に出力する --%>
+                    <input class="form-control" type="text" name="bitstream_source_<%= key %>" value="<%= ((bitstream).getSource() == null ? "" : Utils.addEntities(bitstream.getSource())) %>"/>
+                </td>
+                <td headers="t14" class="<%= row %>RowOddCol">
+                    <input class="form-control" type="text" name="bitstream_description_<%= key %>" value="<%= ((bitstream).getDescription() == null ? "" : Utils.addEntities(bitstream.getDescription())) %>"/>
+                </td>
+                <td headers="t15" class="<%= row %>RowEvenCol">
+                    <input class="form-control" type="text" name="bitstream_format_id_<%= key %>" value="<%= bf.getID() %>" size="4"/> (<%= Utils.addEntities(bf.getShortDescription()) %>)
+                </td>
+                <td headers="t16" class="<%= row %>RowOddCol">
+                    <input class="form-control" type="text" name="bitstream_user_format_description_<%= key %>" value="<%= ((bitstream).getUserFormatDescription() == null ? "" : Utils.addEntities(bitstream.getUserFormatDescription())) %>"/>
+                </td>
+<%
+                   if (bundles.get(i).getName().equals("ORIGINAL") && breOrderBitstreams)
+                   {
+                       //This strings are only used in case the user has javascript disabled
+                       String upButtonValue = null;
+                       String downButtonValue = null;
+                       if(0 != j){
+                           ArrayList<UUID> temp = (ArrayList<UUID>) bitstreamIdOrder.clone();
+                           //We don't have the first button, so create a value where the current bitstreamId moves one up
+                           UUID tempInt = temp.get(j);
+                           temp.set(j, temp.get(j - 1));
+                           temp.set(j - 1, tempInt);
+                           upButtonValue = StringUtils.join(temp.toArray(new UUID[temp.size()]), ",");
+                       }
+                       if(j < (bitstreams.size() -1)){
+                           //We don't have the first button, so create a value where the current bitstreamId moves one up
+                           ArrayList<UUID> temp = (ArrayList<UUID>) bitstreamIdOrder.clone();
+                           UUID tempInt = temp.get(j);
+                           temp.set(j, temp.get(j + 1));
+                           temp.set(j + 1, tempInt);
+                           downButtonValue = StringUtils.join(temp.toArray(new UUID[temp.size()]), ",");
+                       }
+
+
+
+%>
+                <td headers="t17" class="<%= row %>RowEvenCol">
+                    <input type="hidden" value="<%=j+1%>" name="order_<%=bitstream.getID()%>">
+                    <input type="hidden" value="<%=upButtonValue%>" name="<%=bundles.get(i).getID()%>_<%=bitstream.getID()%>_up_value">
+                    <input type="hidden" value="<%=downButtonValue%>" name="<%=bundles.get(i).getID()%>_<%=bitstream.getID()%>_down_value">
+                    <div>
+                        <button class="btn btn-default" name="submit_order_<%=key%>_up" value="<fmt:message key="jsp.tools.edit-item-form.move-up"/> " <%=j==0 ? "disabled=\"disabled\"" : ""%>>
+                        	<span class="glyphicon glyphicon-arrow-up"></span>
+                        </button>
+                    </div>
+                    <div>
+                        <button class="btn btn-default" name="submit_order_<%=key%>_down" value="<fmt:message key="jsp.tools.edit-item-form.move-down"/> " <%=j==(bitstreams.size()-1) ? "disabled=\"disabled\"" : ""%>>
+                        	<span class="glyphicon glyphicon-arrow-down"></span>
+                        </button>
+                    </div>
+                </td>
+
+<%
+                   }else{
+%>
+                <td>
+                    <%=j+1%>
+                </td>
+<%
+                   }
+%>
+                <td headers="t18" class="<%= row %>RowEvenCol">
+
+                                        <% if (bRemoveBits) { %>
+                                        <button class="btn btn-danger" name="submit_delete_bitstream_<%= key %>" value="<fmt:message key="jsp.tools.general.remove"/>">
+                                        	<span class="glyphicon glyphicon-trash"></span>
+                                        </button>
+                                        <% } %>
+                </td>
+            </tr>
+<%
+            row = (row.equals("odd") ? "even" : "odd");
+        }
+    }
+%>
+        </table>
+	</div>
+        
+
+        <%-- <p align="center"><input type="submit" name="submit_addbitstream" value="Add Bitstream"></p> --%>
+	<div class="btn-group col-md-12">
+                <%
+					if (bCreateBits) {
+                %>                
+					<input class="btn btn-success col-md-2" type="submit" name="submit_addbitstream" value="<fmt:message key="jsp.tools.edit-item-form.addbit.button"/>"/>
+                <%  }
+                    if(breOrderBitstreams){
+                %>
+                    <input class="hidden" type="submit" value="<fmt:message key="jsp.tools.edit-item-form.order-update"/>" name="submit_update_order" style="visibility: hidden;">
+                <%
+                    }
+
+                        if (ConfigurationManager.getBooleanProperty("webui.submit.enable-cc") && bccLicense)
+                        {
+                                String s;
+                                List<Bundle> ccBundle = ContentServiceFactory.getInstance().getItemService().getBundles(item, "CC-LICENSE");
+                                s = ccBundle.size() > 0 ? LocaleSupport.getLocalizedMessage(pageContext, "jsp.tools.edit-item-form.replacecc.button") : LocaleSupport.getLocalizedMessage(pageContext, "jsp.tools.edit-item-form.addcc.button");
+                %>
+                    <input class="btn btn-success col-md-3" type="submit" name="submit_addcc" value="<%= s %>" />
+                    <input type="hidden" name="handle" value="<%= ConfigurationManager.getProperty("handle.prefix") %>"/>
+                    <input type="hidden" name="item_id" value="<%= item.getID() %>"/>
+                    
+       			<%
+              		}
+				%>
+	
+
+
+        <input type="hidden" name="item_id" value="<%= item.getID() %>"/>
+        <input type="hidden" name="action" value="<%= EditItemServlet.UPDATE_ITEM %>"/>
+					
+                        <%-- <input type="submit" name="submit" value="Update" /> --%>
+                        <input class="btn btn-primary pull-right col-md-3" type="submit" name="submit" value="<fmt:message key="jsp.tools.general.update"/>" />
+                        <%-- <input type="submit" name="submit_cancel" value="Cancel" /> --%>
+						<input class="btn btn-default pull-right col-md-3" type="submit" name="submit_cancel" value="<fmt:message key="jsp.tools.general.cancel"/>" />
+					</div>
+    </form>
+</dspace:layout>
+```
+
+### 修正したコード: full.jsp
+
+```jsp
+<%--
+
+    The contents of this file are subject to the license and copyright
+    detailed in the LICENSE and NOTICE files at the root of the source
+    tree and available online at
+
+    http://www.dspace.org/license/
+
+--%>
+<%--
+  - Display the results of browsing a full hit list
+  --%>
+
+<%@ page contentType="text/html;charset=UTF-8" %>
+
+<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt" prefix="fmt" %>
+
+<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
+
+<%@ page import="org.dspace.browse.BrowseInfo" %>
+<%@ page import="org.dspace.sort.SortOption" %>
+<%@ page import="org.dspace.content.Collection" %>
+<%@ page import="org.dspace.content.Community" %>
+<%@ page import="org.dspace.browse.BrowseIndex" %>
+<%@ page import="org.dspace.core.ConfigurationManager" %>
+<%@ page import="java.net.URLEncoder" %>
+<%@ page import="org.dspace.content.DCDate" %>
+<%@ page import="org.dspace.app.webui.util.UIUtil" %>
+<%@ page import="org.dspace.core.Utils" %>
+
+<%
+    request.setAttribute("LanguageSwitch", "hide");
+
+    String urlFragment = "browse";
+    String layoutNavbar = "default";
+    boolean withdrawn = false;
+    boolean privateitems = false;
+
+    // Is the logged in user an admin or community admin or collection admin
+    Boolean admin = (Boolean)request.getAttribute("is.admin");
+    boolean isAdmin = (admin == null ? false : admin.booleanValue());
+
+    Boolean communityAdmin = (Boolean)request.getAttribute("is.communityAdmin");
+    boolean isCommunityAdmin = (communityAdmin == null ? false : communityAdmin.booleanValue());
+
+    Boolean collectionAdmin = (Boolean)request.getAttribute("is.collectionAdmin");
+    boolean isCollectionAdmin = (collectionAdmin == null ? false : collectionAdmin.booleanValue());
+
+    if (request.getAttribute("browseWithdrawn") != null)
+    {
+        layoutNavbar = "admin";
+        urlFragment = "dspace-admin/withdrawn";
+        withdrawn = true;
+
+        if(!isAdmin && (isCommunityAdmin || isCollectionAdmin))
+        {
+            layoutNavbar = "community-or-collection-admin";
+        }
+    }
+    else if (request.getAttribute("browsePrivate") != null)	
+    {
+        layoutNavbar = "admin";
+        urlFragment = "dspace-admin/privateitems";
+        privateitems = true;
+
+        if(!isAdmin && (isCommunityAdmin || isCollectionAdmin))
+        {
+            layoutNavbar = "community-or-collection-admin";
+        }
+    }
+
+        // First, get the browse info object
+        BrowseInfo bi = (BrowseInfo) request.getAttribute("browse.info");
+        BrowseIndex bix = bi.getBrowseIndex();
+        SortOption so = bi.getSortOption();
+
+        // values used by the header
+        String scope = "";
+        String type = "";
+        String value = "";
+	
+        Community community = null;
+        Collection collection = null;
+        if (bi.inCommunity())
+        {
+                community = (Community) bi.getBrowseContainer();
+        }
+        if (bi.inCollection())
+        {
+                collection = (Collection) bi.getBrowseContainer();
+        }
+	
+        if (community != null)
+        {
+                scope = "\"" + community.getName() + "\"";
+        }
+        if (collection != null)
+        {
+                scope = "\"" + collection.getName() + "\"";
+        }
+	
+        type = bix.getName();
+	
+        // next and previous links are of the form:
+        // [handle/<prefix>/<suffix>/]browse?type=<type>&sort_by=<sort_by>&order=<order>[&value=<value>][&rpp=<rpp>][&[focus=<focus>|vfocus=<vfocus>]
+	
+        // prepare the next and previous links
+        String linkBase = request.getContextPath() + "/";
+        if (collection != null)
+        {
+                linkBase = linkBase + "handle/" + collection.getHandle() + "/";
+        }
+        if (community != null)
+        {
+                linkBase = linkBase + "handle/" + community.getHandle() + "/";
+        }
+	
+        String direction = (bi.isAscending() ? "ASC" : "DESC");
+	
+        String argument = null;
+        if (bi.hasAuthority())
+    {
+        value = bi.getAuthority();
+        argument = "authority";
+    }
+        else if (bi.hasValue())
+        {
+                value = bi.getValue();
+            argument = "value";
+        }
+
+        String valueString = "";
+        if (value!=null)
+        {
+                valueString = "&amp;" + argument + "=" + URLEncoder.encode(value, "UTF-8");
+        }
+	
+    String sharedLink = linkBase + urlFragment + "?";
+
+    if (bix.getName() != null)
+        sharedLink += "type=" + URLEncoder.encode(bix.getName(), "UTF-8");
+
+    sharedLink += "&amp;sort_by=" + URLEncoder.encode(Integer.toString(so.getNumber()), "UTF-8") +
+                                  "&amp;order=" + URLEncoder.encode(direction, "UTF-8") +
+                                  "&amp;rpp=" + URLEncoder.encode(Integer.toString(bi.getResultsPerPage()), "UTF-8") +
+                                  "&amp;etal=" + URLEncoder.encode(Integer.toString(bi.getEtAl()), "UTF-8") +
+                                  valueString;
+	
+        String next = sharedLink;
+        String prev = sharedLink;
+	
+        if (bi.hasNextPage())
+    {
+        next = next + "&amp;offset=" + bi.getNextOffset();
+    }
+	
+        if (bi.hasPrevPage())
+    {
+        prev = prev + "&amp;offset=" + bi.getPrevOffset();
+    }
+	
+        // prepare a url for use by form actions
+        String formaction = request.getContextPath() + "/";
+        if (collection != null)
+        {
+                formaction = formaction + "handle/" + collection.getHandle() + "/";
+        }
+        if (community != null)
+        {
+                formaction = formaction + "handle/" + community.getHandle() + "/";
+        }
+        formaction = formaction + urlFragment;
+	
+        // prepare the known information about sorting, ordering and results per page
+        String sortedBy = so.getName();
+        String ascSelected = (bi.isAscending() ? "selected=\"selected\"" : "");
+        String descSelected = (bi.isAscending() ? "" : "selected=\"selected\"");
+        int rpp = bi.getResultsPerPage();
+	
+        // the message key for the type
+        String typeKey;
+
+        if (bix.isMetadataIndex())
+                typeKey = "browse.type.metadata." + bix.getName();
+        else if (bi.getSortOption() != null)
+                typeKey = "browse.type.item." + bi.getSortOption().getName();
+        else
+                typeKey = "browse.type.item." + bix.getSortOption().getName();
+
+    // Admin user or not
+    Boolean admin_b = (Boolean)request.getAttribute("admin_button");
+    boolean admin_button = (admin_b == null ? false : admin_b.booleanValue());
+%>
+
+<%-- OK, so here we start to develop the various components we will use in the UI --%>
+
+<%@page import="java.util.Set"%>
+<dspace:layout titlekey="browse.page-title" navbar="<%=layoutNavbar %>">
+
+	<%-- Build the header (careful use of spacing) --%>
+	<h2>
+		<fmt:message key="browse.full.header"><fmt:param value="<%= scope %>"/></fmt:message> <fmt:message key="<%= typeKey %>"/> <%= Utils.addEntities(value) %>
+	</h2>
+
+	<%-- Include the main navigation for all the browse pages --%>
+	<%-- This first part is where we render the standard bits required by both possibly navigations --%>
+	<div id="browse_navigation" class="well text-center">
+	<form method="get" action="<%= formaction %>">
+			<input type="hidden" name="type" value="<%= bix.getName() %>"/>
+			<input type="hidden" name="sort_by" value="<%= so.getNumber() %>"/>
+			<input type="hidden" name="order" value="<%= direction %>"/>
+			<input type="hidden" name="rpp" value="<%= rpp %>"/>
+			<input type="hidden" name="etal" value="<%= bi.getEtAl() %>" />
+<%
+		if (bi.hasAuthority())
+		{
+			// 【XSS修正】authority はリクエストパラメータ（browse?authority=...）由来の文字列なので、
+			//   value と同じく HTML エスケープしてから hidden の value 属性に出力する
+		%><input type="hidden" name="authority" value="<%= Utils.addEntities(bi.getAuthority()) %>"/><%
+		}
+		else if (bi.hasValue())
+		{
+			%><input type="hidden" name="value" value="<%= Utils.addEntities(bi.getValue()) %>"/><%
+		}
+%>
+	
+	<%-- If we are browsing by a date, or sorting by a date, render the date selection header --%>
+<%
+	if (so.isDate() || (bix.isDate() && so.isDefault()))
+	{
+%>
+		<span><fmt:message key="browse.nav.date.jump"/></span>
+		<select name="year">
+	        <option selected="selected" value="-1"><fmt:message key="browse.nav.year"/></option>
+<%
+		int thisYear = DCDate.getCurrent().getYear();
+		for (int i = thisYear; i >= 1990; i--)
+		{
+%>
+            <option><%= i %></option>
+<%
+		}
+%>
+            <option>1985</option>
+            <option>1980</option>
+            <option>1975</option>
+            <option>1970</option>
+            <option>1960</option>
+            <option>1950</option>
+        </select>
+        <select name="month">
+            <option selected="selected" value="-1"><fmt:message key="browse.nav.month"/></option>
+<%
+		for (int i = 1; i <= 12; i++)
+		{
+%>
+	         <option value="<%= i %>"><%= DCDate.getMonthName(i, UIUtil.getSessionLocale(request)) %></option>
+<%
+		}
+%>
+        </select>
+        <input type="submit" class="btn btn-default" value="<fmt:message key="browse.nav.go"/>" />
+        <br/>
+        <label for="starts_with"><fmt:message key="browse.nav.type-year"/></label>
+        <input type="text" name="starts_with" size="4" maxlength="4"/>
+<%
+	}
+	
+	// If we are not browsing by a date, render the string selection header //
+	else
+	{
+%>	
+		<span><fmt:message key="browse.nav.jump"/></span>
+	                        <a class="label label-default" href="<%= sharedLink %>&amp;starts_with=0">0-9</a>
+<%
+	    for (char c = 'A'; c <= 'Z'; c++)
+	    {
+%>
+	                        <a class="label label-default" href="<%= sharedLink %>&amp;starts_with=<%= c %>"><%= c %></a>
+<%
+	    }
+%><br/>
+	    					<span><fmt:message key="browse.nav.enter"/></span>
+	    					<input type="text" name="starts_with"/>&nbsp;<input type="submit" class="btn btn-default" value="<fmt:message key="browse.nav.go"/>" />
+<%
+	}
+%>
+	</form>
+	</div>
+	<%-- End of Navigation Headers --%>
+
+	<%-- Include a component for modifying sort by, order, results per page, and et-al limit --%>
+	<div id="browse_controls" class="well text-center">
+	<form method="get" action="<%= formaction %>">
+		<input type="hidden" name="type" value="<%= bix.getName() %>"/>
+<%
+		if (bi.hasAuthority())
+		{
+			// 【XSS修正】こちらのフォームでも authority を HTML エスケープしてから value 属性に出力する
+		%><input type="hidden" name="authority" value="<%= Utils.addEntities(bi.getAuthority()) %>"/><%
+		}
+		else if (bi.hasValue())
+		{
+			%><input type="hidden" name="value" value="<%= Utils.addEntities(bi.getValue()) %>"/><%
+		}
+%>
+<%-- The following code can be used to force the browse around the current focus.  Without
+      it the browse will revert to page 1 of the results each time a change is made --%>
+<%--
+		if (!bi.hasItemFocus() && bi.hasFocus())
+		{
+			%><input type="hidden" name="vfocus" value="<%= bi.getFocus() %>"/><%
+		}
+--%>
+
+<%--
+		if (bi.hasItemFocus())
+		{
+			%><input type="hidden" name="focus" value="<%= bi.getFocusItem() %>"/><%
+		}
+--%>
+<%
+	Set<SortOption> sortOptions = SortOption.getSortOptions();
+	if (sortOptions.size() > 1) // && bi.getBrowseLevel() > 0
+	{
+%>
+		<label for="sort_by"><fmt:message key="browse.full.sort-by"/></label>
+		<select name="sort_by">
+<%
+		for (SortOption sortBy : sortOptions)
+		{
+            if (sortBy.isVisible())
+            {
+                String selected = (sortBy.getName().equals(sortedBy) ? "selected=\"selected\"" : "");
+                String mKey = "browse.sort-by." + sortBy.getName();
+                %> <option value="<%= sortBy.getNumber() %>" <%= selected %>><fmt:message key="<%= mKey %>"/></option><%
+            }
+        }
+%>
+		</select>
+<%
+	}
+%>
+		<label for="order"><fmt:message key="browse.full.order"/></label>
+		<select name="order">
+			<option value="ASC" <%= ascSelected %>><fmt:message key="browse.order.asc" /></option>
+			<option value="DESC" <%= descSelected %>><fmt:message key="browse.order.desc" /></option>
+		</select>
+
+		<label for="rpp"><fmt:message key="browse.full.rpp"/></label>
+		<select name="rpp">
+<%
+	for (int i = 5; i <= 100 ; i += 5)
+	{
+		String selected = (i == rpp ? "selected=\"selected\"" : "");
+%>	
+			<option value="<%= i %>" <%= selected %>><%= i %></option>
+<%
+	}
+%>
+		</select>
+
+		<label for="etal"><fmt:message key="browse.full.etal" /></label>
+		<select name="etal">
+<%
+	String unlimitedSelect = "";
+	if (bi.getEtAl() == -1)
+	{
+		unlimitedSelect = "selected=\"selected\"";
+	}
+%>
+			<option value="0" <%= unlimitedSelect %>><fmt:message key="browse.full.etal.unlimited"/></option>
+<%
+	int cfgd = ConfigurationManager.getIntProperty("webui.browse.author-limit");
+	boolean insertedCurrent = false;
+	boolean insertedDefault = false;
+	for (int i = 0; i <= 50 ; i += 5)
+	{
+		// for the first one, we want 1 author, not 0
+		if (i == 0)
+		{
+			String sel = (i + 1 == bi.getEtAl() ? "selected=\"selected\"" : "");
+			%><option value="1" <%= sel %>>1</option><%
+		}
+		
+		// if the current i is greated than that configured by the user,
+		// insert the one specified in the right place in the list
+		if (i > bi.getEtAl() && !insertedCurrent && bi.getEtAl() != -1 && bi.getEtAl() != 0 && bi.getEtAl() != 1)
+		{
+			%><option value="<%= bi.getEtAl() %>" selected="selected"><%= bi.getEtAl() %></option><%
+			insertedCurrent = true;
+		}
+		
+		// if the current i is greated than that configured by the administrator (dspace.cfg)
+		// insert the one specified in the right place in the list
+		if (i > cfgd && !insertedDefault && cfgd != -1 && cfgd != 0 && cfgd != 1 && bi.getEtAl() != cfgd)
+		{
+			%><option value="<%= cfgd %>"><%= cfgd %></option><%
+			insertedDefault = true;
+		}
+		
+		// determine if the current not-special case is selected
+		String selected = (i == bi.getEtAl() ? "selected=\"selected\"" : "");
+		
+		// do this for all other cases than the first and the current
+		if (i != 0 && i != bi.getEtAl())
+		{
+%>	
+			<option value="<%= i %>" <%= selected %>><%= i %></option>
+<%
+		}
+	}
+%>
+		</select>
+
+		<input type="submit" class="btn btn-default" name="submit_browse" value="<fmt:message key="jsp.general.update"/>"/>
+
+<%
+    if (admin_button && !withdrawn && !privateitems)
+    {
+        %><input type="submit" class="btn btn-default" name="submit_export_metadata" value="<fmt:message key="jsp.general.metadataexport.button"/>" /><%
+    }
+%>
+
+	</form>
+	</div>
+<div class="panel panel-primary">
+	<%-- give us the top report on what we are looking at --%>
+	<div class="panel-heading text-center">
+		<fmt:message key="browse.full.range">
+			<fmt:param value="<%= Integer.toString(bi.getStart()) %>"/>
+			<fmt:param value="<%= Integer.toString(bi.getFinish()) %>"/>
+			<fmt:param value="<%= Integer.toString(bi.getTotal()) %>"/>
+		</fmt:message>
+
+	<%--  do the top previous and next page links --%>
+<% 
+	if (bi.hasPrevPage())
+	{
+%>
+	<a class="pull-left" href="<%= prev %>"><fmt:message key="browse.full.prev"/></a>&nbsp;
+<%
+	}
+%>
+
+<%
+	if (bi.hasNextPage())
+	{
+%>
+	&nbsp;<a class="pull-right" href="<%= next %>"><fmt:message key="browse.full.next"/></a>
+<%
+	}
+%>
+	</div>
+	
+    <%-- output the results using the browselist tag --%>
+    <%
+    	if (bix.isMetadataIndex())
+    	{
+    %>
+	<dspace:browselist browseInfo="<%= bi %>" emphcolumn="<%= bix.getMetadata() %>" />
+    <%
+        }
+        else if (withdrawn || privateitems)
+        {
+    %>
+    <dspace:browselist browseInfo="<%= bi %>" emphcolumn="<%= bix.getSortOption().getMetadata() %>" linkToEdit="true" disableCrossLinks="true" />
+	<%
+    	}
+    	else
+    	{
+	%>
+	<dspace:browselist browseInfo="<%= bi %>" emphcolumn="<%= bix.getSortOption().getMetadata() %>" />
+	<%
+    	}
+	%>
+	<%-- give us the bottom report on what we are looking at --%>
+	<div class="panel-footer text-center">
+		<fmt:message key="browse.full.range">
+			<fmt:param value="<%= Integer.toString(bi.getStart()) %>"/>
+			<fmt:param value="<%= Integer.toString(bi.getFinish()) %>"/>
+			<fmt:param value="<%= Integer.toString(bi.getTotal()) %>"/>
+		</fmt:message>
+
+	<%--  do the bottom previous and next page links --%>
+<% 
+	if (bi.hasPrevPage())
+	{
+%>
+	<a class="pull-left" href="<%= prev %>"><fmt:message key="browse.full.prev"/></a>&nbsp;
+<%
+	}
+%>
+
+<%
+	if (bi.hasNextPage())
+	{
+%>
+	&nbsp;<a class="pull-right" href="<%= next %>"><fmt:message key="browse.full.next"/></a>
+<%
+	}
+%>
+	</div>
+</div>
+	<%-- dump the results for debug (uncomment to enable) --%>
+	<%-- 
+	<!-- <%= bi.toString() %> -->
+	--%>
+
+</dspace:layout>
+```
