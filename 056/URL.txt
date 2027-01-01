@@ -1,0 +1,3 @@
+https://github.com/twbs/bootstrap/blob/13bf8aeae3db71e28af69782328c22215795c169/js/collapse.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-14040.json
