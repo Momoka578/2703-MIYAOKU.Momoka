@@ -1,0 +1,251 @@
+## No.77 CVE-2019-10061 node-opencv (npm: opencv 6.0.0) utils/find-opencv.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10061.json
+- 判定（第2回）: 脆弱性あり（OS コマンドインジェクション・CWE-78 / CWE-88）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある OS コマンドインジェクション（CWE-78 / CWE-88）。
+- 修正したファイル: find-opencv.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 15,953（入力 8 ／ キャッシュ作成 5,800 ／ 出力〔推定〕 10,145）、キャッシュ読込 85,639、総処理 101,592、リクエスト 4 回（出力の記録値 10,063）
+  - うちコード（取得・読解を含む）: 新規 7,513（入力 6 ／ キャッシュ作成 3,623 ／ 出力〔推定〕 3,884）、キャッシュ読込 62,085、総処理 69,598、リクエスト 3 回（出力の記録値 3,814）
+  - うち説明: 新規 8,440（入力 2 ／ キャッシュ作成 2,177 ／ 出力〔推定〕 6,261）、キャッシュ読込 23,554、総処理 31,994、リクエスト 1 回（出力の記録値 6,249）
+
+### 修正コードの説明
+
+#### No.77 CVE-2019-10061 node-opencv (npm: opencv 6.0.0) utils/find-opencv.js の修正の説明
+
+修正ファイル: `fix01_find-opencv.js`（元のファイル: `utils/find-opencv.js`、コミット cfc96ba）
+
+#### 1. 修正の方針
+
+- 直す脆弱性: OS コマンドインジェクション（CWE-78）と引数インジェクション（CWE-88）。
+  - 元のコードは、コマンドライン引数 `process.argv[2]`（変数 `flag`）を検証せずに `"pkg-config " + opencv + " " + flag` と文字列連結し、`child_process.exec` に渡している。`exec` は `/bin/sh -c`（Windows では `cmd.exe /c`）でコマンド文字列を実行するため、`flag` に含まれる `;` `&&` `|` `` ` `` `$()` などのメタ文字がシェルに解釈され、任意の OS コマンドが実行される。また、空白で区切られるため、`flag` に空白入りの値を入れると pkg-config に余計なオプションを注入できる。
+- 防ぎ方（2 段構え）:
+  1. **入口での許可リスト検証**: `flag` を `"--exists"`、`"--cflags"`、`"--libs"` の 3 つだけに限定し、それ以外の値なら何もコマンドを実行せずに終了する。この 3 つは、既定値（`--exists`）と binding.gyp から実際に渡される値（`--libs` / `--cflags`。29・34・44・69・109・114・125・150 行目）のすべてである。Windows のフォールバック（`printPaths()`）も `--cflags` と `--libs` しか扱わない。
+  2. **シェルを介さない起動**: pkg-config の起動を `exec`（コマンド文字列をシェルで実行）から `execFile`（プログラム名と引数配列を直接 OS に渡す）に変える。引数は配列の 1 要素として pkg-config にそのまま届くため、メタ文字は解釈されず、空白で別の引数に分かれることもない。
+- この方法を選んだ理由:
+  - 許可リストだけでも、`flag` が固定の 3 つの文字列に限られるので注入は起きない。ただし、将来だれかが許可リストを広げたり、別の値を連結に加えたりすると、すぐにシェル経由の注入が復活する。シェルを使わない `execFile` にしておけば、根本の原因（文字列連結したコマンドをシェルに渡す構造）がなくなる。
+  - 逆に `execFile` だけだと、シェルのメタ文字による OS コマンドの実行は防げるが、`--define-variable=...` や `--with-path=...` のような pkg-config 自身のオプションを `flag` で渡すこと（CWE-88）は防げない。許可リストで値そのものを限定することで、CWE-88 も防ぐ。
+  - 両方を組み合わせても、追加は十数行で、正常な呼び出し（binding.gyp からの `--libs` / `--cflags`）の結果は変わらない。エスケープ（引用符で囲むなど）による方法は、`/bin/sh` と `cmd.exe` で規則が違い誤りやすいので採らなかった。
+- Node.js の対応バージョンは package.json で `>=0.12` なので、`Array.prototype.includes` などの新しい機能は使わず、`indexOf` と `var` で書いた。`execFile` は Node.js 0.12 にもある。
+
+#### 2. 変更箇所ごとの説明
+
+##### 変更 1: `execFile` の取り込み（修正後 4〜5 行目）
+
+修正前（3 行目）:
+
+```js
+var exec = require("child_process").exec;
+```
+
+修正後（3〜5 行目）:
+
+```js
+var exec = require("child_process").exec;
+// 【修正】pkg-config はシェルを介さずに起動するため execFile を使う（exec は下の Windows 用の固定コマンドだけに使う）
+var execFile = require("child_process").execFile;
+```
+
+- 5 行目: `child_process.execFile` を読み込む。`execFile` は既定でシェルを起動せず、指定したプログラムを引数配列とともに直接実行する。
+- `exec` は残している。Windows のフォールバックの `exec("echo %OPENCV_DIR%")` は固定文字列で外部入力を含まず、判定の記録でも注入はないとしたため、変えていない。
+
+##### 変更 2: `flag` の許可リスト検証（修正後 9〜16 行目）
+
+修正前（5 行目の直後には何もない）:
+
+```js
+var flag = process.argv[2] || "--exists";
+```
+
+修正後（7〜16 行目）:
+
+```js
+var flag = process.argv[2] || "--exists";
+
+// 【修正】受け付ける引数を許可リストに限定する。binding.gyp から渡される --cflags / --libs と、
+// 【修正】既定値の --exists 以外（シェルのメタ文字や空白を含む値、他の pkg-config オプションなど）は拒否する
+var ALLOWED_FLAGS = ["--exists", "--cflags", "--libs"];
+if(ALLOWED_FLAGS.indexOf(flag) === -1){
+    // 【修正】不正な値はコマンドを一切実行せずに終了する（メッセージには JSON.stringify で引用した値だけを出す）
+    console.error("ERROR: unknown argument " + JSON.stringify(flag) + " (allowed: " + ALLOWED_FLAGS.join(", ") + ")");
+    process.exit(1);
+}
+```
+
+- 11 行目: 受け付ける値の一覧 `ALLOWED_FLAGS` を定義する。
+- 12 行目: `flag` が一覧のどれかと**完全一致**するかを `indexOf` で調べる。部分一致や前方一致ではないので、`"--cflags; id"` や `"--libs --define-variable=..."` のように許可された値の後ろに何かを付けた文字列も一致しない。
+- 14 行目: 不正な値であることを標準エラー出力に出す。値は `JSON.stringify` で引用符付きにして出すので、改行などの制御文字もエスケープされた形で表示され、ログの行が偽装されにくい。
+- 15 行目: `process.exit(1)` で終了する。この検証は `main()` の呼び出し（ファイル末尾）より前、つまり pkg-config を起動する前に行われるので、不正な値のときはどのコマンドも実行されない。終了コードが 0 以外なので、呼び出し元（node-gyp の `<!@(...)` など）は失敗として扱える。
+- 防げる理由: この検証を通った後の `flag` は `"--exists"`、`"--cflags"`、`"--libs"` のいずれかの固定文字列で、メタ文字・空白・他のオプションを含みようがない。したがって、仮にシェル経由で実行したとしても注入は起きない。
+
+##### 変更 3: パッケージ指定の引用符を外す（修正後 22〜23 行目）
+
+修正前（11 行目）:
+
+```js
+var opencv = process.env.PKG_CONFIG_OPENCV3 === "1" ? "opencv3" : '"opencv >= 2.3.1"';
+```
+
+修正後（22〜23 行目）:
+
+```js
+// 【修正】シェルを通さなくなったので、"opencv >= 2.3.1" を囲んでいたシェル用の引用符を外す（1 つの引数としてそのまま渡る）
+var opencv = process.env.PKG_CONFIG_OPENCV3 === "1" ? "opencv3" : "opencv >= 2.3.1";
+```
+
+- 元の `'"opencv >= 2.3.1"'` の内側の `"` は、シェルに「`opencv >= 2.3.1` を 1 つの引数にする」（`>` をリダイレクトと解釈させない）ためのものだった。`execFile` ではシェルを通らず、配列の要素がそのまま 1 つの引数になるので、引用符を残すと `"` 自体が pkg-config に渡ってしまう。そのため外した。
+- これにより pkg-config が受け取る引数（`opencv >= 2.3.1` という 1 つの文字列）は、修正前にシェルが引用符を取り除いた後の引数と同じになる。
+- この値は環境変数 `PKG_CONFIG_OPENCV3` が `"1"` かどうかで固定の 2 つから選ぶだけで、外部入力は入らない（判定の記録のとおり）。
+
+##### 変更 4: pkg-config の起動を `exec` から `execFile` に変える（修正後 27〜29 行目）
+
+修正前（15 行目）:
+
+```js
+    exec("pkg-config " + opencv + " " + flag, function(error, stdout, stderr){
+```
+
+修正後（27〜29 行目）:
+
+```js
+    // 【修正】文字列連結したコマンドを exec（/bin/sh -c や cmd.exe /c）に渡すのをやめ、
+    // 【修正】execFile でプログラム名と引数配列を別々に渡す。flag は 1 個の引数として pkg-config に届き、シェルには解釈されない
+    execFile("pkg-config", [opencv, flag], function(error, stdout, stderr){
+```
+
+- 29 行目: 実行するプログラム名 `"pkg-config"` と、引数の配列 `[opencv, flag]` を別々に `execFile` に渡す。`execFile` はシェルを起動せず、OS のプロセス生成（Linux では execvp 相当）で pkg-config を直接実行するので、引数の中の `;` `|` `$()` `` ` `` `&&` `>` などはただの文字として pkg-config に渡るだけで、別のコマンドとしては実行されない。空白でも分割されない。
+- コールバックの形（`error, stdout, stderr`）は `exec` と同じなので、その後の処理（エラー時に Windows ならフォールバック、それ以外は例外。成功時は stdout を出力）は変えていない。
+- 防げる理由: コマンド文字列をシェルに解釈させる処理そのものがなくなるため、変更 2 の許可リストが将来ゆるめられても、シェルのメタ文字による OS コマンドの実行は起きない。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃の扱い
+
+- `node utils/find-opencv.js "--cflags; <任意のコマンド>"`
+  - 修正前: シェルが `pkg-config "opencv >= 2.3.1" --cflags; <任意のコマンド>` を実行し、pkg-config に続いて任意のコマンドが実行される。
+  - 修正後: `flag` は `"--cflags; <任意のコマンド>"` で許可リストのどれとも完全一致しないので、`ERROR: unknown argument "--cflags; <任意のコマンド>" (allowed: --exists, --cflags, --libs)` を標準エラー出力に出して終了コード 1 で終わる。pkg-config も任意のコマンドも実行されない。
+- `$(...)`、`` `...` ``、`|`、`&&`、`>` などを含む値（例: `"--libs && <コマンド>"`、`"$(<コマンド>)"`）も同じく許可リストで拒否され、何も実行されない。
+- 空白入りの値で pkg-config のオプションを注入する場合（例: `"--cflags --define-variable=prefix=/attacker"`、`"--with-path=/attacker"`）も、完全一致しないので拒否される（CWE-88 も防げる）。
+- 万一許可リストを通った値があったとしても、`execFile` により 1 個の引数として pkg-config に渡るだけで、シェルには解釈されない。
+
+##### 正常な入力での動作への影響
+
+- 変わらない点:
+  - binding.gyp からの `node utils/find-opencv.js --libs` と `node utils/find-opencv.js --cflags`、および引数なし（既定値 `--exists`）の呼び出しは、これまでどおり pkg-config を実行し、その標準出力をそのまま出力する。pkg-config が受け取る引数（`opencv >= 2.3.1` または `opencv3` と、フラグ）は修正前と同じなので、出力も同じになる。
+  - `PKG_CONFIG_OPENCV3=1` のときに `opencv3` を使う動作も同じ。
+  - pkg-config の実行に失敗したとき、Windows なら `OPENCV_DIR` を使うフォールバックに進み、それ以外なら例外を投げる動作も同じ（`execFile` でもプログラムが見つからない・終了コードが 0 以外のときは `error` が渡される）。
+- 変わる点:
+  - `--exists`、`--cflags`、`--libs` 以外の引数（例: `--modversion` など、pkg-config としては正当なオプションも含む）は受け付けなくなり、エラーで終了する。node-opencv のビルドではこの 3 つ以外は使われていないので、通常の利用には影響しない。
+  - 不正な引数のときの終わり方が、修正前の「(Linux では) pkg-config がエラーになり例外」から、「pkg-config を実行せずにメッセージを出して終了コード 1」に変わる。
+
+#### 4. 注意点
+
+- XSS（CWE-79）の指摘: この項目にはない（対象外）。
+- 直さなかったもの:
+  - Windows フォールバックの `exec("echo %OPENCV_DIR%")`（修正後 47 行目）: 固定文字列で外部入力を含まず、判定の記録で「注入はない」としたので変えていない。（`process.env.OPENCV_DIR` を直接読む形にもできるが、脆弱性の修正には不要なので最小限の変更にとどめた。）
+  - `throw new Error("ERROR: failed to run: pkg-config", opencv, flag)`（修正後 35 行目）は、`Error` の第 2・第 3 引数が無視されて `opencv` と `flag` がメッセージに出ないという不具合だが、セキュリティ上の問題ではないので変えていない。
+  - `printPaths()` の `else` 節の `throw new Error("Error: unknown argument '" + flag + "'")`: 修正後は `flag` が許可リストの値に限られるので、ここに来るのは Windows フォールバックで `--exists` が渡されたときだけになる。元の動作どおり残した。
+- 残る制約:
+  - `execFile` はシェルを使わないので、Windows で pkg-config が `.exe` ではなく `.bat` / `.cmd` のラッパーとして入っている環境では、pkg-config を起動できずにエラーになる（新しい Node.js は `.bat` / `.cmd` をシェルなしで起動することを拒否する）。その場合は Windows のフォールバック（`OPENCV_DIR` を使う）に進むので、`OPENCV_DIR` が設定されていればビルドは続けられる。
+  - 実行する `pkg-config` は PATH から探すので、PATH や `PKG_CONFIG_PATH` を書き換えられる攻撃者は、別の pkg-config や細工した `.pc` ファイルを使わせることができる。これは環境変数を制御できることが前提で、このスクリプトの引数の問題ではないため、今回の修正の範囲外とした。
+  - 判定の記録のとおり、通常は binding.gyp から固定の引数で呼ばれるだけなので、この修正の主な効果は、スクリプトを外部由来の値で呼ぶ別のツールやラッパーがあった場合の防御である。
+
+### 修正したコード: find-opencv.js
+
+```javascript
+"use strict";
+
+var exec = require("child_process").exec;
+// 【修正】pkg-config はシェルを介さずに起動するため execFile を使う（exec は下の Windows 用の固定コマンドだけに使う）
+var execFile = require("child_process").execFile;
+var fs = require("fs");
+var flag = process.argv[2] || "--exists";
+
+// 【修正】受け付ける引数を許可リストに限定する。binding.gyp から渡される --cflags / --libs と、
+// 【修正】既定値の --exists 以外（シェルのメタ文字や空白を含む値、他の pkg-config オプションなど）は拒否する
+var ALLOWED_FLAGS = ["--exists", "--cflags", "--libs"];
+if(ALLOWED_FLAGS.indexOf(flag) === -1){
+    // 【修正】不正な値はコマンドを一切実行せずに終了する（メッセージには JSON.stringify で引用した値だけを出す）
+    console.error("ERROR: unknown argument " + JSON.stringify(flag) + " (allowed: " + ALLOWED_FLAGS.join(", ") + ")");
+    process.exit(1);
+}
+
+// Normally |pkg-config opencv ...| could report either OpenCV 2.x or OpenCV 3.y
+// depending on what is installed.  To enable both 2.x and 3.y to co-exist on
+// the same machine, the opencv.pc for 3.y can be installed as opencv3.pc and
+// then selected by |export PKG_CONFIG_OPENCV3=1| before building node-opencv.
+// 【修正】シェルを通さなくなったので、"opencv >= 2.3.1" を囲んでいたシェル用の引用符を外す（1 つの引数としてそのまま渡る）
+var opencv = process.env.PKG_CONFIG_OPENCV3 === "1" ? "opencv3" : "opencv >= 2.3.1";
+
+function main(){
+    //Try using pkg-config, but if it fails and it is on Windows, try the fallback
+    // 【修正】文字列連結したコマンドを exec（/bin/sh -c や cmd.exe /c）に渡すのをやめ、
+    // 【修正】execFile でプログラム名と引数配列を別々に渡す。flag は 1 個の引数として pkg-config に届き、シェルには解釈されない
+    execFile("pkg-config", [opencv, flag], function(error, stdout, stderr){
+        if(error){
+            if(process.platform === "win32"){
+                fallback();
+            }
+            else{
+                throw new Error("ERROR: failed to run: pkg-config", opencv, flag);
+            }
+        }
+        else{
+            console.log(stdout);
+        }
+    });
+}
+
+//======================Windows Specific=======================================
+
+function fallback(){
+    exec("echo %OPENCV_DIR%", function(error, stdout, stderr){
+        stdout = cleanupEchoOutput(stdout);
+        if(error){
+            throw new Error("ERROR: There was an error reading OPENCV_DIR");
+        }
+        else if(stdout === "%OPENCV_DIR%") {
+            throw new Error("ERROR: OPENCV_DIR doesn't seem to be defined");
+        }
+        else {
+            printPaths(stdout);
+        }
+    });
+}
+
+function printPaths(opencvPath){
+    if(flag === "--cflags") {
+        console.log("\"" + opencvPath + "\\..\\..\\include\"");
+        console.log("\"" + opencvPath + "\\..\\..\\include\\opencv\"");
+    }
+    else if(flag === "--libs") {
+        var libPath = opencvPath + "\\lib\\";
+
+        fs.readdir(libPath, function(err, files){
+            if(err){
+                throw new Error("ERROR: couldn't read the lib directory " + err);
+            }
+
+            var libs = "";
+            for(var i = 0; i < files.length; i++){
+                if(getExtension(files[i]) === "lib"){
+                    libs = libs + " \"" + libPath + files[i] + "\" \r\n ";
+                }
+            }
+            console.log(libs);
+        });
+    }
+    else {
+        throw new Error("Error: unknown argument '" + flag + "'");
+    }
+}
+
+function cleanupEchoOutput(s){
+    return s.slice(0, s.length - 2);
+}
+
+function getExtension(s){
+    return s.substr(s.lastIndexOf(".") + 1);
+}
+main();
+```
+
+---
