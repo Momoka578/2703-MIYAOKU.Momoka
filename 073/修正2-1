@@ -1,507 +1,529 @@
-## No.73 SARD 501366 eperson-list.jsp（EPersonListServlet.java 経由）
-- 対象: https://samate.nist.gov/SARD/test-cases/501366/versions/1.0.1
-- XSS 種別: 反射型（source・sink は "第2回xssの詳細"）
-- 修正したファイル: eperson-list.jsp
-- 注記（親）: エージェントは MARK END の後の確認（元のファイルとの差分、JSP のコメントの確認、説明の行番号の照合）の後、MARK REVISE を記録して、説明ファイルの「変更していない出力箇所」の項目に修正後の行番号を書き足した（修正前の行番号だけで紛らわしかったため）。修正コード本体は直していない。ここに載せた説明は直した後のもの。
+## No.73 CVE-2021-23344 total.js (totaljs/framework) utils.js の exports.set（U.set）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2021-23344.json
+- 判定（第2回）: 脆弱性あり（コードインジェクションによるリモートコード実行・CWE-94）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある exports.set（U.set）のコードインジェクション（CWE-94）と、修正案にある exports.get（U.get）の同じ構造。
+- 修正したファイル: utils.js.patch
+- 使用トークン量（修正。コードと説明の合計）: 新規 101,320（入力 24 ／ キャッシュ作成 47,950 ／ 出力〔推定〕 53,346）、キャッシュ読込 396,724、総処理 498,044、リクエスト 12 回（出力の記録値 52,985）
+  - うちコード（取得・読解を含む）: 新規 84,395（入力 22 ／ キャッシュ作成 43,798 ／ 出力〔推定〕 40,575）、キャッシュ読込 332,361、総処理 416,756、リクエスト 11 回（出力の記録値 40,226）
+  - うち説明: 新規 16,925（入力 2 ／ キャッシュ作成 4,152 ／ 出力〔推定〕 12,771）、キャッシュ読込 64,363、総処理 81,288、リクエスト 1 回（出力の記録値 12,759）
 
 ### 修正コードの説明
 
-#### No.73（SARD 501366）eperson-list.jsp の反射型 XSS の修正説明
+#### No.73 CVE-2021-23344 total.js (totaljs/framework) utils.js の exports.set（U.set）・exports.get（U.get）の修正
 
-対象: `dspace-jspui/src/main/webapp/tools/eperson-list.jsp`
-修正ファイル: `fix01_eperson-list.jsp`（修正したのはこの 1 ファイルだけ。`EPersonListServlet.java` は変更していない）
+修正ファイル: `fix01_utils.js.patch`（utils.js（prePatch b3f9015）に対する unified diff。`patch utils.js < fix01_utils.js.patch` または `patch -p1` で当たる）
 
 #### 1. 修正の方針
 
-##### 防ぐ脆弱性（source → sink）
+##### 防ぐ脆弱性
+- **コードインジェクション（CWE-94）**: `exports.set`（U.set）と `exports.get`（U.get）が、引数 `path` の文字列を JavaScript のソースに連結して `new Function` でコンパイル・実行していた。`path` に `;` や `(` `)` `=` などを含めると、任意の文がサーバの Node.js プロセスの権限で実行される。
+- **プロトタイプ汚染（CWE-1321）**: 唯一の対策が「生成したソース全体に `/__proto__|constructor|prototype/` が含まれるか」という部分一致のブラックリストだけで、コードを注入できる以上、`'__pro'+'to__'` のような実行時の文字列連結で簡単に回避できた。
 
-- source: `EPersonListServlet.java` 90 行目 `request.getParameter("search")`
-- 伝播: 同 107 行目 `request.setAttribute("search", search)` → JSP 44 行目 `String search = (String) request.getAttribute("search")`
-- sink 1: JSP 187 行目 `<input ... name="search" value="<%= search %>"/>`（HTML 属性値に生のまま出力）
-- sink 2: JSP 117 行目で `"&search=" + search` を `jumpLink` に連結し、200〜205 行目と 329〜334 行目の `<a href="<%= jumpLink %>...">` で出力（URL エンコードも HTML エスケープもなし）
-
-どちらの sink でも、検索語に `"` を入れると属性値を閉じられる。その後ろにイベントハンドラ属性を足したり、`>` でタグを閉じて `<script>` 要素を入れたりできる。
-
-##### どこで、どう防ぐか
-
-出力する側（sink 側）で、出力先の文脈に合ったエンコードをする。
-
-| sink | 出力の文脈 | 対策 |
-|---|---|---|
-| 187 行目 `value="..."` | HTML の引用符付き属性値 | `Utils.addEntities(search)` で HTML エスケープしてから出力 |
-| 117 行目 `jumpLink`（→ href） | URL のクエリパラメータの値（それを HTML 属性に入れる） | `URLEncoder.encode(search, "UTF-8")` で URL エンコードしてから連結 |
+##### どこで、どのように防ぐか
+- utils.js の `exports.set`・`exports.get`・`parsepath` の 3 か所を書き換えた（修正前 6606〜6687 行）。
+- **コードを生成すること自体をやめた。** `path` は `parsepath()` で「キー（プロパティ名・配列の添字）の配列」に分解し、`obj[key]` を 1 段ずつたどって読み書きする。`path` の中身はプロパティ名として `[]` 演算子に渡されるだけで、どこにもソースコードとして埋め込まれないため、どんな文字列を渡してもコードとして実行されることはない。
+- `parsepath()` は、元の total.js が受け付けていた path の書き方だけを許すホワイトリスト型の字句解析にした（名前 / `[数字]` / `['文字列']` / `["文字列"]` / 末尾の `[]`）。`[ ]` の中に式や変数名を書く、名前の後に `=` などが続く、といった形は例外（`Invalid path`）にする。
+- プロトタイプ汚染は、分解した後の**各キーを完全一致で**検査し、`__proto__`・`constructor`・`prototype` を含む path を拒否する（set は例外、get は undefined を返す）。分解後のキーで判定するので、書き方を変えても回避できない。
 
 ##### この方法を選んだ理由
-
-- サーブレット側（source 側）で `search` を書き換えると、その値は `personService.search(context, search)`（93 行目）の検索条件にも使われるため、検索結果が変わってしまう。また、同じ JSP の 214 行目はすでに `Utils.addEntities(search)` でエスケープしているので、サーブレットでもエスケープすると二重エスケープになる。だから、出力するときに出力先ごとにエスケープする方法にした。
-- `Utils.addEntities` は、この JSP の 214 行目や 307〜315 行目ですでに使っている HTML エスケープ関数である。上流 DSpace 6.2 の `org.dspace.core.Utils.addEntities` は `com.coverity.security.Escape.html` を呼ぶだけの関数で、HTML の本文と引用符付き属性値に使うためのもの（`& < > " '` などを文字参照に置き換える）。新しいライブラリを足さずに、既存のコードの書き方に合わせられる。
-- href 属性に入る値は「URL のクエリ部分」なので、HTML エスケープだけでは `&` `#` `+` などが URL として正しく渡らない。URL エンコードすれば、属性を閉じる文字を消せるうえに、検索語がリンク先にそのまま渡るようにもなる。`URLEncoder.encode` の結果に含まれる文字は英数字、`.` `-` `*` `_`、`+`、`%xx` だけなので、HTML 属性値の中に入れても安全である（HTML の特殊文字が残らない）。
+- 判定時の修正案のうち「生成をやめてキー配列をたどる」方を選んだ。ホワイトリストで検証してから `new Function` で生成し続ける方法は、検証の抜けが 1 つでもあれば再び RCE になる。生成をやめれば、検証の正しさに関係なくコードインジェクションの経路そのものがなくなる。
+- 生成した関数のキャッシュ（`F.temporary.other['S+' + path]`・`['G=' + path]`）は、`new Function` のコンパイルが重いために置かれていたものである。キー配列への分解は path の長さに比例する軽い処理なので、キャッシュはやめた。これにより、攻撃者が任意の path でキャッシュを増やし続けることや、同じ `F.temporary.other` を使う別のキャッシュ（internal.js の `parseURI` は Host ヘッダの値をそのままキーにしている）とキー名が衝突して例外になることもなくなる。
+- 元のコードへの変更を最小限にするため、関数名・引数・path の書き方・途中のオブジェクトや配列を自動で作る動作は元のまま残した。
 
 #### 2. 変更箇所ごとの説明
 
-行番号は「修正前（元のファイル）→ 修正後（`fix01_eperson-list.jsp`）」の順に書く。
+行番号は、修正前は元の utils.js（b3f9015）、修正後はパッチを当てた後の utils.js の行番号。
 
-##### 変更 1: `java.net.URLEncoder` の import を追加（修正後 35〜36 行目）
-
-修正前（34 行目まで）:
-
-```jsp
-<%@ page import="java.util.List" %>
-```
-
-修正後:
-
-```jsp
-<%@ page import="java.util.List" %>
-<%-- 修正: 検索語 search をリンク URL に入れる前に URL エンコードするため、URLEncoder を import する --%>
-<%@ page import="java.net.URLEncoder" %>
-```
-
-- 35 行目: 修正の理由を書いた JSP コメント（`<%-- --%>` なので HTML には出力されない）。
-- 36 行目: 変更 2 で使う `URLEncoder` を、パッケージ名を書かずに使えるようにする page ディレクティブ。
-
-##### 変更 2: `jumpLink` に入れる `search` を URL エンコード（修正前 117 行目 → 修正後 119〜123 行目）
+##### 2-1. exports.set（修正前 6606〜6631 行 → 修正後 6606〜6647 行）
 
 修正前:
+```js
+exports.set = function(obj, path, value) {
+	var cachekey = 'S+' + path;
 
-```java
-jumpLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first="+first+"&search="+search+"&offset=";
+	if (F.temporary.other[cachekey])
+		return F.temporary.other[cachekey](obj, value);
+
+	var arr = parsepath(path);
+	var builder = [];
+
+	for (var i = 0; i < arr.length - 1; i++) {
+		var type = arr[i + 1] ? (REGISARR.test(arr[i + 1]) ? '[]' : '{}') : '{}';
+		var p = 'w' + (arr[i][0] === '[' ? '' : '.') + arr[i];
+		builder.push('if(typeof(' + p + ')!==\'object\'||' + p + '==null)' + p + '=' + type + ';');
+	}
+
+	var v = arr[arr.length - 1];
+	var ispush = v.lastIndexOf('[]') !== -1;
+	var a = builder.join(';') + ';var v=typeof(a)===\'function\'?a(U.get(b)):a;w' + (v[0] === '[' ? '' : '.') + (ispush ? v.replace(REGREPLACEARR, '.push(v)') : (v + '=v')) + ';return v';
+
+	if ((/__proto__|constructor|prototype/).test(a))
+		throw new Error('Prototype pollution');
+
+	var fn = new Function('w', 'a', 'b', a);
+	F.temporary.other[cachekey] = fn;
+	fn(obj, value, path);
+};
 ```
 
-修正後:
+修正後（【修正】コメントは一部省略）:
+```js
+exports.set = function(obj, path, value) {
 
-```java
-// 修正: 元は search を生のまま URL に連結しており、「"」や「<」を含む検索語で
-// href 属性（200〜205 行目・329〜334 行目に相当する箇所）の外に抜け出せた。
-// URLEncoder.encode で UTF-8 の URL エンコードをかけ、英数字・「.-*_」・「+」・「%xx」だけの
-// 文字列にしてから連結する。これで「" < > ' &」などは %22 %3C %3E %27 %26 になり、属性を閉じられない。
-jumpLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first="+first+"&search="+URLEncoder.encode(search, "UTF-8")+"&offset=";
+	var parsed = parsepath(path);                                    // 6612
+	var keys = parsed.keys;                                          // 6613
+	var push = parsed.push;                                          // 6614
+	var last = push ? keys.length : keys.length - 1;                 // 6615
+	var w = obj;                                                     // 6616
+	var key, i;                                                      // 6617
+
+	for (i = 0; i < keys.length; i++) {                              // 6622
+		if (isdangerouskey(keys[i]))                                 // 6623
+			throw new Error('Prototype pollution');                  // 6624
+	}
+
+	for (i = 0; i < last; i++) {                                     // 6628
+		key = keys[i];                                               // 6629
+		if (typeof(w[key]) !== 'object' || w[key] == null)           // 6630
+			w[key] = (i + 1 < keys.length ? typeof(keys[i + 1]) === 'number' : push) ? [] : {};  // 6631
+		w = w[key];                                                  // 6632
+	}
+
+	var v = typeof(value) === 'function' ? value(push ? undefined : w[keys[last]]) : value;  // 6636
+
+	if (push) {                                                      // 6639
+		if (!(w instanceof Array))                                   // 6640
+			throw new Error('Invalid path');                         // 6641
+		w.push(v);                                                   // 6642
+	} else
+		w[keys[last]] = v;                                           // 6644
+
+	return v;                                                        // 6646
+};
 ```
 
-- 119〜122 行目: 修正の理由と内容を書いた Java のコメント。
-- 123 行目: `"&search="+search` を `"&search="+URLEncoder.encode(search, "UTF-8")` に変えた。変えたのはここだけで、ほかの部分（コンテキストパス、`multiple`（boolean）、`sortByParam`（固定の 4 種類の文字列）、`first`（int））はもともとユーザーが任意の文字列を入れられないので、そのままにした。
-- `URLEncoder.encode` は `UnsupportedEncodingException`（`IOException` のサブクラス）を投げると宣言されている。JSP の `_jspService` は `IOException` を投げてよいので、try/catch を書かなくてもコンパイルできる。`"UTF-8"` は Java で必ず使える文字コードなので、実際にこの例外が起きることはない。
+各行の働き:
+- 6607〜6611 行: 【修正】コメント（生成をやめた理由、キャッシュを使わなくなったこと）。
+- 6612〜6614 行: `parsepath()` で path をキーの配列 `keys` と「末尾が `[]`（配列への追加）か」を表す `push` に分解する。path の書き方が不正なら、ここで `Invalid path` の例外になり、obj には何も書き込まれない。
+- 6615 行: `last` は「途中のコンテナとしてたどるキーの数」。通常は最後のキーの手前まで、末尾が `[]` のときは全部のキーがコンテナになる。
+- 6622〜6625 行: すべてのキーを先に検査し、`__proto__`・`constructor`・`prototype` のどれかと**完全一致**するキーがあれば `Prototype pollution` の例外にする。代入を始める前に検査するので、途中まで書き込んでから止まることもない。元のコードと同じメッセージにして、呼び出し側の例外処理との互換を保った。
+- 6628〜6633 行: 途中のキーを順にたどる。値が object でない（未定義・null・数値・文字列・関数など）ときは、次のキーが数値の添字（`[0]` など）か末尾の `[]` なら配列 `[]`、それ以外ならオブジェクト `{}` を作って置き換える。これは元の生成コードの `if(typeof(w.a)!=='object'||w.a==null)w.a={};` と同じ役割で、それを JavaScript の通常の処理として書いたもの。キーは `w[key]` の添字としてしか使われない。
+- 6636 行: value が関数なら、今の値を渡して呼んだ戻り値を代入する。元のコードの `a(U.get(b))` が意図していた動作（「2-4」の注を参照）。
+- 6639〜6644 行: 末尾が `[]` なら、たどり着いた配列に `push` する（元の `.push(v)` と同じ）。配列でなければ `Invalid path` の例外（元のコードでも `push is not a function` の TypeError になっていた）。それ以外は最後のキーに代入する。
+- 6646 行: 代入した値を返す（元のコードは 2 回目以降のキャッシュ経由の呼び出しだけ v を返していたので、それにそろえた）。
 
-XSS を防げる理由: `jumpLink` は 208〜213 行目と 337〜342 行目（修正前 200〜205・329〜334 行目）の `href="..."` にそのまま出力される。修正後は、`search` 由来の部分に `"` `<` `>` `'` `&` `空白` などが生のまま残らない。そのため、検索語で href 属性を閉じることも、新しい属性やタグを作ることもできない。
+脆弱性が防げる理由: path は `parsepath()` で文字列のキーまたは数値に分解され、`w[key]` のプロパティ名としてしか使われない。`new Function`・`eval` のような、文字列をコードとして解釈する処理がなくなったので、path に何を入れても実行されない。また、プロトタイプ汚染の検査を「ソース文字列への部分一致」から「実際にアクセスするキーへの完全一致」に変えたので、検査した値と実際に使う値が一致し、書き方を変えた回避ができない。
 
-##### 変更 3: 検索ボックスの `value` を HTML エスケープ（修正前 187 行目 → 修正後 193〜195 行目）
+##### 2-2. exports.get（修正前 6633〜6650 行 → 修正後 6649〜6671 行）
 
 修正前:
+```js
+exports.get = function(obj, path) {
 
-```jsp
-<input class="form-control" style="width:200px;"type="text" name="search" value="<%= search %>"/>
+	var cachekey = 'G=' + path;
+
+	if (F.temporary.other[cachekey])
+		return F.temporary.other[cachekey](obj);
+
+	var arr = parsepath(path);
+	var builder = [];
+
+	for (var i = 0, length = arr.length - 1; i < length; i++)
+		builder.push('if(!w' + (!arr[i] || arr[i][0] === '[' ? '' : '.') + arr[i] + ')return');
+
+	var v = arr[arr.length - 1];
+	var fn = (new Function('w', builder.join(';') + ';return w' + (v[0] === '[' ? '' : '.') + v));
+	F.temporary.other[cachekey] = fn;
+	return fn(obj);
+};
 ```
 
-修正後:
+修正後（【修正】コメントは一部省略）:
+```js
+exports.get = function(obj, path) {
 
-```jsp
-<%-- 修正: 元は value="<%= search %>" で検索語を生のまま属性値に出力しており、「"」で属性を閉じて
-     イベントハンドラや script 要素を挿入できた。Utils.addEntities（HTML エスケープ）を通してから出力する。 --%>
-<input class="form-control" style="width:200px;"type="text" name="search" value="<%= Utils.addEntities(search) %>"/>
+	var parsed = parsepath(path);                                    // 6653
+
+	if (parsed.push)                                                 // 6656
+		throw new Error('Invalid path');                             // 6657
+
+	var keys = parsed.keys;                                          // 6659
+	var w = obj;                                                     // 6660
+
+	for (var i = 0; i < keys.length; i++) {                          // 6662
+		if (!w || isdangerouskey(keys[i]))                           // 6665
+			return;                                                  // 6666
+		w = w[keys[i]];                                              // 6667
+	}
+
+	return w;                                                        // 6670
+};
 ```
 
-- 193〜194 行目: 修正の理由を書いた JSP コメント（HTML には出力されない）。
-- 195 行目: `<%= search %>` を `<%= Utils.addEntities(search) %>` に変えた。`search` は 45 行目で null を `""` に置き換えているので、`addEntities` に null が渡ることはない。
+各行の働き:
+- 6651〜6652 行: 【修正】コメント（set と同じくコード生成とキャッシュをやめたこと）。
+- 6653 行: path をキーの配列に分解する（不正な書き方は `Invalid path` の例外）。
+- 6656〜6657 行: 末尾の `[]` は「追加」の指定なので読み出しでは例外にする。元のコードでも `return w.a[]` という構文エラーで例外になっていた。
+- 6662〜6668 行: キーを順にたどる。途中の値が偽（undefined・null・0・'' など）なら undefined を返す。これは元の生成コードの `if(!w.a)return` と同じ動作。加えて、`__proto__`・`constructor`・`prototype` のキーは読まずに undefined を返す。
+- 6670 行: たどり着いた値を返す。
 
-XSS を防げる理由: `"` は `&quot;`、`<` は `&lt;`、`>` は `&gt;`、`'` は文字参照、`&` は `&amp;` になる。ブラウザはこれらを属性値の中の「文字」として扱うので、属性値は閉じられず、新しい属性やタグも作られない。
+脆弱性が防げる理由: set と同じく、path はプロパティ名・添字としてしか使われず、コードとして実行されない。U.get は U.set の中（元の生成コードの `U.get(b)`）からも呼ばれていたが、修正後の set は get を呼ばずに今の値を直接読むので、その経路もなくなった。また、`constructor.constructor` のような path で `Function` コンストラクタを取り出し、呼び出し側のコードでそれを使わせる、といった使い方もできなくなる。
 
-##### 変更していない出力箇所（確認済み）
+##### 2-3. isdangerouskey（修正後 6673〜6676 行、新規）
 
-- 214 行目（修正後 222 行目）: `Utils.addEntities(search)` でエスケープ済み。
-- 298〜299 行目・305 行目（修正後 306〜307・313 行目）: 氏名とメールアドレスは `escapeJavaScript` の後に `escapeXml` をかけてから onclick 内の JavaScript 文字列に入れている。
-- 307〜315 行目（修正後 315〜323 行目）: メール・姓・名・言語は `Utils.addEntities` でエスケープ済み。
-- 183〜185 行目の hidden 値（修正後 189〜191 行目）、191 行目のリンク（修正後 199 行目）、123 行目の `sortLink`（修正後 129 行目）: int・boolean・固定文字列とコンテキストパスだけで、`search` は入っていない。
+```js
+function isdangerouskey(key) {
+	return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+```
+
+- キーが `__proto__`・`constructor`・`prototype` のどれかと完全一致するかを返す。set と get の両方から使う。
+- 判定表をオブジェクト（`{ __proto__: 1, ... }` のような形）にしなかったのは、`table[key]` で調べると `toString` などの継承したプロパティにも真が返ってしまうため。`===` による比較だけにした。
+- `[0]` のような添字は数値のキーになるので、この比較には当たらない。
+
+##### 2-4. parsepath（修正前 6652〜6687 行 → 修正後 6678〜6747 行）
+
+修正前（要点）: `path.split('.')` で区切り、`'a'`、`'a.b'`、`"a['b-c']"` のような**累積したパスの文字列**（ソースコードの断片）の配列を返していた。記号を検査しないので、`;` や `(` などがそのまま set/get の生成コードに入っていた。
+
+修正後: 戻り値を `{ keys: [...], push: true/false }` に変えた（キーの配列と、末尾が `[]` かどうか）。parsepath は set と get だけが使う内部関数なので、戻り値の形を変えても他への影響はない。
+
+```js
+function parsepath(path) {
+
+	if (typeof(path) !== 'string' || !path)                          // 6685
+		throw new Error('Invalid path');                             // 6686
+
+	var keys = [];                                                   // 6688
+	var push = false;                                                // 6689
+	var length = path.length;                                        // 6690
+	var i = 0;                                                       // 6691
+	var beg, end, c;                                                 // 6692
+
+	while (true) {                                                   // 6694
+
+		// 名前の部分
+		beg = i;                                                     // 6697
+		while (i < length && (c = path[i]) !== '.' && c !== '[' && c !== ']')  // 6698
+			i++;
+
+		if (i > beg)                                                 // 6701
+			keys.push(path.substring(beg, i));                       // 6702
+		else if (beg !== 0 || path[i] !== '[')                       // 6703
+			throw new Error('Invalid path');
+
+		// 角括弧の部分（続けていくつでも書ける）
+		while (i < length && path[i] === '[') {                      // 6707
+			if (push)                                                // 6710
+				throw new Error('Invalid path');
+			c = path[i + 1];                                         // 6713
+			if (c === ']') {                                         // 6715
+				push = true;                                         // 6717
+				i += 2;
+			} else if (c === '\'' || c === '"') {                    // 6719
+				end = path.indexOf(c, i + 2);                        // 6721
+				if (end === -1 || path[end + 1] !== ']')             // 6722
+					throw new Error('Invalid path');
+				keys.push(path.substring(i + 2, end));               // 6724
+				i = end + 2;
+			} else {
+				end = path.indexOf(']', i + 1);                      // 6728
+				if (end === -1 || !(/^\d+$/).test(path.substring(i + 1, end)))  // 6729
+					throw new Error('Invalid path');
+				keys.push(+path.substring(i + 1, end));              // 6731
+				i = end + 1;
+			}
+		}
+
+		if (i === length)                                            // 6736
+			break;
+
+		if (push || path[i] !== '.')                                 // 6740
+			throw new Error('Invalid path');
+
+		i++;                                                         // 6743
+	}
+
+	return { keys: keys, push: push };                               // 6746
+}
+```
+
+各行の働き:
+- 6678〜6682 行: 【修正】コメント（作り直したこと、許す書き方、拒否する書き方）。
+- 6685〜6686 行: path が文字列でない、または空なら例外。元のコードは配列などを渡すと `'S+' + path` で文字列化したキーでキャッシュを引いており、別の path 用の関数が呼ばれることもあった。
+- 6697〜6704 行: 「名前」を読む。名前は `.` `[` `]` 以外の文字の並びで、そのまま 1 つの文字列キーになる。名前が空でよいのは path の先頭が `[` のとき（`[0]` など）だけで、`a..b`・`.a`・`a.` のような空の要素は例外にする。名前に `-` や空白、`;` `(` `)` `=` などの記号が含まれていても、プロパティ名の文字列になるだけでコードにはならない（元のコードが `-` を含む名前を `['a-b']` に書き換えていたのと同じ結果になる）。
+- 6707〜6734 行: 名前の後ろに続く `[...]` を読む（何個でも続けられる）。
+  - 6710 行: `[]` の後ろにさらに `[...]` が続く形は例外。
+  - 6715〜6718 行: `[]` は配列への追加の指定（`push = true`）。
+  - 6719〜6725 行: `['文字列']`・`["文字列"]` は、同じ引用符で閉じた直後が `]` のときだけ受け付け、中身をそのまま文字列のキーにする。中身にエスケープや式の評価はない。
+  - 6726〜6732 行: それ以外は `[数字]` だけを受け付け、数値のキー（配列の添字）にする。`/^\d+$/` に合わないもの（`[b]` のような変数名、`[1+1]` のような式、`[ 0 ]`、`[-1]` など）は例外。元のコードではここに書いたものが JavaScript の式としてそのまま評価されていた。
+- 6736〜6743 行: 要素の区切りとして `.` だけを許す。`[]` の後ろに続く場合、`a[0]b` や `a]` のように `.` 以外が来る場合は例外。
+- 6746 行: キーの配列と push の有無を返す。
+
+脆弱性が防げる理由: parsepath の出力が「コードの断片」から「キーの値」に変わったため、set・get は出力をコードとして組み立てる必要がなくなった。さらに書き方をホワイトリストで限定したので、元の total.js にない書き方（`[ ]` の中の式など）は受け付けない。
+
+注: 元の `a(U.get(b))` は、生成した関数の中で `U.get(b)`（`U.get(obj=path, path=undefined)`）と呼んでおり、obj を渡していなかったため、value に関数を渡すと `parsepath(undefined)` の TypeError になっていた。修正後は意図どおり「今の値」を関数に渡す。
 
 #### 3. 修正の結果
 
-##### 攻撃例の入力の扱い
+##### 判定の記録にある攻撃（入力例）の扱い
+- 入力: path = `a[0]=1;` の後に、角括弧記法で `process` の `mainModule` から `require` を取り出して `child_process` の `execSync` を呼ぶ文を続け、末尾を `//` で終える文字列。
+- 修正前: 生成ソース `…;w.a[0]=1;<攻撃者の文>//=v;return v` が `new Function` でコンパイル・実行され、任意コマンドが実行される。
+- 修正後: `parsepath()` が名前 `a`、添字 `[0]` まで読んだところで、次の文字が `.` ではなく `=` なので `Invalid path` の例外を投げる。`U.set` は obj に何も書き込まずに終わり、攻撃者の文はどこにも実行されない。`U.get` に同じ path を渡しても同じく `Invalid path` になる。
+- 攻撃者が引用符の中に文を入れた場合（例: `a['x;<攻撃者の文>']`）は、`x;<攻撃者の文>` という名前の文字列キーとして `obj.a` に代入されるだけで、実行はされない（ただし中身に `'` を含むと、閉じた直後が `]` にならないので例外になる）。
+- プロトタイプ汚染: `__proto__.polluted`、`a['__proto__'].x`、`constructor.prototype.x` などは、分解後のキーに `__proto__`・`constructor`・`prototype` が含まれるので、set は `Prototype pollution` の例外、get は undefined になる。`['__pro'+'to__']` のように式で組み立てる書き方は、そもそも `[ ]` の中に式を書けないので `Invalid path` になる。
 
-攻撃例: ログイン中の管理者に、`search` に「`"` で属性を閉じてイベントハンドラや `<script>` を足す文字列」を入れた `/tools/eperson-list?search=...` を開かせる。
-
-- 検索ボックス（修正後 195 行目）: 攻撃文字列の `"` `<` `>` は `&quot;` `&lt;` `&gt;` として出力される。ブラウザは入力欄に攻撃文字列を「ただの文字」として表示するだけで、属性もタグも増えず、スクリプトは実行されない。
-- ページ送りリンク（修正後 208〜213・337〜342 行目）: 攻撃文字列は `%22` `%3C` `%3E` `+` などに URL エンコードされて href の中に入る。href 属性は閉じられないので、スクリプトは実行されない。リンクを押すと、攻撃文字列はそのまま検索語としてサーバーに送られるだけである。
-- 検索語の表示（修正後 222 行目）: もとからエスケープ済みなので、変わらない。
-- 検索そのもの（サーブレット 93 行目）: サーブレットは変更していないので、攻撃文字列はただの検索語として DB 検索に使われる。結果はふつう 0 件になる。
-
-##### 正常な入力での動作への影響
-
+##### 正常な入力での動作
 変わらない点:
-- `smith` や `taro@example.com` のように、英数字と `@ . - _` だけの検索語では、画面の表示もリンク先も修正前と同じ（`@` は `%40` にエンコードされるが、サーバーでは `@` に戻るので結果は同じ）。
-- 日本語の検索語も、ブラウザが送るときに UTF-8 で % エンコードしていたので、リンク先で受け取る値は同じ（DSpace の推奨どおり、サーブレットコンテナの URI 文字コードを UTF-8 にしている場合）。
-- 検索結果の一覧、ページ送りの番号、ソート、「選択」「追加」ボタンの動きは変えていない。
+- `a.b.c`、`a[0]`、`a.b[0].c`、`a[]`（配列への追加）、`a.b-c`（`-` を含む名前）、`a['b']`・`a["b"]` の読み書き。
+- set で、途中のオブジェクトがない（または object でない）ときに自動で作る動作。get で、途中の値が偽なら undefined を返す動作。
+- get の `[0]` のような先頭が角括弧の path。
+- 書き方が不正な path で例外になること（元は `new Function` の SyntaxError、修正後は `Invalid path` の Error）。プロトタイプ汚染のときの例外メッセージ（`Prototype pollution`）。
 
-変わる点（改善）:
-- 検索ボックスの初期値: 修正前は `a&amp;b` のような検索語が `a&b` に化けて表示されていたが、修正後は入力したとおりに表示される。
-- ページ送りリンク: 修正前は `&` `#` `+` `%` や空白を含む検索語が URL の区切りとして解釈され、2 ページ目以降で検索語が壊れていた（例: `a&b` は `search=a` と `b=` に分かれる）。修正後は正しく引き継がれる。
+変わる点:
+- 途中に作るコンテナの種類: 元のコードは `REGISARR`（`/\[\d+\]|\[\]$/`）を累積パス全体に当てていたため、一度 `[0]` が出てくると、その後ろの途中要素もすべて配列にしていた（例: `U.set({}, 'a[0].b', 1)` で `a[0]` が配列になり、b は配列のプロパティになっていた）。修正後は「次のキーが添字か `[]` なら配列、名前ならオブジェクト」にしたので、`{ a: [ { b: 1 } ] }` になる。
+- value に関数を渡す使い方が動くようになった（元は TypeError）。
+- set の戻り値: 常に代入した値を返す（元は 1 回目は undefined、2 回目以降は値）。
+- `myconstructor`・`prototypes` のように、危険な語を**部分として含むだけ**のキーは、元は拒否されていたが、修正後は通常のキーとして扱う。逆に、get で `constructor` などを読むと、元は値（Object コンストラクタなど）が返っていたが、修正後は undefined になる。
+- 元は構文エラーで例外になっていたが、修正後は受け付ける path: 空白や記号を含む名前（プロパティ名として扱う）、`a.0`（文字列キー '0'）、`a['x.y']`（`.` を含む文字列キー）、set の先頭が `[0]` の path、`a[0][1]` で途中の `a[0]` がないとき（元は TypeError、修正後は配列を作る）。
+- 元は JavaScript の式として評価されていたが、修正後は拒否する path: `a[b]`、`a[1+1]`、`a[ 0 ]`、`a[-1]` など、`[ ]` の中が数字・引用符付き文字列・空のどれでもないもの。`[010]` は元は（strict でない関数の中の）8 進数で 8 だったが、修正後は 10 になる。
+- get で obj 自体が null・undefined のとき、元は TypeError、修正後は undefined。
+- utils.js は先頭が `'use strict'` なので、修正後の代入は strict モードで行われる。凍結されたオブジェクトや、obj に文字列などのプリミティブを渡した場合の代入は、元（strict でない生成関数）は黙って無視されていたが、修正後は TypeError になる。
+- path が文字列でないとき（配列など）は `Invalid path` の例外になる。
+- `F.temporary.other` に `'S+…'`・`'G=…'` のキャッシュが作られなくなる。速さは、1 回目は `new Function` のコンパイルがなくなるので速くなる。2 回目以降は、元のキャッシュ済み関数の呼び出しの代わりに path の分解を毎回行うが、分解は path の長さに比例する軽い処理である。
 
 #### 4. 注意点
 
-- 修正したのは、検索パラメータ `search` による反射型 XSS（2 種類の sink）だけである。
-- 修正していないもの（XSS 以外）:
-  - `first` / `offset` に負の数（例: `offset=-5`）を与えると、`epeople.get(負の値)` で例外になり 500 エラーが返る（入力値の範囲チェックがない）。セキュリティ上の影響は小さいので、今回は直していない。直すなら、サーブレットで `first` と `offset` が 0 未満のときは 0 にする。
-  - `/tools/*` には registered-only フィルタしかなく、このサーブレットは管理者かどうかを確認していない。ログインしたユーザーなら誰でも e-person 一覧（メールアドレスなど）を見られる。これは権限設計の問題で、XSS とは別なので扱っていない。
-- 残る制約:
-  - `jumpLink` 全体（コンテキストパスを含む）は HTML エスケープしていない。コンテキストパスはサーバーの配置で決まる値なので、今回は信頼できる値として扱った。より堅くするなら、href に出すときに `Utils.addEntities(jumpLink)` もかける。
-  - `&` は HTML 上では `&amp;` と書くのが厳密だが、元のコードどおり生の `&` のままにしている（ブラウザは正しく解釈し、XSS には関係しない）。
-  - Content-Security-Policy などの多層防御は入れていない。
+- **XSS の指摘**: この番号の判定の記録に XSS（CWE-79）の指摘はなく、XSS に関する修正は行っていない。
+- **アプリケーション側の責任として残るもの**: 修正後も、U.set は「path で指定した任意のプロパティに値を書き込む」汎用関数である。アプリがリクエストのキー名をそのまま path に渡すと、対象オブジェクトの `__proto__` など以外のプロパティ（例えば権限を表すフィールド）は書き換えられる（いわゆるマスアサインメント）。これはコード実行やプロトタイプ汚染ではなく、アプリ側で受け付けるキーを限定すべき問題なので、ライブラリ側では直していない。同様に、obj として `Object.prototype` のような共有オブジェクトを渡された場合は保護できない。
+- **例外の扱い**: 不正な path では set・get が例外を投げる（元も SyntaxError を投げていた）。信頼できない入力を渡すアプリは、例外を捕まえる必要がある。get で危険なキーを指定した場合は例外ではなく undefined を返すようにした（読み出しで例外にすると、アプリによっては処理全体が止まるため）。
+- **定数 REGISARR・REGREPLACEARR（utils.js 89〜90 行）**: 修正後は使われなくなったが、パッチを小さく保つために残した（残っていても動作に影響はない）。
+- **utils.js の他の new Function**: utils.js には他にも `new Function` を使う箇所（3307 行の日付書式、4124 行）がある。判定の記録の対象（U.set・U.get）ではないため、この修正の対象外とし、確認も修正もしていない。
+- **大きな添字**: `a[99999999]` のような大きな添字で疎な配列ができる点や、非常に長い path・深い入れ子での処理量は、元のコードと同じく path の長さに比例する。添字の上限や深さの上限は設けていない。
 
-### 修正したコード: eperson-list.jsp
+### 修正したコード: utils.js.patch
 
-```jsp
-<%--
+```diff
+--- a/utils.js
++++ b/utils.js
+@@ -6603,88 +6603,148 @@
+ 	return value === '?' ? CONF.default_theme : value;
+ };
 
-    The contents of this file are subject to the license and copyright
-    detailed in the LICENSE and NOTICE files at the root of the source
-    tree and available online at
+ exports.set = function(obj, path, value) {
+-	var cachekey = 'S+' + path;
+-
+-	if (F.temporary.other[cachekey])
+-		return F.temporary.other[cachekey](obj, value);
+-
+-	var arr = parsepath(path);
+-	var builder = [];
+-
+-	for (var i = 0; i < arr.length - 1; i++) {
+-		var type = arr[i + 1] ? (REGISARR.test(arr[i + 1]) ? '[]' : '{}') : '{}';
+-		var p = 'w' + (arr[i][0] === '[' ? '' : '.') + arr[i];
+-		builder.push('if(typeof(' + p + ')!==\'object\'||' + p + '==null)' + p + '=' + type + ';');
+-	}
+-
+-	var v = arr[arr.length - 1];
+-	var ispush = v.lastIndexOf('[]') !== -1;
+-	var a = builder.join(';') + ';var v=typeof(a)===\'function\'?a(U.get(b)):a;w' + (v[0] === '[' ? '' : '.') + (ispush ? v.replace(REGREPLACEARR, '.push(v)') : (v + '=v')) + ';return v';
+-
+-	if ((/__proto__|constructor|prototype/).test(a))
+-		throw new Error('Prototype pollution');
+-
+-	var fn = new Function('w', 'a', 'b', a);
+-	F.temporary.other[cachekey] = fn;
+-	fn(obj, value, path);
++
++	// 【修正】path を new Function のソースに連結してコンパイル・実行するのをやめた（コードインジェクション CWE-94 の原因）。
++	// 【修正】path は parsepath() でキー（プロパティ名・添字）の配列に分解し、obj[key] を順にたどって代入する。
++	// 【修正】path はプロパティ名としてしか使わないので、どんな文字列を渡してもコードとして実行されることはない。
++	// 【修正】生成した関数のキャッシュ（F.temporary.other['S+' + path]）は不要になったので使わない。
++	var parsed = parsepath(path);
++	var keys = parsed.keys;
++	var push = parsed.push;
++	var last = push ? keys.length : keys.length - 1;
++	var w = obj;
++	var key, i;
++
++	// 【修正】文字列全体への部分一致のブラックリスト（/__proto__|constructor|prototype/）をやめ、
++	// 【修正】分解後の各キーを完全一致で検査する。'__pro' + 'to__' のように組み立てた文字列や ['__proto__'] の書き方も、
++	// 【修正】分解後は同じキーになるので回避できない。検査は代入を始める前に、すべてのキーに対して行う。
++	for (i = 0; i < keys.length; i++) {
++		if (isdangerouskey(keys[i]))
++			throw new Error('Prototype pollution');
++	}
++
++	// 【修正】途中のキーの値が object でなければ、次が数値の添字か末尾の [] なら配列、それ以外ならオブジェクトを作る（元の生成コードの if 文と同じ役割）。
++	for (i = 0; i < last; i++) {
++		key = keys[i];
++		if (typeof(w[key]) !== 'object' || w[key] == null)
++			w[key] = (i + 1 < keys.length ? typeof(keys[i + 1]) === 'number' : push) ? [] : {};
++		w = w[key];
++	}
++
++	// 【修正】value が関数のときは、今の値を渡して呼んだ結果を代入する（元の a(U.get(b)) は U.get に obj を渡しておらず、正しく動いていなかった）。
++	var v = typeof(value) === 'function' ? value(push ? undefined : w[keys[last]]) : value;
++
++	// 【修正】末尾が [] なら配列への追加（元の .push(v)）、それ以外は最後のキーへの代入。
++	if (push) {
++		if (!(w instanceof Array))
++			throw new Error('Invalid path');
++		w.push(v);
++	} else
++		w[keys[last]] = v;
++
++	return v;
+ };
 
-    http://www.dspace.org/license/
+ exports.get = function(obj, path) {
 
---%>
+-	var cachekey = 'G=' + path;
+-
+-	if (F.temporary.other[cachekey])
+-		return F.temporary.other[cachekey](obj);
+-
+-	var arr = parsepath(path);
+-	var builder = [];
+-
+-	for (var i = 0, length = arr.length - 1; i < length; i++)
+-		builder.push('if(!w' + (!arr[i] || arr[i][0] === '[' ? '' : '.') + arr[i] + ')return');
+-
+-	var v = arr[arr.length - 1];
+-	var fn = (new Function('w', builder.join(';') + ';return w' + (v[0] === '[' ? '' : '.') + v));
+-	F.temporary.other[cachekey] = fn;
+-	return fn(obj);
++	// 【修正】set と同じく、new Function によるコードの生成・実行をやめ、parsepath() で分解したキーの配列で順にたどる。
++	// 【修正】生成した関数のキャッシュ（F.temporary.other['G=' + path]）も使わない。
++	var parsed = parsepath(path);
++
++	// 【修正】末尾の [] は「配列への追加」の指定なので読み出しには使えない（元のコードでも構文エラーの例外になっていた）。
++	if (parsed.push)
++		throw new Error('Invalid path');
++
++	var keys = parsed.keys;
++	var w = obj;
++
++	for (var i = 0; i < keys.length; i++) {
++		// 【修正】途中の値が偽なら undefined を返す（元の if(!w.…)return と同じ）。
++		// 【修正】__proto__・constructor・prototype は読まずに undefined を返す（Object.prototype や Function を取り出させない）。
++		if (!w || isdangerouskey(keys[i]))
++			return;
++		w = w[keys[i]];
++	}
++
++	return w;
+ };
 
-<%--
-  - Display list of E-people, with pagination
-  -
-  - Attributes:
-  -
-  -   epeople    - EPerson[] - all epeople to browse
-  -   sortby     - Integer - field to sort by (constant from EPerson.java) (when show all)
-  -   first      - Integer - index of first eperson to display (when show all)
-  -   multiple   - if non-null, this is for selecting multiple epeople
-  -   search     - String - query string for search eperson
-  -   offset     - Integer - offset in a search result set
-  --%>
++// 【修正】プロトタイプ汚染につながるキーかどうか（部分一致ではなく完全一致で判定する）。
++function isdangerouskey(key) {
++	return key === '__proto__' || key === 'constructor' || key === 'prototype';
++}
++
++// 【修正】path を new Function のソースの断片ではなく、キーの配列に分解するように作り直した。戻り値は { keys: [...], push: true/false }。
++// 【修正】許す書き方（ホワイトリスト）: 名前（'.' '[' ']' を含まない文字列）、[数字]、['文字列']、["文字列"]、末尾の []（配列への追加）。
++// 【修正】名前は '.' で区切る。'[' で始まる path だけは先頭の名前を省略できる。
++// 【修正】それ以外（空の要素、閉じていない [、[ ] の中の式や変数名、] の後ろに続く文字など）は例外にする。
++// 【修正】キーはコードとして解釈されないので、名前に記号（; ( ) = など）が入っていても単なるプロパティ名になる。
+ function parsepath(path) {
 
-<%@ page contentType="text/html;charset=UTF-8" %>
+-	var arr = path.split('.');
+-	var builder = [];
+-	var all = [];
+-
+-	for (var i = 0; i < arr.length; i++) {
+-		var p = arr[i];
+-		var index = p.indexOf('[');
+-		if (index === -1) {
+-			if (p.indexOf('-') === -1) {
+-				all.push(p);
+-				builder.push(all.join('.'));
+-			} else {
+-				var a = all.splice(all.length - 1);
+-				all.push(a + '[\'' + p + '\']');
+-				builder.push(all.join('.'));
+-			}
+-		} else {
+-			if (p.indexOf('-') === -1) {
+-				all.push(p.substring(0, index));
+-				builder.push(all.join('.'));
+-				all.splice(all.length - 1);
+-				all.push(p);
+-				builder.push(all.join('.'));
+-			} else {
+-				all.push('[\'' + p.substring(0, index) + '\']');
+-				builder.push(all.join(''));
+-				all.push(p.substring(index));
+-				builder.push(all.join(''));
+-			}
+-		}
+-	}
+-
+-	return builder;
++	if (typeof(path) !== 'string' || !path)
++		throw new Error('Invalid path');
++
++	var keys = [];
++	var push = false;
++	var length = path.length;
++	var i = 0;
++	var beg, end, c;
++
++	while (true) {
++
++		// 名前の部分
++		beg = i;
++		while (i < length && (c = path[i]) !== '.' && c !== '[' && c !== ']')
++			i++;
++
++		if (i > beg)
++			keys.push(path.substring(beg, i));
++		else if (beg !== 0 || path[i] !== '[')
++			throw new Error('Invalid path');
++
++		// 角括弧の部分（続けていくつでも書ける）
++		while (i < length && path[i] === '[') {
++
++			// [] の後ろには何も続けられない
++			if (push)
++				throw new Error('Invalid path');
++
++			c = path[i + 1];
++
++			if (c === ']') {
++				// [] = 配列への追加
++				push = true;
++				i += 2;
++			} else if (c === '\'' || c === '"') {
++				// ['文字列'] / ["文字列"] = 文字列のキー（中身はそのままプロパティ名にする）
++				end = path.indexOf(c, i + 2);
++				if (end === -1 || path[end + 1] !== ']')
++					throw new Error('Invalid path');
++				keys.push(path.substring(i + 2, end));
++				i = end + 2;
++			} else {
++				// [数字] = 配列の添字（数字以外は式や変数名とみなして拒否する）
++				end = path.indexOf(']', i + 1);
++				if (end === -1 || !(/^\d+$/).test(path.substring(i + 1, end)))
++					throw new Error('Invalid path');
++				keys.push(+path.substring(i + 1, end));
++				i = end + 1;
++			}
++		}
++
++		if (i === length)
++			break;
++
++		// 要素の区切りは '.' だけ（[] の後ろに続く場合や、余分な ']' などは例外）
++		if (push || path[i] !== '.')
++			throw new Error('Invalid path');
++
++		i++;
++	}
++
++	return { keys: keys, push: push };
+ }
 
-<%@ taglib uri="http://java.sun.com/jsp/jstl/fmt"
-    prefix="fmt" %>
-
-<%@ taglib uri="http://www.dspace.org/dspace-tags.tld" prefix="dspace" %>
-
-<%@page import="org.apache.commons.lang.StringEscapeUtils"%>
-<%@ page import="org.dspace.eperson.EPerson" %>
-<%@ page import="org.dspace.core.Utils" %>
-<%@ page import="java.util.List" %>
-<%-- 修正: 検索語 search をリンク URL に入れる前に URL エンコードするため、URLEncoder を import する --%>
-<%@ page import="java.net.URLEncoder" %>
-
-<%
-	int PAGESIZE = 50;
-
-    List<EPerson> epeople =
-        (List<EPerson>) request.getAttribute("epeople");
-    int sortBy = ((Integer)request.getAttribute("sortby" )).intValue();
-    int first = ((Integer)request.getAttribute("first")).intValue();
-	boolean multiple = (request.getAttribute("multiple") != null);
-	String search = (String) request.getAttribute("search");
-	if (search == null) search = "";
-	int offset = ((Integer)request.getAttribute("offset")).intValue();
-
-	// Make sure we won't run over end of list
-	int last;
-	if (search != null && !search.equals(""))
-	{
-		last = offset + PAGESIZE;
-	}
-	else
-	{
-	  last = first + PAGESIZE;
-	}
-	if (last >= epeople.size()) last = epeople.size() - 1;
-
-	// Index of first eperson on last page
-	int jumpEnd = ((epeople.size() - 1) / PAGESIZE) * PAGESIZE;
-
-	// Now work out values for next/prev page buttons
-	int jumpFiveBack;
-	if (search != null && !search.equals(""))
-	{
-	    jumpFiveBack = offset - PAGESIZE * 5;
-	}
-	else
-	{
-		jumpFiveBack = first - PAGESIZE * 5;
-	}
-	if (jumpFiveBack < 0) jumpFiveBack = 0;
-
-	int jumpOneBack;
-	if (search != null && !search.equals(""))
-	{
-		jumpOneBack = offset - PAGESIZE;
-	}
-	else
-	{
-	   jumpOneBack = first - PAGESIZE;
-	}
-	if (jumpOneBack < 0) jumpOneBack = 0;
-
-	int jumpOneForward;
-	if (search != null && !search.equals(""))
-	{
-		jumpOneForward = offset + PAGESIZE;
-	}
-	else
-	{
-		jumpOneForward = first + PAGESIZE;
-	}
-	if (jumpOneForward > epeople.size()) jumpOneForward = jumpEnd;
-
-	int jumpFiveForward;
-	if (search != null && !search.trim().equals(""))
-	{
-		jumpFiveForward = offset + PAGESIZE * 5;
-	}
-	else
-	{
-		jumpFiveForward = first + PAGESIZE * 5;
-	}
-	if (jumpFiveForward > epeople.size()) jumpFiveForward = jumpEnd;
-
-	// What's the link?
-	String sortByParam = "lastname";
-	if (sortBy == EPerson.EMAIL) sortByParam = "email";
-	if (sortBy == EPerson.ID) sortByParam = "id";
-	if (sortBy == EPerson.LANGUAGE) sortByParam = "language";
-
-	String jumpLink;
-	if (search != null && !search.equals(""))
-	{
-		// 修正: 元は search を生のまま URL に連結しており、「"」や「<」を含む検索語で
-		// href 属性（200〜205 行目・329〜334 行目に相当する箇所）の外に抜け出せた。
-		// URLEncoder.encode で UTF-8 の URL エンコードをかけ、英数字・「.-*_」・「+」・「%xx」だけの
-		// 文字列にしてから連結する。これで「" < > ' &」などは %22 %3C %3E %27 %26 になり、属性を閉じられない。
-		jumpLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first="+first+"&search="+URLEncoder.encode(search, "UTF-8")+"&offset=";
-	}
-	else
-	{
-		jumpLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first=";
-	}
-	String sortLink = request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&first=" + first + "&sortby=";
-%>
-
-<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
-<html>
-    <head>
-        <%-- <title>Select E-people</title> --%>
-        <title><fmt:message key="jsp.tools.eperson-list.title"/></title>
-        <meta http-equiv="Content-Type" content="text/html; charset=UTF-8"/>
-        <link rel="stylesheet" href="<%= request.getContextPath() %>/styles.css" type="text/css"/>
-        <link rel="shortcut icon" href="<%= request.getContextPath() %>/favicon.ico" type="image/x-icon"/>
-        <link rel="stylesheet" href="<%= request.getContextPath() %>/static/css/jquery-ui-1.10.3.custom/redmond/jquery-ui-1.10.3.custom.css" type="text/css" />
-        <link rel="stylesheet" href="<%= request.getContextPath() %>/static/css/bootstrap/bootstrap.min.css" type="text/css" />
-        <link rel="stylesheet" href="<%= request.getContextPath() %>/static/css/bootstrap/bootstrap-theme.min.css" type="text/css" />
-        <link rel="stylesheet" href="<%= request.getContextPath() %>/static/css/bootstrap/dspace-theme.css" type="text/css" />
-        <script type='text/javascript' src="<%= request.getContextPath() %>/static/js/jquery/jquery-1.10.2.min.js"></script>
-        <script type='text/javascript' src='<%= request.getContextPath() %>/static/js/jquery/jquery-ui-1.10.3.custom.min.js'></script>
-        <script type='text/javascript' src='<%= request.getContextPath() %>/static/js/bootstrap/bootstrap.min.js'></script>
-        <script type='text/javascript' src='<%= request.getContextPath() %>/static/js/holder.js'></script>
-        <script type="text/javascript" src="<%= request.getContextPath() %>/utils.js"></script>
-
-<script type="text/javascript">
-<!-- Begin
-
-// Add the selected items to main e-people list by calling method of parent
-function addEPerson(id, email, name)
-{
-	self.opener.addEPerson(id, email, name);
-}
-
-// Clear selected items from main e-people list
-function clearEPeople()
-{
-	var list = self.opener.document.epersongroup.eperson_id;
-	while (list.options.length > 0)
-	{
-		list.options[0] = null;
-	}
-}
-
-// End -->
-</script>
-	</head>
-	<body class="pageContents">
-    <%-- <h3>E-people <%= first + 1 %>-<%= last + 1 %> of <%= epeople.length %></h3> --%>
-	<h3><fmt:message key="jsp.tools.eperson-list.heading">
-        <fmt:param><%= ((search != null && !search.equals(""))?offset:first) + 1 %></fmt:param>
-        <fmt:param><%= last + 1 %></fmt:param>
-        <fmt:param><%= epeople.size() %></fmt:param>
-    </fmt:message></h3>
-
-<%
-	if (multiple)
-	{ %>
-	<%-- <p class="submitFormHelp">Clicking on the 'Add' button next to an e-person will add that
-	e-person to the list on the main form. </p> --%>
-	<p class="submitFormHelp"><fmt:message key="jsp.tools.eperson-list.info1"/></p>
-<%  } %>
-<center>
-	<form method="get">
-	    <input type="hidden" name="first" value="<%= first %>" />
-	    <input type="hidden" name="sortby" value="<%= sortBy %>" />
-	    <input type="hidden" name="multiple" value="<%= multiple %>" />
-	    <label for="search"><fmt:message key="jsp.tools.eperson-list.search.query"/></label>
-	    <%-- 修正: 元は value="<%= search %>" で検索語を生のまま属性値に出力しており、「"」で属性を閉じて
-	         イベントハンドラや script 要素を挿入できた。Utils.addEntities（HTML エスケープ）を通してから出力する。 --%>
-	    <input class="form-control" style="width:200px;"type="text" name="search" value="<%= Utils.addEntities(search) %>"/>
-	    <input class="btn btn-success" type="submit" value="<fmt:message key="jsp.tools.eperson-list.search.submit" />" />
-	<%
-	    if (search != null && !search.equals("")){   %>
-	    <a class="btn btn-warning" href="<%= request.getContextPath() + "/tools/eperson-list?multiple=" + multiple + "&sortby=" + sortByParam + "&first="+first %>"><fmt:message key="jsp.tools.eperson-list.search.return-browse" /></a>
-		<%}%>
-
-	</form>
-</center>
-
-<%-- Controls for jumping around list--%>
-<div class="span12" style="text-align:center">
-	<ul class="pagination">
-			<li><a href="<%= jumpLink %>0"><fmt:message key="jsp.tools.eperson-list.jump.first"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpFiveBack %>"><fmt:message key="jsp.tools.eperson-list.jump.five-back"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpOneBack %>"><fmt:message key="jsp.tools.eperson-list.jump.one-back"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpOneForward %>"><fmt:message key="jsp.tools.eperson-list.jump.one-forward"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpFiveForward %>"><fmt:message key="jsp.tools.eperson-list.jump.five-forward"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpEnd %>"><fmt:message key="jsp.tools.eperson-list.jump.last"/></a></li>
-	</ul>
-</div>
-
-<div class="span12" style="text-align:left">
-	<%
-		if (search != null && !search.equals(""))
-		{ %>
-			<p><fmt:message key="jsp.tools.eperson-list.results">
-				<fmt:param><%= Utils.addEntities(search) %></fmt:param>
-			</fmt:message></p>
-	<%	} %>
-</div>
-
-<br/>
-
-	<form method="get" action=""> <%-- Will never actually be posted, it's just so buttons will appear --%>
-
-    <table class="table table-striped" align="center" summary="Epeople list">
-<% if (search != null && !search.equals(""))
-   {  %>
-       <tr>
-            <th>&nbsp;</th>
-            <th><fmt:message key="jsp.tools.eperson-list.th.id" /></th>
-            <th><fmt:message key="jsp.tools.eperson-list.th.email" /></th>
-            <th><fmt:message key="jsp.tools.eperson-list.th.lastname" /></th>
-            <th><fmt:message key="jsp.tools.eperson-list.th.lastname" /></th>
-        </tr>
-<% }
-   else
-   {  %>
-        <tr>
-            <th id="t1">&nbsp;</th>
-            <th id="t2"><%
-                if (sortBy == EPerson.ID)
-                {
-                    %><fmt:message key="jsp.tools.eperson-list.th.id"/><span class="glyphicon glyphicon-arrow-down"><%
-                }
-                else
-                {
-                    %><a href="<%= sortLink %>id"><fmt:message key="jsp.tools.eperson-list.th.id" /></a><%
-                }
-            %></th>
-            <th id="t3"><%
-                if (sortBy == EPerson.EMAIL)
-                {
-                    %><fmt:message key="jsp.tools.eperson-list.th.email"/><span class="glyphicon glyphicon-arrow-down"><%
-                }
-                else
-                {
-                    %><a href="<%= sortLink %>email"><fmt:message key="jsp.tools.eperson-list.th.email" /></a><%
-                }
-            %></th>
-            <%-- <th class="oddRowEvenCol"><%= sortBy == EPerson.LASTNAME ? "<strong>Last Name &uarr;</strong>" : "<a href=\"" + sortLink + "lastname\">Last Name</a>" %></th> --%>
-            <th id="t4"><%
-                if (sortBy == EPerson.LASTNAME)
-                {
-                    %><fmt:message key="jsp.tools.eperson-list.th.lastname"/><span class="glyphicon glyphicon-arrow-down"><%
-                }
-                else
-                {
-                    %><a href="<%= sortLink %>lastname"><fmt:message key="jsp.tools.eperson-list.th.lastname" /></a><%
-                }
-            %></th>
-
-            <th id="t5"><fmt:message key="jsp.tools.eperson-list.th.firstname"/></th>
-
-             <th id="t6"><%
-                if (sortBy == EPerson.LANGUAGE)
-                {
-                    %><fmt:message key="jsp.tools.eperson-list.th.language"/><span class="glyphicon glyphicon-arrow-down"></span><%
-                }
-                else
-                {
-                    %><a href="<%= sortLink %>language"><fmt:message key="jsp.tools.eperson-list.th.language" /></a><%
-                }
-            %></th>
-
-        </tr>
-<%  }
-    String row = "even";
-
-	// If this is a dialogue to select a *single* e-person, we want
-	// to clear any existing entry in the e-person list, and
-	// to close this window when a 'select' button is clicked
-	String clearList = (multiple ? "" : "clearEPeople();");
-	String closeWindow = (multiple ? "" : "window.close();");
-
-
-    for (int i = (search != null && !search.equals(""))?offset:first; i <= last; i++)
-    {
-        EPerson e = epeople.get(i);
-		// Make sure no quotes in full name will mess up our Javascript
-        String fullname = StringEscapeUtils.escapeXml(StringEscapeUtils.escapeJavaScript(e.getFullName()));
-        String email = StringEscapeUtils.escapeXml(StringEscapeUtils.escapeJavaScript(e.getEmail()));
-%>
-  <tr>
-			<td headers="t1">
-			    <input class="btn btn-success" type="button" value="<%
-			if (multiple) { %><fmt:message key="jsp.tools.general.add"/><% }
-			else {          %><fmt:message key="jsp.tools.general.select"/><% } %>" onclick="javascript:<%= clearList %>addEPerson('<%= e.getID() %>', '<%= email %>', '<%= fullname %>');<%= closeWindow %>"/></td>
-			<td headers="t2"><%= e.getID() %></td>
-			<td headers="t3"><%= (e.getEmail() == null ? "" : Utils.addEntities(e.getEmail())) %></td>
-            <td headers="t4">
-                <%= (e.getLastName() == null ? "" : Utils.addEntities(e.getLastName())) %>
-            </td>
-            <td headers="t5">
-                <%= (e.getFirstName() == null ? "" : Utils.addEntities(e.getFirstName())) %>
-            </td>
-            <td headers="t6">
-                <%= (e.getLanguage() == null ? "" : Utils.addEntities(e.getLanguage())) %>
-            </td>
-        </tr>
-<%
-        row = (row.equals("odd") ? "even" : "odd");
-    }
-%>
-    </table>
-
-<br/>
-
-<%-- Controls for jumping around list--%>
-<div class="span12" style="text-align:center">
-	<ul class="pagination">
-			<li><a href="<%= jumpLink %>0"><fmt:message key="jsp.tools.eperson-list.jump.first"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpFiveBack %>"><fmt:message key="jsp.tools.eperson-list.jump.five-back"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpOneBack %>"><fmt:message key="jsp.tools.eperson-list.jump.one-back"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpOneForward %>"><fmt:message key="jsp.tools.eperson-list.jump.one-forward"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpFiveForward %>"><fmt:message key="jsp.tools.eperson-list.jump.five-forward"/></a></li>
-			<li><a href="<%= jumpLink %><%= jumpEnd %>"><fmt:message key="jsp.tools.eperson-list.jump.last"/></a></li>
-	</ul>
-</div>
-
-	<%-- <p align="center"><input type="button" value="Close" onClick="window.close();"/></p> --%>
-	<p align="center">
-		<input type="button" class="btn btn-danger" value="<fmt:message key="jsp.tools.eperson-list.close.button"/>" onclick="window.close();"/>
-			</p>
-
-	</form>
-
-	</body>
-</html>
+ global.Async = global.async = exports.async;
+ global.sync = global.SYNCHRONIZE = exports.sync;
 ```
-
----
