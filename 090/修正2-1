@@ -1,0 +1,1142 @@
+## No.90 CVE-2020-11021 @actions/http-client 1.0.8（index.ts, auth.ts）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-11021.json
+- 判定（第2回）: 脆弱性あり（リダイレクト時の認証情報漏えい：Authorization ヘッダが別ホストへ送られる・CWE-200 情報漏えい／関連 CWE-522）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、リダイレクトのときに Authorization ヘッダが別ホストへ送られる認証情報の漏えい（CWE-200 / CWE-522）と、「付随して見つけた点」のうち、ホストの比較が hostname だけである点と、相対パスの Location の扱い。ignoreSslError=true のときにプロセス全体の証明書の検証が無効になる点（CWE-295）は直してよい。
+- 修正したファイル: index.ts
+- 使用トークン量（修正。コードと説明の合計）: 新規 81,352（入力 12 ／ キャッシュ作成 44,177 ／ 出力〔推定〕 37,163）、キャッシュ読込 219,453、総処理 300,805、リクエスト 6 回（出力の記録値 37,561）
+  - うちコード（取得・読解を含む）: 新規 39,752（入力 6 ／ キャッシュ作成 15,027 ／ 出力〔推定〕 24,719）、キャッシュ読込 62,890、総処理 102,642、リクエスト 3 回（出力の記録値 24,969）
+  - うち説明: 新規 41,599（入力 6 ／ キャッシュ作成 29,150 ／ 出力〔推定〕 12,443）、キャッシュ読込 156,563、総処理 198,162、リクエスト 3 回（出力の記録値 12,592）
+
+### 修正コードの説明
+
+#### No.90 CVE-2020-11021 @actions/http-client 1.0.8（index.ts, auth.ts）の修正コードの説明
+
+修正したファイル: `fix01_index.ts`（元: `index.ts`）。`auth.ts`・`interfaces.ts`・`proxy.ts` は変えていない（理由は「4. 注意点」）。
+以下の行番号は「元」= cde0b32 の `index.ts`、「修正後」= `fix01_index.ts` の行番号。
+
+#### 1. 修正の方針
+
+##### 1-1. 直す脆弱性と、漏れる経路
+判定の記録で「脆弱性あり」とした根拠は、リダイレクトを自動で追うときに、`Authorization` ヘッダ（Basic の ID/パスワード、Bearer トークン、PAT）が別のホストへ送られる認証情報の漏えい（CWE-200 / CWE-522）である。元のコードでは、リダイレクト先のリクエストに `Authorization` が入る経路が 3 つあった。
+
+| 経路 | 元のコード | 元の対策 |
+|---|---|---|
+| (a) 呼び出し側が渡した `headers` | 400 行 → 553 行 `_mergeHeaders(headers)` | 389-397 行で消していた（hostname が違うときだけ） |
+| (b) クライアント全体の `requestOptions.headers` | 553 行 `_mergeHeaders()` → 574-579 行でマージし直す | なし |
+| (c) 登録されたハンドラの `prepareRequest()` | 561-565 行で毎回呼ぶ（auth.ts の 3 つのハンドラは無条件に `Authorization` を付ける） | なし |
+
+##### 1-2. 防ぎ方
+- **リクエストを組み立てる 1 か所（`_prepareRequest`）で止める。** `_prepareRequest` に「認証情報を付けるか」を表す引数 `sendCredentials`（既定は `true`）を足した。`false` のときは、(a)(b) をマージした後のヘッダから認証情報のヘッダを取り除き、(c) のハンドラの `prepareRequest` を呼ばない。3 つの経路は、どれも最後は `_prepareRequest` が作る `info.options.headers` に集まる。だからここで止めれば、どの経路から来た値も漏れない。
+- **比べるのは origin（スキーム・ホスト名・ポート）。比べる相手は最初の URL。** 元のコードは hostname だけを比べていた。これでは、同じホストの別のポートで動く別のサービスや、`https` から `http` への切り替え（`allowRedirectDowngrade=true` のとき）でも認証情報を付けたままになる。比較用の関数 `getOrigin()` を足して origin で比べる。比べる相手は、利用者が認証情報を渡すつもりだった最初の URL（`parsedUrl`）にした。
+- **一度別の origin に移ったら、その `request()` の中ではずっと認証情報を付けない。** A → B → A のように元の origin へ戻るリダイレクトでも付けない。B が「A のどのパスに、どのメソッドで（307/308 なら本文もそのまま）」認証付きで送るかを決められてしまうのを防ぐためである。一度消した `Authorization` を付け直さないのは、ブラウザの fetch と同じ考え方である。
+- **origin は、実際の接続先を決めるのと同じ解析結果から作る。** `getOrigin()` は、`_prepareRequest` が接続先（`host` / `port`）を決めるのに使う `url.parse` の結果（`protocol` / `hostname` / `port`）をそのまま使う。省略されたポートも同じ規則（https なら 443、それ以外は 80）で補う。比較に使う値と実際に接続する先が食い違わないので、パーサの差を使ってすり抜けることはできない。
+- **取り除くヘッダは `authorization`・`proxy-authorization`・`cookie`。** 判定で指摘されたのは `Authorization` だけである。ただ、`Cookie` と `Proxy-Authorization` も、利用者が `requestOptions.headers` に入れれば毎回送られる認証情報で、同じ形で漏れる。そのため一緒に除く。このライブラリのプロキシは tunnel（CONNECT）を使う。リクエストのヘッダはトンネルの中を通って宛先のサーバーへ届き、プロキシの認証には使われない。だから `Proxy-Authorization` を除いても、プロキシの動作は変わらない。
+- **相対的な Location は、リダイレクトを返したリクエストの URL を基準に `url.resolve` で解決する。** 元のコードは `url.parse('/next')` をそのまま使っていた。そのため hostname が `null` になり、localhost 扱いの宛先へ送られていた。
+- **`ignoreSslError=true` のときに、共有の `https.globalAgent` を書き換えない。** 元のコードは `https.globalAgent.options` に `rejectUnauthorized:false` を書き込んでいた。これでは、同じプロセスにある別のコード（別の HttpClient や `https.request` を使う他のライブラリ）の HTTPS まで、証明書を検証しなくなる（CWE-295）。修正の対象として「直してよい」とされた点で、変更は `_getAgent` の中に収まり小さいので直した。共有のエージェントを使う場面では、そのリクエスト専用の `https.Agent` を作り、その Agent だけで検証を無効にする。
+
+##### 1-3. この方法を選んだ理由
+- `auth.ts` のハンドラが受け取るのは `http.RequestOptions` だけで、「最初に頼まれた宛先」を知らない。宛先を判断できるのは、リダイレクトを追う `HttpClient.request()` だけである。また、利用者が自作した `IRequestHandler` にも同じ守りを効かせたい。この 2 点から、ハンドラ側ではなく呼び出し側（`index.ts`）で止めることにした。
+- 新しい引数は既定値が `true` なので、最初のリクエストや同じ origin へのリダイレクトでは、元と同じ動作になる。変更は、別の origin へ移った後のリクエストに限られる。
+
+#### 2. 変更箇所ごとの説明
+
+##### 2-1. 認証情報を運ぶヘッダの一覧を追加（修正後 73-78 行。元 71 行の後に追加）
+修正前: なし
+
+修正後:
+```ts
+// 【修正】別の origin へリダイレクトしたときに取り除く、認証情報を運ぶヘッダ（小文字で比較する）
+const CredentialHeaders: string[] = [
+  'authorization',
+  'proxy-authorization',
+  'cookie'
+]
+```
+- 別の origin へのリクエストで取り除くヘッダの名前を、小文字で並べた定数。`_mergeHeaders` はキーを小文字にするので、小文字どうしで比べれば大文字小文字の違い（`Authorization` / `AUTHORIZATION` など）を問わず見つけられる。
+
+##### 2-2. origin を求める関数を追加（修正後 106-118 行。元 97 行の後に追加）
+修正前: なし（元 390 行は `parsedRedirectUrl.hostname !== parsedUrl.hostname` だけで比べていた）
+
+修正後:
+```ts
+function getOrigin(parsedUrl: url.Url): string {
+  const protocol: string = (parsedUrl.protocol || '').toLowerCase()
+  const hostname: string = (parsedUrl.hostname || '').toLowerCase()
+  const port: number = parsedUrl.port
+    ? parseInt(parsedUrl.port)
+    : protocol === 'https:'
+    ? 443
+    : 80
+  return protocol + '//' + hostname + ':' + port
+}
+```
+- 110 行: スキーム（`https:` など）を小文字にする。
+- 111 行: ホスト名を小文字にする（`url.parse` も小文字にするが、念のため）。
+- 112-116 行: ポート。明示されていれば数値にする。省略時は `_prepareRequest`（修正後 580-588 行）と同じ規則で、https なら 443、それ以外は 80 を補う。これで `https://a/` と `https://a:443/` は同じ origin、`https://a/` と `https://a:8443/` は別の origin になる。
+- 117 行: `スキーム//ホスト名:ポート` の文字列にして返す。文字列が一致すれば同じ origin とみなす。
+- 実際の接続先（`info.options.host` / `port`）を決めるのと同じ `url.Url` の値から作るので、比べた値と接続先が食い違うことはない。
+
+##### 2-3. 「別の origin へ移った」ことを覚える変数を追加（修正後 349-351 行。元 326 行の後に追加）
+修正前: なし
+
+修正後:
+```ts
+    let redirectedToOtherOrigin: boolean = false
+```
+- `request()` を 1 回呼ぶごとに `false` から始まる。一度別の origin へリダイレクトしたら `true` になり、元へは戻さない。再試行のループ（外側の `while (numTries < maxTries)`）より前で宣言しているので、再試行のときも引き継がれる。
+
+##### 2-4. 別の origin に移った後の 401 を認証ハンドラに渡さない（修正後 379-382 行。元 354 行）
+修正前:
+```ts
+        if (authenticationHandler) {
+          return authenticationHandler.handleAuthentication(this, info, data)
+```
+修正後:
+```ts
+        if (authenticationHandler && !redirectedToOtherOrigin) {
+          return authenticationHandler.handleAuthentication(this, info, data)
+```
+- 再試行（`allowRetries`）のとき、外側のループは最後のリダイレクト先の `info` へリクエストし直す。その応答が 401 だと、元のコードは `handleAuthentication(this, info, data)` に別の origin の `info` を渡していた。401 に応じて認証情報を付けて送り直すハンドラ（利用者が自作したものなど）があると、別の origin へ認証情報を送ってしまう。
+- 修正後は、別の origin へ移っていればハンドラに渡さず、401 の応答をそのまま呼び出し側へ返す（else 側、修正後 386 行）。最初の宛先で返った 401 の扱いは元と同じである。
+
+##### 2-5. 相対的な Location を絶対 URL に解決する（修正後 401-406 行。元 374 行）
+修正前:
+```ts
+        let parsedRedirectUrl = url.parse(redirectUrl)
+```
+修正後:
+```ts
+        let parsedRedirectUrl = url.parse(
+          url.resolve(info.parsedUrl.href, redirectUrl)
+        )
+```
+- `info.parsedUrl.href` は、いまリダイレクトを返したリクエストの URL（初回は最初の URL、2 回目以降は直前のリダイレクト先）である。Location はこの URL を基準に解決する。
+- `url.resolve` で、`/next` は `https://api.example/next` のように、元のスキームとホストを補った絶対 URL になる。`//attacker.example/x`（スキームを省いた形）は `https://attacker.example/x` になる。どちらも、その後の origin の比較とダウングレードの検査を正しく通る。
+- 絶対 URL の Location は、`url.resolve` を通しても、そのまま同じ URL になる。
+
+##### 2-6. origin で比べ、別の origin なら認証情報なしで組み立てる（修正後 421-437 行。元 389-400 行）
+修正前:
+```ts
+        // strip authorization header if redirected to a different hostname
+        if (parsedRedirectUrl.hostname !== parsedUrl.hostname) {
+          for (let header in headers) {
+            // header names are case insensitive
+            if (header.toLowerCase() === 'authorization') {
+              delete headers[header]
+            }
+          }
+        }
+
+        // let's make the request with the new redirectUrl
+        info = this._prepareRequest(verb, parsedRedirectUrl, headers)
+```
+修正後:
+```ts
+        if (getOrigin(parsedRedirectUrl) !== getOrigin(parsedUrl)) {
+          redirectedToOtherOrigin = true
+        }
+
+        // let's make the request with the new redirectUrl
+        info = this._prepareRequest(
+          verb,
+          parsedRedirectUrl,
+          headers,
+          !redirectedToOtherOrigin
+        )
+```
+- 426-428 行: リダイレクト先の origin と最初の URL（`parsedUrl`）の origin を比べる。違えば `redirectedToOtherOrigin` を `true` にする。`true` から `false` へ戻す処理はないので、一度移れば以後ずっと `true` のままである。
+- 432-437 行: 4 番目の引数 `sendCredentials` に `!redirectedToOtherOrigin` を渡す。別の origin へ移っていれば `false` になり、`_prepareRequest` は (a)(b)(c) のどの経路の認証情報も付けない（2-8, 2-9）。
+- 元の 391-396 行（呼び出し側の `headers` から直接 `delete` する処理）は削った。この処理は (a) しか消せなかった。そのうえ、呼び出し側が渡したオブジェクトを書き換えるので、同じオブジェクトを次のリクエストで使い回すと、正しい宛先へも `Authorization` が付かなくなる副作用があった。修正後は、`_prepareRequest` の中で、`_mergeHeaders` が新しく作ったオブジェクトから消す。
+
+##### 2-7. `_prepareRequest` に引数を追加（修正後 570-576 行。元 533-537 行）
+修正前:
+```ts
+  private _prepareRequest(
+    method: string,
+    requestUrl: url.Url,
+    headers: ifm.IHeaders
+  ): ifm.IRequestInfo {
+```
+修正後:
+```ts
+  private _prepareRequest(
+    method: string,
+    requestUrl: url.Url,
+    headers: ifm.IHeaders,
+    // 【修正】false のときは認証情報を付けない（別の origin へのリダイレクトで使う）
+    sendCredentials: boolean = true
+  ): ifm.IRequestInfo {
+```
+- 既定値は `true` なので、最初のリクエスト（修正後 347 行）など、引数を渡さない呼び出しは元と同じ動作になる。`_prepareRequest` は private なので、外部の呼び出し方は変わらない。
+
+##### 2-8. マージ後のヘッダから認証情報のヘッダを取り除く（修正後 593-602 行。元 553 行の後に追加）
+修正前:
+```ts
+    info.options.headers = this._mergeHeaders(headers)
+    if (this.userAgent != null) {
+```
+修正後:
+```ts
+    info.options.headers = this._mergeHeaders(headers)
+    if (!sendCredentials) {
+      for (const header of Object.keys(info.options.headers)) {
+        if (CredentialHeaders.indexOf(header.toLowerCase()) != -1) {
+          delete info.options.headers[header]
+        }
+      }
+    }
+    if (this.userAgent != null) {
+```
+- 596 行: 認証情報を送らないとき（別の origin へのリダイレクト）だけ処理する。
+- 597 行: マージ後のヘッダ（(a) 呼び出し側の `headers` と (b) `requestOptions.headers` を合わせたもの）のキーを 1 つずつ見る。`Object.keys` で先に一覧を取ってから回るので、途中で `delete` しても回り方は崩れない。
+- 598-599 行: キーを小文字にして `CredentialHeaders` と比べ、当たれば消す。`Authorization`・`authorization`・`AUTHORIZATION` のどれで設定されていても消える。
+- 消す対象は `_mergeHeaders` が新しく作ったオブジェクトなので、呼び出し側の `headers` と `requestOptions.headers` は変わらない。そのため、次に同じクライアントで正しい宛先へ送るリクエストには、今までどおり認証情報が付く。
+- これで、元のコードで消えていなかった (b) `requestOptions.headers` 由来の `Authorization` も、別の origin へは送られなくなる。
+
+##### 2-9. 別の origin へはハンドラを呼ばない（修正後 609-616 行。元 560-565 行）
+修正前:
+```ts
+    // gives handlers an opportunity to participate
+    if (this.handlers) {
+      this.handlers.forEach(handler => {
+        handler.prepareRequest(info.options)
+      })
+    }
+```
+修正後:
+```ts
+    // gives handlers an opportunity to participate
+    // 【修正】認証情報を送らないときは、ハンドラの prepareRequest を呼ばない
+    if (this.handlers && sendCredentials) {
+      this.handlers.forEach(handler => {
+        handler.prepareRequest(info.options)
+      })
+    }
+```
+- 612 行: `sendCredentials` が `false` のときは、`BasicCredentialHandler`・`BearerCredentialHandler`・`PersonalAccessTokenCredentialHandler`（auth.ts 12-16, 41-43, 69-72 行）の `prepareRequest` を呼ばない。これらは宛先を確かめずに `options.headers['Authorization']` を書き込むので、呼ばなければ (c) の経路の `Authorization` は付かない。
+- 2-8 で取り除いた後にハンドラが付け直すこともない（呼ばないため）。利用者が自作したハンドラが `Authorization` 以外の名前で認証情報を付ける場合（例: `X-Api-Key`）も、別の origin へは付かない。
+
+##### 2-10. `ignoreSslError` で共有の globalAgent を書き換えない（修正後 710-738 行。元 659-671 行）
+修正前:
+```ts
+    // if not using private agent and tunnel agent isn't setup then use global agent
+    if (!agent) {
+      agent = usingSsl ? https.globalAgent : http.globalAgent
+    }
+
+    if (usingSsl && this._ignoreSslError) {
+      ...
+      agent.options = Object.assign(agent.options || {}, {
+        rejectUnauthorized: false
+      })
+    }
+```
+修正後:
+```ts
+    if (!agent) {
+      if (usingSsl && this._ignoreSslError) {
+        agent = new https.Agent({
+          maxSockets: maxSockets,
+          rejectUnauthorized: false
+        })
+      } else {
+        agent = usingSsl ? https.globalAgent : http.globalAgent
+      }
+    }
+
+    if (
+      usingSsl &&
+      this._ignoreSslError &&
+      agent !== https.globalAgent &&
+      agent !== http.globalAgent
+    ) {
+      ...
+      agent.options = Object.assign(agent.options || {}, {
+        rejectUnauthorized: false
+      })
+    }
+```
+- 714-718 行: HTTPS で `ignoreSslError` が `true`、かつ専用のエージェント（keepAlive 用の `this._agent` や、プロキシ用の tunnel エージェント）がないとき。プロセス全体で共有する `https.globalAgent` ではなく、このリクエストのためだけの `https.Agent` を、`rejectUnauthorized:false` 付きで新しく作る。証明書を検証しないのは、この Agent を使うリクエストだけになる。
+- 719-721 行: それ以外は元と同じく globalAgent を使う。
+- 726-731 行: `agent.options` に `rejectUnauthorized:false` を書き込むのは、共有の globalAgent 以外のときだけにした。今の流れでは、ここで globalAgent が来ることはない。それでも、将来の変更で共有のエージェントに書き込んでしまわないよう、条件として明示した。keepAlive 用・tunnel 用のエージェントは、このクライアントだけが持つものなので、元のとおり書き込む（tunnel はリクエストのオプションではなく Agent の options を TLS 接続に使うため、書き込みが必要）。
+- これで、`ignoreSslError=true` のクライアントを 1 つ作っても、同じプロセスにある他の HttpClient や `https.get()` などの証明書検証は無効にならない。
+
+#### 3. 修正の結果
+
+##### 3-1. 判定の記録にある攻撃
+入力例: `new HttpClient('ua', [new BearerCredentialHandler(GITHUB_TOKEN)])` で `https://api.example/...`（API サーバー A）に GET する。A（または A 上のオープンリダイレクトなど）が `302 Location: https://attacker.example/` を返す。
+
+| | 元のコード | 修正後 |
+|---|---|---|
+| origin の比較 | hostname が違うので、呼び出し側の `headers` からだけ `Authorization` を消す | `https://attacker.example:443` と `https://api.example:443` は違うので `redirectedToOtherOrigin = true` |
+| ハンドラ | `prepareRequest` が呼ばれ、`Authorization: Bearer <トークン>` が付く | `sendCredentials=false` なので呼ばれない |
+| `requestOptions.headers` の Authorization | `_mergeHeaders` で付く | マージ後に取り除かれる |
+| attacker.example に届くもの | `Authorization: Bearer <トークン>` | 認証情報のないリクエスト（`user-agent` などの普通のヘッダだけ） |
+
+ほかの形の攻撃も防げる。
+- `Location: https://api.example:8443/`（同じホストの別ポート）: 元は hostname が同じなので、(a) の分も消えなかった。修正後は origin が違うので、認証情報を付けない。
+- `Location: //attacker.example/x`: 元は hostname が `null` になり、https からなら「ダウングレード」のエラーで止まり、http からなら localhost へ送られていた。修正後は `https://attacker.example/x` に解決され、別の origin として認証情報を付けずに送る。
+- A → attacker → A の順のリダイレクト: 2 回目に A へ戻っても認証情報を付けない。そのため、攻撃者は A の好きなパスへ認証付きのリクエストを送らせることができない。
+- 別の origin へ移った後、再試行で 401 が返った場合: 認証ハンドラに渡さず、401 をそのまま返す。
+
+##### 3-2. 正常な入力での動作への影響
+変わらない点:
+- リダイレクトしないリクエストは、元と同じヘッダ・同じハンドラの処理で送られる（`sendCredentials` の既定値が `true`）。
+- 同じ origin（スキーム・ホスト名・ポートがすべて同じ）へのリダイレクトでは、今までどおり認証情報が付く。
+- 絶対 URL の Location、`maxRedirects`・`allowRedirects`・`allowRedirectDowngrade` の扱い、最初の宛先で返った 401 の扱いは同じ。
+- `ignoreSslError=true` のクライアントは、今までどおり自分のリクエストでは証明書を検証しない。
+
+変わる点:
+- 同じホストでもスキームやポートが違うリダイレクト（例: `http://a/` → `https://a/`）では、認証情報を付けなくなる。認証が要る場合は、最初から最終的な URL（https）へリクエストする必要がある。
+- サブドメインが違うだけでも（例: `api.example` → `uploads.api.example`）別の origin として扱い、認証情報を付けない。
+- 相対的な Location（`/next` など）は、元の URL のホストへ正しく送られるようになった。元は https から送ると「ダウングレード」のエラーになり、http から送ると localhost へ送られていた。同じ origin なので認証情報も付く。
+- 呼び出し側が渡した `headers` オブジェクトを、リダイレクトのときに書き換えなくなった（元は `Authorization` を `delete` していた）。
+- `ignoreSslError=true` かつ keepAlive なし・プロキシなしの HTTPS では、リクエストごとに専用の `https.Agent` を作る。そのため、globalAgent と違って接続を使い回さない（もともと keepAlive なしの設定なので、使い回さないのが本来の指定どおりである）。プロセス内の他の HTTPS 通信は、元のコードと違って証明書の検証を続ける。
+
+#### 4. 注意点
+
+- **XSS の指摘**: この項目に XSS（CWE-79）の指摘はない。
+- **auth.ts を変えなかった理由**: ハンドラの `prepareRequest(options)` が受け取るのは `http.RequestOptions` だけで、最初の宛先を知らない。そのため、ハンドラの中では「付けてよい宛先か」を判断できない。リダイレクトを追う `HttpClient` 側でハンドラを呼ぶかどうかを決めるのが確実で、利用者が自作したハンドラにも効く。auth.ts の 3 つのハンドラは、変えなくても別の origin へは呼ばれなくなる。
+- **ハンドラは丸ごと呼ばない**: 別の origin へのリクエストでは、ハンドラの `prepareRequest` をすべて呼ばない。認証以外のヘッダを付けるハンドラを自作していると、そのヘッダも別の origin へは付かなくなる。`IRequestHandler` は認証用のインターフェース（`canHandleAuthentication` / `handleAuthentication` を持つ）なので、安全側に倒した。
+- **取り除くヘッダは 3 種類だけ**: 取り除くのは `authorization`・`proxy-authorization`・`cookie` である。利用者が `requestOptions.headers` や `headers` に独自の名前（例: `X-Api-Key`）で秘密の値を入れた場合、その値は別の origin にも送られる。どのヘッダが秘密かをライブラリは知ることができない。気になる場合は、ハンドラで付けるか、`allowRedirects=false` にするのが安全である。
+- **origin を覚えるのは 1 回の `request()` の中だけ**: `redirectedToOtherOrigin` は `request()` を呼ぶたびに `false` から始まる。次の `request()` で攻撃者のホストを直接指定した場合などは、この修正の対象外である（呼び出し側が宛先を決めているため）。
+- **ダウングレードの検査**: 元のとおり、最初の URL が https のときだけ http へのリダイレクトを止める（`http → https → http` は止めない）。この点は判定で指摘されておらず、直していない。ただし、スキームが変われば origin も変わるので、どの場合でも認証情報は付かない。
+- **http / https 以外のスキームの Location**（例: `ftp://...`）: origin が違うので認証情報は付かない。ただし、リクエスト自体は元のとおり http モジュールで送られる（`_prepareRequest` の元の動作）。判定の対象外なので変えていない。
+- **古い URL API のまま**: `url.parse` / `url.resolve` は Node の古い API で、WHATWG の `URL` と解析結果が違う場合がある。この修正では、比較と実際の接続先の両方に同じ `url.parse` の結果を使っているので、比較をすり抜けて別のホストへ認証情報を送ることはない。`URL` への置き換えは、変更が大きいため行っていない。
+- **`ignoreSslError` 自体の危険**: 修正後も、`ignoreSslError=true` のクライアントの通信では、証明書を検証しない（利用者が選ぶオプションの意味そのもの）。直したのは、その影響がプロセス全体に広がる点だけである。keepAlive なしのときに作る専用の Agent は、`dispose()` では破棄しない。ただし、keepAlive なしなので接続は応答ごとに閉じられ、残らない。
+- **その他、元のままの点**: 303 で GET に変えないこと、ストリームの本文をリダイレクト先へ送り直すこと、keepAlive の Agent を http と https で共有してしまうことなどは、判定の対象外なので変えていない。
+- 手順に従い、MARK END の前には、元のコードも修正コードも実行していない。動作の確認は MARK END の後に行う。
+
+### 修正したコード: index.ts
+
+```typescript
+import url = require('url')
+import http = require('http')
+import https = require('https')
+import ifm = require('./interfaces')
+import pm = require('./proxy')
+
+let tunnel: any
+
+export enum HttpCodes {
+  OK = 200,
+  MultipleChoices = 300,
+  MovedPermanently = 301,
+  ResourceMoved = 302,
+  SeeOther = 303,
+  NotModified = 304,
+  UseProxy = 305,
+  SwitchProxy = 306,
+  TemporaryRedirect = 307,
+  PermanentRedirect = 308,
+  BadRequest = 400,
+  Unauthorized = 401,
+  PaymentRequired = 402,
+  Forbidden = 403,
+  NotFound = 404,
+  MethodNotAllowed = 405,
+  NotAcceptable = 406,
+  ProxyAuthenticationRequired = 407,
+  RequestTimeout = 408,
+  Conflict = 409,
+  Gone = 410,
+  TooManyRequests = 429,
+  InternalServerError = 500,
+  NotImplemented = 501,
+  BadGateway = 502,
+  ServiceUnavailable = 503,
+  GatewayTimeout = 504
+}
+
+export enum Headers {
+  Accept = 'accept',
+  ContentType = 'content-type'
+}
+
+export enum MediaTypes {
+  ApplicationJson = 'application/json'
+}
+
+/**
+ * Returns the proxy URL, depending upon the supplied url and proxy environment variables.
+ * @param serverUrl  The server URL where the request will be sent. For example, https://api.github.com
+ */
+export function getProxyUrl(serverUrl: string): string {
+  let proxyUrl = pm.getProxyUrl(url.parse(serverUrl))
+  return proxyUrl ? proxyUrl.href : ''
+}
+
+const HttpRedirectCodes: number[] = [
+  HttpCodes.MovedPermanently,
+  HttpCodes.ResourceMoved,
+  HttpCodes.SeeOther,
+  HttpCodes.TemporaryRedirect,
+  HttpCodes.PermanentRedirect
+]
+const HttpResponseRetryCodes: number[] = [
+  HttpCodes.BadGateway,
+  HttpCodes.ServiceUnavailable,
+  HttpCodes.GatewayTimeout
+]
+const RetryableHttpVerbs: string[] = ['OPTIONS', 'GET', 'DELETE', 'HEAD']
+const ExponentialBackoffCeiling = 10
+const ExponentialBackoffTimeSlice = 5
+
+// 【修正】別の origin へリダイレクトしたときに取り除く、認証情報を運ぶヘッダ（小文字で比較する）
+const CredentialHeaders: string[] = [
+  'authorization',
+  'proxy-authorization',
+  'cookie'
+]
+
+export class HttpClientResponse implements ifm.IHttpClientResponse {
+  constructor(message: http.IncomingMessage) {
+    this.message = message
+  }
+
+  public message: http.IncomingMessage
+  readBody(): Promise<string> {
+    return new Promise<string>(async (resolve, reject) => {
+      let output = Buffer.alloc(0)
+
+      this.message.on('data', (chunk: Buffer) => {
+        output = Buffer.concat([output, chunk])
+      })
+
+      this.message.on('end', () => {
+        resolve(output.toString())
+      })
+    })
+  }
+}
+
+export function isHttps(requestUrl: string) {
+  let parsedUrl: url.Url = url.parse(requestUrl)
+  return parsedUrl.protocol === 'https:'
+}
+
+// 【修正】URL の origin（スキーム・ホスト名・ポート）を比較用の文字列にする。
+//        ポートの省略時は _prepareRequest と同じ規則（https なら 443、それ以外は 80）で補い、
+//        実際の接続先と同じ値で比べる。
+function getOrigin(parsedUrl: url.Url): string {
+  const protocol: string = (parsedUrl.protocol || '').toLowerCase()
+  const hostname: string = (parsedUrl.hostname || '').toLowerCase()
+  const port: number = parsedUrl.port
+    ? parseInt(parsedUrl.port)
+    : protocol === 'https:'
+    ? 443
+    : 80
+  return protocol + '//' + hostname + ':' + port
+}
+
+export class HttpClient {
+  userAgent: string | undefined
+  handlers: ifm.IRequestHandler[]
+  requestOptions: ifm.IRequestOptions
+
+  private _ignoreSslError: boolean = false
+  private _socketTimeout: number
+  private _allowRedirects: boolean = true
+  private _allowRedirectDowngrade: boolean = false
+  private _maxRedirects: number = 50
+  private _allowRetries: boolean = false
+  private _maxRetries: number = 1
+  private _agent
+  private _proxyAgent
+  private _keepAlive: boolean = false
+  private _disposed: boolean = false
+
+  constructor(
+    userAgent?: string,
+    handlers?: ifm.IRequestHandler[],
+    requestOptions?: ifm.IRequestOptions
+  ) {
+    this.userAgent = userAgent
+    this.handlers = handlers || []
+    this.requestOptions = requestOptions
+    if (requestOptions) {
+      if (requestOptions.ignoreSslError != null) {
+        this._ignoreSslError = requestOptions.ignoreSslError
+      }
+
+      this._socketTimeout = requestOptions.socketTimeout
+
+      if (requestOptions.allowRedirects != null) {
+        this._allowRedirects = requestOptions.allowRedirects
+      }
+
+      if (requestOptions.allowRedirectDowngrade != null) {
+        this._allowRedirectDowngrade = requestOptions.allowRedirectDowngrade
+      }
+
+      if (requestOptions.maxRedirects != null) {
+        this._maxRedirects = Math.max(requestOptions.maxRedirects, 0)
+      }
+
+      if (requestOptions.keepAlive != null) {
+        this._keepAlive = requestOptions.keepAlive
+      }
+
+      if (requestOptions.allowRetries != null) {
+        this._allowRetries = requestOptions.allowRetries
+      }
+
+      if (requestOptions.maxRetries != null) {
+        this._maxRetries = requestOptions.maxRetries
+      }
+    }
+  }
+
+  public options(
+    requestUrl: string,
+    additionalHeaders?: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    return this.request('OPTIONS', requestUrl, null, additionalHeaders || {})
+  }
+
+  public get(
+    requestUrl: string,
+    additionalHeaders?: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    return this.request('GET', requestUrl, null, additionalHeaders || {})
+  }
+
+  public del(
+    requestUrl: string,
+    additionalHeaders?: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    return this.request('DELETE', requestUrl, null, additionalHeaders || {})
+  }
+
+  public post(
+    requestUrl: string,
+    data: string,
+    additionalHeaders?: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    return this.request('POST', requestUrl, data, additionalHeaders || {})
+  }
+
+  public patch(
+    requestUrl: string,
+    data: string,
+    additionalHeaders?: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    return this.request('PATCH', requestUrl, data, additionalHeaders || {})
+  }
+
+  public put(
+    requestUrl: string,
+    data: string,
+    additionalHeaders?: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    return this.request('PUT', requestUrl, data, additionalHeaders || {})
+  }
+
+  public head(
+    requestUrl: string,
+    additionalHeaders?: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    return this.request('HEAD', requestUrl, null, additionalHeaders || {})
+  }
+
+  public sendStream(
+    verb: string,
+    requestUrl: string,
+    stream: NodeJS.ReadableStream,
+    additionalHeaders?: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    return this.request(verb, requestUrl, stream, additionalHeaders)
+  }
+
+  /**
+   * Gets a typed object from an endpoint
+   * Be aware that not found returns a null.  Other errors (4xx, 5xx) reject the promise
+   */
+  public async getJson<T>(
+    requestUrl: string,
+    additionalHeaders: ifm.IHeaders = {}
+  ): Promise<ifm.ITypedResponse<T>> {
+    additionalHeaders[Headers.Accept] = this._getExistingOrDefaultHeader(
+      additionalHeaders,
+      Headers.Accept,
+      MediaTypes.ApplicationJson
+    )
+    let res: ifm.IHttpClientResponse = await this.get(
+      requestUrl,
+      additionalHeaders
+    )
+    return this._processResponse<T>(res, this.requestOptions)
+  }
+
+  public async postJson<T>(
+    requestUrl: string,
+    obj: any,
+    additionalHeaders: ifm.IHeaders = {}
+  ): Promise<ifm.ITypedResponse<T>> {
+    let data: string = JSON.stringify(obj, null, 2)
+    additionalHeaders[Headers.Accept] = this._getExistingOrDefaultHeader(
+      additionalHeaders,
+      Headers.Accept,
+      MediaTypes.ApplicationJson
+    )
+    additionalHeaders[Headers.ContentType] = this._getExistingOrDefaultHeader(
+      additionalHeaders,
+      Headers.ContentType,
+      MediaTypes.ApplicationJson
+    )
+    let res: ifm.IHttpClientResponse = await this.post(
+      requestUrl,
+      data,
+      additionalHeaders
+    )
+    return this._processResponse<T>(res, this.requestOptions)
+  }
+
+  public async putJson<T>(
+    requestUrl: string,
+    obj: any,
+    additionalHeaders: ifm.IHeaders = {}
+  ): Promise<ifm.ITypedResponse<T>> {
+    let data: string = JSON.stringify(obj, null, 2)
+    additionalHeaders[Headers.Accept] = this._getExistingOrDefaultHeader(
+      additionalHeaders,
+      Headers.Accept,
+      MediaTypes.ApplicationJson
+    )
+    additionalHeaders[Headers.ContentType] = this._getExistingOrDefaultHeader(
+      additionalHeaders,
+      Headers.ContentType,
+      MediaTypes.ApplicationJson
+    )
+    let res: ifm.IHttpClientResponse = await this.put(
+      requestUrl,
+      data,
+      additionalHeaders
+    )
+    return this._processResponse<T>(res, this.requestOptions)
+  }
+
+  public async patchJson<T>(
+    requestUrl: string,
+    obj: any,
+    additionalHeaders: ifm.IHeaders = {}
+  ): Promise<ifm.ITypedResponse<T>> {
+    let data: string = JSON.stringify(obj, null, 2)
+    additionalHeaders[Headers.Accept] = this._getExistingOrDefaultHeader(
+      additionalHeaders,
+      Headers.Accept,
+      MediaTypes.ApplicationJson
+    )
+    additionalHeaders[Headers.ContentType] = this._getExistingOrDefaultHeader(
+      additionalHeaders,
+      Headers.ContentType,
+      MediaTypes.ApplicationJson
+    )
+    let res: ifm.IHttpClientResponse = await this.patch(
+      requestUrl,
+      data,
+      additionalHeaders
+    )
+    return this._processResponse<T>(res, this.requestOptions)
+  }
+
+  /**
+   * Makes a raw http request.
+   * All other methods such as get, post, patch, and request ultimately call this.
+   * Prefer get, del, post and patch
+   */
+  public async request(
+    verb: string,
+    requestUrl: string,
+    data: string | NodeJS.ReadableStream,
+    headers: ifm.IHeaders
+  ): Promise<ifm.IHttpClientResponse> {
+    if (this._disposed) {
+      throw new Error('Client has already been disposed.')
+    }
+
+    let parsedUrl = url.parse(requestUrl)
+    let info: ifm.IRequestInfo = this._prepareRequest(verb, parsedUrl, headers)
+
+    // 【修正】一度でも最初の URL と別の origin へリダイレクトしたら true にする。
+    //        以後（再試行も含む）この request() の中では認証情報を送らない。
+    let redirectedToOtherOrigin: boolean = false
+
+    // Only perform retries on reads since writes may not be idempotent.
+    let maxTries: number =
+      this._allowRetries && RetryableHttpVerbs.indexOf(verb) != -1
+        ? this._maxRetries + 1
+        : 1
+    let numTries: number = 0
+
+    let response: HttpClientResponse
+    while (numTries < maxTries) {
+      response = await this.requestRaw(info, data)
+
+      // Check if it's an authentication challenge
+      if (
+        response &&
+        response.message &&
+        response.message.statusCode === HttpCodes.Unauthorized
+      ) {
+        let authenticationHandler: ifm.IRequestHandler
+
+        for (let i = 0; i < this.handlers.length; i++) {
+          if (this.handlers[i].canHandleAuthentication(response)) {
+            authenticationHandler = this.handlers[i]
+            break
+          }
+        }
+
+        // 【修正】別の origin へ移った後（再試行時）の 401 は認証ハンドラに渡さず、
+        //        そのまま呼び出し側へ返す（ハンドラが別の origin へ認証情報を送るのを防ぐ）
+        if (authenticationHandler && !redirectedToOtherOrigin) {
+          return authenticationHandler.handleAuthentication(this, info, data)
+        } else {
+          // We have received an unauthorized response but have no handlers to handle it.
+          // Let the response return to the caller.
+          return response
+        }
+      }
+
+      let redirectsRemaining: number = this._maxRedirects
+      while (
+        HttpRedirectCodes.indexOf(response.message.statusCode) != -1 &&
+        this._allowRedirects &&
+        redirectsRemaining > 0
+      ) {
+        const redirectUrl: string | null = response.message.headers['location']
+        if (!redirectUrl) {
+          // if there's no location to redirect to, we won't
+          break
+        }
+        // 【修正】相対的な Location（例: /next、//host/next）は、リダイレクトを返した
+        //        リクエストの URL を基準に絶対 URL へ解決してから解析する
+        //        （元のコードでは hostname が null になり、localhost へ送られていた）
+        let parsedRedirectUrl = url.parse(
+          url.resolve(info.parsedUrl.href, redirectUrl)
+        )
+        if (
+          parsedUrl.protocol == 'https:' &&
+          parsedUrl.protocol != parsedRedirectUrl.protocol &&
+          !this._allowRedirectDowngrade
+        ) {
+          throw new Error(
+            'Redirect from HTTPS to HTTP protocol. This downgrade is not allowed for security reasons. If you want to allow this behavior, set the allowRedirectDowngrade option to true.'
+          )
+        }
+
+        // we need to finish reading the response before reassigning response
+        // which will leak the open socket.
+        await response.readBody()
+
+        // 【修正】hostname だけでなく origin（スキーム・ホスト名・ポート）を、最初の URL と比べる。
+        //        違えば以後ずっと（元の origin へ戻るリダイレクトでも）認証情報を送らない。
+        //        元のコードは呼び出し側の headers から Authorization を消すだけだったため、
+        //        requestOptions.headers とハンドラが付ける Authorization が別ホストへ送られていた。
+        //        また、呼び出し側の headers オブジェクトを書き換えることもやめた。
+        if (getOrigin(parsedRedirectUrl) !== getOrigin(parsedUrl)) {
+          redirectedToOtherOrigin = true
+        }
+
+        // let's make the request with the new redirectUrl
+        // 【修正】別の origin へ移っていれば、認証情報を付けずにリクエストを組み立てる
+        info = this._prepareRequest(
+          verb,
+          parsedRedirectUrl,
+          headers,
+          !redirectedToOtherOrigin
+        )
+        response = await this.requestRaw(info, data)
+        redirectsRemaining--
+      }
+
+      if (HttpResponseRetryCodes.indexOf(response.message.statusCode) == -1) {
+        // If not a retry code, return immediately instead of retrying
+        return response
+      }
+
+      numTries += 1
+
+      if (numTries < maxTries) {
+        await response.readBody()
+        await this._performExponentialBackoff(numTries)
+      }
+    }
+
+    return response
+  }
+
+  /**
+   * Needs to be called if keepAlive is set to true in request options.
+   */
+  public dispose() {
+    if (this._agent) {
+      this._agent.destroy()
+    }
+
+    this._disposed = true
+  }
+
+  /**
+   * Raw request.
+   * @param info
+   * @param data
+   */
+  public requestRaw(
+    info: ifm.IRequestInfo,
+    data: string | NodeJS.ReadableStream
+  ): Promise<ifm.IHttpClientResponse> {
+    return new Promise<ifm.IHttpClientResponse>((resolve, reject) => {
+      let callbackForResult = function (
+        err: any,
+        res: ifm.IHttpClientResponse
+      ) {
+        if (err) {
+          reject(err)
+        }
+
+        resolve(res)
+      }
+
+      this.requestRawWithCallback(info, data, callbackForResult)
+    })
+  }
+
+  /**
+   * Raw request with callback.
+   * @param info
+   * @param data
+   * @param onResult
+   */
+  public requestRawWithCallback(
+    info: ifm.IRequestInfo,
+    data: string | NodeJS.ReadableStream,
+    onResult: (err: any, res: ifm.IHttpClientResponse) => void
+  ): void {
+    let socket
+
+    if (typeof data === 'string') {
+      info.options.headers['Content-Length'] = Buffer.byteLength(data, 'utf8')
+    }
+
+    let callbackCalled: boolean = false
+    let handleResult = (err: any, res: HttpClientResponse) => {
+      if (!callbackCalled) {
+        callbackCalled = true
+        onResult(err, res)
+      }
+    }
+
+    let req: http.ClientRequest = info.httpModule.request(
+      info.options,
+      (msg: http.IncomingMessage) => {
+        let res: HttpClientResponse = new HttpClientResponse(msg)
+        handleResult(null, res)
+      }
+    )
+
+    req.on('socket', sock => {
+      socket = sock
+    })
+
+    // If we ever get disconnected, we want the socket to timeout eventually
+    req.setTimeout(this._socketTimeout || 3 * 60000, () => {
+      if (socket) {
+        socket.end()
+      }
+      handleResult(new Error('Request timeout: ' + info.options.path), null)
+    })
+
+    req.on('error', function (err) {
+      // err has statusCode property
+      // res should have headers
+      handleResult(err, null)
+    })
+
+    if (data && typeof data === 'string') {
+      req.write(data, 'utf8')
+    }
+
+    if (data && typeof data !== 'string') {
+      data.on('close', function () {
+        req.end()
+      })
+
+      data.pipe(req)
+    } else {
+      req.end()
+    }
+  }
+
+  /**
+   * Gets an http agent. This function is useful when you need an http agent that handles
+   * routing through a proxy server - depending upon the url and proxy environment variables.
+   * @param serverUrl  The server URL where the request will be sent. For example, https://api.github.com
+   */
+  public getAgent(serverUrl: string): http.Agent {
+    let parsedUrl = url.parse(serverUrl)
+    return this._getAgent(parsedUrl)
+  }
+
+  private _prepareRequest(
+    method: string,
+    requestUrl: url.Url,
+    headers: ifm.IHeaders,
+    // 【修正】false のときは認証情報を付けない（別の origin へのリダイレクトで使う）
+    sendCredentials: boolean = true
+  ): ifm.IRequestInfo {
+    const info: ifm.IRequestInfo = <ifm.IRequestInfo>{}
+
+    info.parsedUrl = requestUrl
+    const usingSsl: boolean = info.parsedUrl.protocol === 'https:'
+    info.httpModule = usingSsl ? https : http
+    const defaultPort: number = usingSsl ? 443 : 80
+
+    info.options = <http.RequestOptions>{}
+    info.options.host = info.parsedUrl.hostname
+    info.options.port = info.parsedUrl.port
+      ? parseInt(info.parsedUrl.port)
+      : defaultPort
+    info.options.path =
+      (info.parsedUrl.pathname || '') + (info.parsedUrl.search || '')
+    info.options.method = method
+    info.options.headers = this._mergeHeaders(headers)
+    // 【修正】認証情報を送らないときは、呼び出し側の headers と requestOptions.headers の
+    //        どちらから来たものでも、認証情報を運ぶヘッダを取り除く
+    //        （_mergeHeaders が作った新しいオブジェクトから消すので、呼び出し側の値は変えない）
+    if (!sendCredentials) {
+      for (const header of Object.keys(info.options.headers)) {
+        if (CredentialHeaders.indexOf(header.toLowerCase()) != -1) {
+          delete info.options.headers[header]
+        }
+      }
+    }
+    if (this.userAgent != null) {
+      info.options.headers['user-agent'] = this.userAgent
+    }
+
+    info.options.agent = this._getAgent(info.parsedUrl)
+
+    // gives handlers an opportunity to participate
+    // 【修正】認証情報を送らないときは、ハンドラの prepareRequest を呼ばない
+    //        （Basic / Bearer / PAT のハンドラは宛先を確かめずに Authorization を付けるため）
+    if (this.handlers && sendCredentials) {
+      this.handlers.forEach(handler => {
+        handler.prepareRequest(info.options)
+      })
+    }
+
+    return info
+  }
+
+  private _mergeHeaders(headers: ifm.IHeaders): ifm.IHeaders {
+    const lowercaseKeys = obj =>
+      Object.keys(obj).reduce((c, k) => ((c[k.toLowerCase()] = obj[k]), c), {})
+
+    if (this.requestOptions && this.requestOptions.headers) {
+      return Object.assign(
+        {},
+        lowercaseKeys(this.requestOptions.headers),
+        lowercaseKeys(headers)
+      )
+    }
+
+    return lowercaseKeys(headers || {})
+  }
+
+  private _getExistingOrDefaultHeader(
+    additionalHeaders: ifm.IHeaders,
+    header: string,
+    _default: string
+  ) {
+    const lowercaseKeys = obj =>
+      Object.keys(obj).reduce((c, k) => ((c[k.toLowerCase()] = obj[k]), c), {})
+
+    let clientHeader: string
+    if (this.requestOptions && this.requestOptions.headers) {
+      clientHeader = lowercaseKeys(this.requestOptions.headers)[header]
+    }
+    return additionalHeaders[header] || clientHeader || _default
+  }
+
+  private _getAgent(parsedUrl: url.Url): http.Agent {
+    let agent
+    let proxyUrl: url.Url = pm.getProxyUrl(parsedUrl)
+    let useProxy = proxyUrl && proxyUrl.hostname
+
+    if (this._keepAlive && useProxy) {
+      agent = this._proxyAgent
+    }
+
+    if (this._keepAlive && !useProxy) {
+      agent = this._agent
+    }
+
+    // if agent is already assigned use that agent.
+    if (!!agent) {
+      return agent
+    }
+
+    const usingSsl = parsedUrl.protocol === 'https:'
+    let maxSockets = 100
+    if (!!this.requestOptions) {
+      maxSockets = this.requestOptions.maxSockets || http.globalAgent.maxSockets
+    }
+
+    if (useProxy) {
+      // If using proxy, need tunnel
+      if (!tunnel) {
+        tunnel = require('tunnel')
+      }
+
+      const agentOptions = {
+        maxSockets: maxSockets,
+        keepAlive: this._keepAlive,
+        proxy: {
+          proxyAuth: proxyUrl.auth,
+          host: proxyUrl.hostname,
+          port: proxyUrl.port
+        }
+      }
+
+      let tunnelAgent: Function
+      const overHttps = proxyUrl.protocol === 'https:'
+      if (usingSsl) {
+        tunnelAgent = overHttps ? tunnel.httpsOverHttps : tunnel.httpsOverHttp
+      } else {
+        tunnelAgent = overHttps ? tunnel.httpOverHttps : tunnel.httpOverHttp
+      }
+
+      agent = tunnelAgent(agentOptions)
+      this._proxyAgent = agent
+    }
+
+    // if reusing agent across request and tunneling agent isn't assigned create a new agent
+    if (this._keepAlive && !agent) {
+      const options = {keepAlive: this._keepAlive, maxSockets: maxSockets}
+      agent = usingSsl ? new https.Agent(options) : new http.Agent(options)
+      this._agent = agent
+    }
+
+    // if not using private agent and tunnel agent isn't setup then use global agent
+    if (!agent) {
+      // 【修正】ignoreSslError のときは、プロセス全体で共有する https.globalAgent を使わず、
+      //        このクライアントのリクエスト専用の Agent を作って証明書検証を無効にする
+      if (usingSsl && this._ignoreSslError) {
+        agent = new https.Agent({
+          maxSockets: maxSockets,
+          rejectUnauthorized: false
+        })
+      } else {
+        agent = usingSsl ? https.globalAgent : http.globalAgent
+      }
+    }
+
+    // 【修正】共有の globalAgent の options には決して書き込まない
+    //        （書き込むと、同じプロセスの他の HTTPS 通信まで証明書検証が無効になる）
+    if (
+      usingSsl &&
+      this._ignoreSslError &&
+      agent !== https.globalAgent &&
+      agent !== http.globalAgent
+    ) {
+      // we don't want to set NODE_TLS_REJECT_UNAUTHORIZED=0 since that will affect request for entire process
+      // http.RequestOptions doesn't expose a way to modify RequestOptions.agent.options
+      // we have to cast it to any and change it directly
+      agent.options = Object.assign(agent.options || {}, {
+        rejectUnauthorized: false
+      })
+    }
+
+    return agent
+  }
+
+  private _performExponentialBackoff(retryNumber: number): Promise<void> {
+    retryNumber = Math.min(ExponentialBackoffCeiling, retryNumber)
+    const ms: number = ExponentialBackoffTimeSlice * Math.pow(2, retryNumber)
+    return new Promise(resolve => setTimeout(() => resolve(), ms))
+  }
+
+  private static dateTimeDeserializer(key: any, value: any): any {
+    if (typeof value === 'string') {
+      let a = new Date(value)
+      if (!isNaN(a.valueOf())) {
+        return a
+      }
+    }
+
+    return value
+  }
+
+  private async _processResponse<T>(
+    res: ifm.IHttpClientResponse,
+    options: ifm.IRequestOptions
+  ): Promise<ifm.ITypedResponse<T>> {
+    return new Promise<ifm.ITypedResponse<T>>(async (resolve, reject) => {
+      const statusCode: number = res.message.statusCode
+
+      const response: ifm.ITypedResponse<T> = {
+        statusCode: statusCode,
+        result: null,
+        headers: {}
+      }
+
+      // not found leads to null obj returned
+      if (statusCode == HttpCodes.NotFound) {
+        resolve(response)
+      }
+
+      let obj: any
+      let contents: string
+
+      // get the result from the body
+      try {
+        contents = await res.readBody()
+        if (contents && contents.length > 0) {
+          if (options && options.deserializeDates) {
+            obj = JSON.parse(contents, HttpClient.dateTimeDeserializer)
+          } else {
+            obj = JSON.parse(contents)
+          }
+
+          response.result = obj
+        }
+
+        response.headers = res.message.headers
+      } catch (err) {
+        // Invalid resource (contents not json);  leaving result obj null
+      }
+
+      // note that 3xx redirects are handled by the http layer.
+      if (statusCode > 299) {
+        let msg: string
+
+        // if exception/error in body, attempt to get better error
+        if (obj && obj.message) {
+          msg = obj.message
+        } else if (contents && contents.length > 0) {
+          // it may be the case that the exception is in the body message as string
+          msg = contents
+        } else {
+          msg = 'Failed request: (' + statusCode + ')'
+        }
+
+        let err: Error = new Error(msg)
+
+        // attach statusCode and body obj (if available) to the error object
+        err['statusCode'] = statusCode
+        if (response.result) {
+          err['result'] = response.result
+        }
+
+        reject(err)
+      } else {
+        resolve(response)
+      }
+    })
+  }
+}
+```
+
+---
