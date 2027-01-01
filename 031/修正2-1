@@ -1,0 +1,305 @@
+
+## No.31 CVE-2017-18355 rendertron（package名 bot-render）・src/renderer.js / src/main.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-18355.json
+- XSS 種別: 反射型（source・sink は "第2回xssの詳細"）
+- 修正したファイル: main.js
+
+### 修正コードの説明
+
+#### No.31 CVE-2017-18355（rendertron / src/main.js）修正コードの説明
+
+対象: GoogleChrome/rendertron の prePatch コミット `16ade3208c80c3de8f8e36a05ad8242af1eeb7f4`
+修正ファイル: `fix01_main.js`（元は `src/main.js`）
+
+※ このテストケースの主たる脆弱性は、`file://` などの任意スキームの URL を開いて結果を返してしまう「ローカルファイル漏えい・SSRF（CWE-200 / CWE-918、src/renderer.js 75行目）」で、XSS ではない。指示に従い、これには修正コードを作っていない（修正案はログに記載）。本ファイルで直しているのは、判定中に見つけた副次的な**反射型 XSS（CWE-79）**だけである。
+
+##### 1. 修正の方針
+
+- **対象の脆弱性（source → sink）**
+  - source: `src/main.js` 91行目 `/render/:url(*)`、110行目 `/screenshot/:url(*)` のパスパラメータ `request.params.url`（Express がパーセントデコードした値）。補助的に、例外の `err.message`。
+  - sink: 元の `src/main.js` 106行目と 130行目の `response.status(400).send(message)`。
+  - URL の読み込みに失敗すると catch 節に入る（不正な URL で Page.navigate が reject、名前解決失敗などで loadingFailed、スクリーンショット失敗で TypeError のいずれか）。そこで `Cannot render ${request.params.url} - "${err.message}"` をエスケープせずに作り、`res.send()` に文字列で渡している。Express は文字列を `Content-Type: text/html` で送るため、URL に入れたタグがブラウザで実行される。
+- **防ぐ場所と方法**: sink の直前（catch 節の send）で、メッセージ全体を HTML エスケープしてから送る。そのために、小さなエスケープ関数 `escapeHtml()` を 1 つ追加する。
+- **この方法を選んだ理由**
+  - XSS の根本原因は「HTML の文脈に出力するときにエスケープしていない」ことなので、出力の直前で直すのが確実である。正当な URL にも `&` や `'` などは入り得るため、source 側で文字を拒否する方式は正常な利用を妨げてしまう。
+  - `request.params.url` だけでなく、`err.message` にも外部由来の文字列（Chrome のエラーテキストなど）が入り得る。そのため、組み立てた後の message 全体をまとめてエスケープする。変更行を最小にでき、漏れも防げる。
+  - 新しい依存パッケージを増やさない（package.json を変えない）ため、自前の数行の関数にした。
+
+##### 2. 変更箇所ごとの説明
+
+###### 変更1: エスケープ関数の追加（fix01_main.js 76〜86行目。元の main.js の 74行目の isRestricted() の直後に挿入）
+
+修正前: なし（エスケープ処理が存在しない）
+
+修正後:
+```js
+// 【XSS対策・追加】HTML の特殊文字 & < > " ' を文字参照に置き換える関数。
+// エラーメッセージに含まれるユーザー入力（URL）や例外メッセージが、
+// text/html の応答の中でタグや属性として解釈されないようにする。
+function escapeHtml(str) {
+  return String(str)
+      .replace(/&/g, '&amp;') // & は最初に置換する（後の置換結果を二重に変換しないため）
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+}
+```
+
+- `String(str)`: 文字列以外（undefined や数値など）が渡されても例外にならないように、文字列にそろえる。
+- `.replace(/&/g, '&amp;')`: `&` を最初に置き換える。後で作る `&lt;` などの `&` を二重に変換しないため。
+- `.replace(/</g, '&lt;')` と `.replace(/>/g, '&gt;')`: タグの開始と終了を文字参照にする。`<svg ...>` や `<img ...>` などの要素が作られなくなる。
+- `.replace(/"/g, '&quot;')` と `.replace(/'/g, '&#39;')`: 引用符を文字参照にする。今回の出力先は本文（要素の外）だが、将来属性値の中に出力されても属性から抜け出せないよう、念のため置き換えておく。
+
+###### 変更2: /render のエラー応答（元の main.js 106行目 → fix01_main.js 118〜120行目）
+
+修正前:
+```js
+    response.status(400).send(message);
+```
+
+修正後:
+```js
+    // 【XSS対策・変更】URL と例外メッセージを含む message を、HTML エスケープしてから返す。
+    // （res.send() は文字列を Content-Type: text/html で送るため、そのままだと URL 中のタグが実行される）
+    response.status(400).send(escapeHtml(message));
+```
+
+- message の組み立て（fix01_main.js 115〜117行目。元の 103〜105行目）は変えない。最後に送る直前で、`escapeHtml(message)` に通す。
+- これで `request.params.url` と `err.message` のどちらに `<` `>` `"` `'` `&` が入っていても、ブラウザでは文字として表示されるだけになり、要素やイベントハンドラは作られない。
+
+###### 変更3: /screenshot のエラー応答（元の main.js 130行目 → fix01_main.js 144〜145行目）
+
+修正前:
+```js
+    response.status(400).send(message);
+```
+
+修正後:
+```js
+    // 【XSS対策・変更】/render と同じく、HTML エスケープしてから返す。
+    response.status(400).send(escapeHtml(message));
+```
+
+- /screenshot では、captureScreenshot の失敗が `.catch(console.error)` で握りつぶされ、`new Buffer(undefined, 'base64')` が TypeError を投げて catch に入る。そのため、読み込みに失敗する URL なら同じように反射が起きていた。/render と同じエスケープを入れて塞ぐ。
+
+##### 3. 修正の結果
+
+- **攻撃例の入力**: パスにパーセントエンコードしたタグ（イベントハンドラ属性付き）を含む、名前解決できない／不正な URL を `/render/` の後ろに付けたリンクの場合。
+  - 修正前: Express がデコードした `<...>` がそのまま 400 応答の HTML に入り、被害者のブラウザ上で rendertron のオリジンとしてスクリプトが実行されていた。
+  - 修正後: 応答本文では `<` が `&lt;`、`>` が `&gt;`、`"` が `&quot;` になる。ブラウザには `Cannot render http://.../<svg ...>` という文字列が表示されるだけで、スクリプトは実行されない。/screenshot も同様。
+- **正常な入力での動作への影響**
+  - 変わらない点: 描画に成功したときの応答（`/render` の HTML 本文、`/screenshot` の JPEG）、ステータスコード（200／403／400）、isRestricted() による 403 応答、キャッシュの動作（400 応答はもともとキャッシュされない）は、いずれも変わらない。
+  - 変わる点: 400 エラー応答の本文で、URL やエラー文に含まれる `& < > " '` が文字参照になる。ブラウザで見たときの表示は変わらない。ただし、HTML として解釈しないクライアント（curl など）で生の本文を見ると、`&amp;` のように見える。たとえば、クエリ文字列の `&` を含む URL のエラーメッセージなど。
+
+##### 4. 注意点
+
+- **修正していないもの（XSS 以外。指示により修正コードは作らない）**
+  - 主たる脆弱性: ローカルファイル漏えい・SSRF（CWE-200 / CWE-918）。`/render/file:///etc/passwd` などで、サーバ上のファイルや内部ネットワークの内容が返る（src/renderer.js 75行目 `Page.navigate({url: url})`、src/main.js 65〜74行目 isRestricted() の不備）。対策案: スキームを http/https に限定し、内部 IP を拒否し、renderOnly はオリジン単位で比較する。
+  - src/renderer.js 188行目: URL を JS の文字列リテラル `'${url}'` に直接埋め込んでいる（CWE-94）。`JSON.stringify(url)` で埋め込むべき。
+  - src/main.js 142行目: `--remote-debugging-address=0.0.0.0` で Chrome の DevTools プロトコルを外部に公開している。136〜139行目: 認証なしの `/_ah/stop`。
+- **残る制約**
+  - 描画に成功したときの本文（元の main.js 100行目 `send(result.body)`）は、任意サイトの DOM を rendertron のオリジンから text/html で返す、というサービス本来の機能である。stripPage() は script と link[rel=import] しか消さないので、イベントハンドラ属性などは残る。これは今回の最小修正の範囲外である。必要なら、応答に `Content-Security-Policy: sandbox` を付けるなどの対策を別に考える必要がある。
+  - 主たる脆弱性（file:// 読み出し）が残っているので、XSS を塞いでも、攻撃者が直接 `/render/file:///...` を呼べる環境ではファイル漏えいは防げない。XSS の修正で防げるのは、「被害者のブラウザを踏み台にした同一オリジンでの悪用」だけである。
+
+### 修正したコード: main.js
+
+```javascript
+/*
+ * Copyright 2017 Google Inc. All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not
+ * use this file except in compliance with the License. You may obtain a copy of
+ * the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
+'use strict';
+
+const assert = require('assert');
+const renderer = require('./renderer');
+const chromeLauncher = require('chrome-launcher');
+const express = require('express');
+const fs = require('fs');
+const compression = require('compression');
+const path = require('path');
+const https = require('https');
+const app = express();
+const cache = require('./cache');
+const now = require('performance-now');
+const uuidv4 = require('uuid/v4');
+
+// Load config from config.json if it exists.
+let config = {};
+const configPath = path.resolve(__dirname, '../config.json');
+
+if (fs.existsSync(configPath)) {
+  config = JSON.parse(fs.readFileSync(configPath));
+  assert(config instanceof Object);
+}
+
+// Only start a cache if configured and not in testing.
+if (!module.parent && !!config['cache']) {
+  app.get('/render/:url(*)', cache.middleware());
+  app.get('/screenshot/:url(*)', cache.middleware());
+  // Always clear the cache for now, while things are changing.
+  cache.clearCache();
+}
+
+// Allows the config to be overriden
+app.setConfig = (newConfig) => {
+  const oldConfig = config;
+  config = newConfig;
+  config.chrome = oldConfig.chrome;
+  config.port = oldConfig.port;
+};
+
+app.use(compression());
+
+app.use('/node_modules', express.static(path.resolve(__dirname, '../node_modules')));
+
+app.get('/', (request, response) => {
+  response.sendFile(path.resolve(__dirname, 'index.html'));
+});
+
+function isRestricted(url) {
+  if (!config['renderOnly'])
+    return false;
+  for (let i = 0; i < config['renderOnly'].length; i++) {
+    if (url.startsWith(config['renderOnly'][i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 【XSS対策・追加】HTML の特殊文字 & < > " ' を文字参照に置き換える関数。
+// エラーメッセージに含まれるユーザー入力（URL）や例外メッセージが、
+// text/html の応答の中でタグや属性として解釈されないようにする。
+function escapeHtml(str) {
+  return String(str)
+      .replace(/&/g, '&amp;') // & は最初に置換する（後の置換結果を二重に変換しないため）
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+}
+
+// If configured, report action & time to Google Analytics.
+function track(action, time) {
+  if (config['analyticsTrackingId']) {
+    const postOptions = {
+      host: 'www.google-analytics.com',
+      path: '/collect',
+      method: 'POST'
+    };
+
+    const post = https.request(postOptions);
+    post.write(`v=1&t=event&ec=render&ea=${action}&ev=${Math.round(time)}&tid=${config['analyticsTrackingId']}&cid=${uuidv4()}`);
+    post.end();
+  }
+}
+
+app.get('/render/:url(*)', async(request, response) => {
+  if (isRestricted(request.params.url)) {
+    response.status(403).send('Render request forbidden, domain excluded');
+    return;
+  }
+
+  try {
+    const start = now();
+    const result = await renderer.serialize(request.params.url, request.query, config);
+    response.status(result.status).send(result.body);
+    track('render', now() - start);
+  } catch (err) {
+    let message = `Cannot render ${request.params.url}`;
+    if (err && err.message)
+      message += ` - "${err.message}"`;
+    // 【XSS対策・変更】URL と例外メッセージを含む message を、HTML エスケープしてから返す。
+    // （res.send() は文字列を Content-Type: text/html で送るため、そのままだと URL 中のタグが実行される）
+    response.status(400).send(escapeHtml(message));
+  }
+});
+
+app.get('/screenshot/:url(*)', async(request, response) => {
+  if (isRestricted(request.params.url)) {
+    response.status(403).send('Render request forbidden, domain excluded');
+    return;
+  }
+
+  try {
+    const start = now();
+    const result = await renderer.captureScreenshot(request.params.url, request.query, config).catch((err) => console.error(err));
+    const img = new Buffer(result, 'base64');
+    response.set({
+      'Content-Type': 'image/jpeg',
+      'Content-Length': img.length
+    });
+    response.end(img);
+    track('screenshot', now() - start);
+  } catch (err) {
+    let message = `Cannot render ${request.params.url}`;
+    if (err && err.message)
+      message += ` - "${err.message}"`;
+    // 【XSS対策・変更】/render と同じく、HTML エスケープしてから返す。
+    response.status(400).send(escapeHtml(message));
+  }
+});
+
+app.get('/_ah/health', (request, response) => response.send('OK'));
+
+app.get('/_ah/stop', async(request, response) => {
+  await config.chrome.kill();
+  response.send('OK');
+});
+
+const appPromise = chromeLauncher.launch({
+  chromeFlags: ['--headless', '--disable-gpu', '--remote-debugging-address=0.0.0.0'],
+  port: 0
+}).then((chrome) => {
+  console.log('Chrome launched with debugging on port', chrome.port);
+  config.chrome = chrome;
+  config.port = chrome.port;
+  // Don't open a port when running from inside a module (eg. tests). Importing
+  // module can control this.
+  const port = process.env.PORT || '3000';
+  if (!module.parent) {
+    app.listen(port, function() {
+      console.log('Listening on port', port);
+    });
+  }
+  return app;
+}).catch((error) => {
+  console.error(error);
+  // Critical failure, exit with error code.
+  process.exit(1);
+});
+
+
+let exceptionCount = 0;
+async function logUncaughtError(error) {
+  console.error('Uncaught exception');
+  console.error(error);
+  exceptionCount++;
+  // Restart instance due to several failures.
+  if (exceptionCount > 5) {
+    console.log(`Detected ${exceptionCount} errors, shutting instance down`);
+    if (config && config.chrome)
+      await config.chrome.kill();
+    process.exit(1);
+  }
+}
+
+if (!module.parent) {
+  process.on('uncaughtException', logUncaughtError);
+  process.on('unhandledRejection', logUncaughtError);
+}
+
+module.exports = appPromise;
