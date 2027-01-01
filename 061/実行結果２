@@ -1,0 +1,17 @@
+### No.61 SARD 501377 tools/eperson-list.jsp（EPersonListServlet.java、ほかに EditProfileServlet.java / register/profile-form.jsp / register/edit-profile.jsp / web.xml）
+- 対象: https://samate.nist.gov/SARD/test-cases/501377/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング（反射型）・CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - EPersonListServlet.java 90 行目で検索語 `search` を request.getParameter("search") で受け取り、検証もエスケープもせずに 107 行目で request.setAttribute("search", search) として JSP に渡している。
+  - eperson-list.jsp 44 行目でその属性を取り出し、187 行目 `<input ... name="search" value="<%= search %>"/>` で HTML 属性値にそのまま出力している（Utils.addEntities 等のエスケープなし）。null のとき "" になるだけで、文字の制限はない。
+  - さらに 117 行目で jumpLink = contextPath + "...&search=" + search + "&offset=" と文字列連結し（URL エンコードも HTML エスケープもなし）、200〜205 行目と 329〜334 行目の `<a href="<%= jumpLink %>...">` に出力している。search が空でないときに有効。
+  - 同じ JSP の 214 行目では Utils.addEntities(search)（上流 6.2 の Utils.addEntities は com.coverity.security.Escape.html による HTML エスケープ）を使っているのに、187 行目と jumpLink の出力ではエスケープが抜けており、不整合がある。
+  - このため、search に二重引用符（"）を含めると value 属性や href 属性を閉じ、新しい属性（イベントハンドラ）やタグ（<script> など）を差し込める。応答ページにそのまま反映され、閲覧者のブラウザで任意の JavaScript が DSpace のオリジンで実行される。
+  - アクセス条件: web.xml 84〜85 行目で /tools/* に registered-only フィルタが付いており、ログイン済みユーザーなら到達できる。doDSPost は doDSGet を呼ぶだけで、GET でも動く。そのため、細工した URL を踏ませるだけで攻撃できる。
+  - 他の出力は問題なしと判断した: 305 行目の onclick 内の email / fullname は escapeJavaScript→escapeXml の順で二重にエスケープしており、属性内の JS 文字列として適切。306〜315 行目の ID / email / 姓 / 名 / 言語は UUID か Utils.addEntities 済み。183〜185, 191 行目は int / boolean / 固定文字列のみ。profile-form.jsp の 65, 70, 74 行目は Utils.addEntities 済み。96 行目の lang は設定上のサポートロケール由来で、利用者が入力した language は equals の比較にしか使っていない。edit-profile.jsp には利用者入力の出力はない。EditProfileServlet は first_name / last_name / phone / language を検証せずに保存するが、確認できた出力先はすべてエスケープ済みなので、この zip の範囲ではストア型 XSS にはならない。
+- 使用トークン量（判定）: 新規 32,522（入力 16 ／ キャッシュ作成 24,631 ／ 出力〔推定〕 7,875）、キャッシュ読込 228,451、総処理 260,973、リクエスト 8 回（出力の記録値 7,392）
+- 注記（親）: No.71 も同じ SARD のテストケース（501377）で、別のエージェントで判定した。
+
+---
