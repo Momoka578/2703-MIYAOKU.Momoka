@@ -1,0 +1,3 @@
+https://github.com/kevva/decompress/blob/74a462a139cc2561b6695e696266c8dc31562d3d/index.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-12265.json
