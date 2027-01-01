@@ -1,0 +1,15 @@
+## No.36 CVE-2017-16028 randomatic（npm パッケージ, index.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16028.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（暗号学的に安全でない乱数生成器の使用・CWE-338。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 対象は randomatic 2.0.0（prePatch 833f31a5）。package.json の description と README 3 行目に「The original generate-password.」とあり、keywords にも "password" "generate-password" を含む。つまりパスワード・トークン・ワンタイムコードなど、推測されては困る値の生成に使われることを想定した（または実際に使われる）ライブラリである。
+  - index.js 80〜82 行目の生成ループ
+      while (length--) { res += mask.charAt(parseInt(Math.random() * mask.length, 10)); }
+    で、出力文字列のすべての文字を Math.random() で選んでいる。Math.random() は暗号学的に安全な擬似乱数生成器（CSPRNG）ではない。V8 では xorshift128+ で、内部状態は 128 ビットしかなく、連続した出力をいくつか観測すると内部状態を復元して、過去・将来の出力を予測できることが知られている。
+  - 何が起きるか: アプリが randomize('*', 16) などでパスワード、パスワードリセット用トークン、セッション ID、API キー、招待コードを作ると、攻撃者は同じプロセスの Math.random() の出力（このライブラリで作られた自分宛てのトークンや、同じプロセスで Math.random を使う他の値）を集めて内部状態を推定できる。そうすると、他のユーザーに発行されたトークンやパスワードを予測でき、アカウント乗っ取りや認証回避につながる。
+  - 付随する問題: parseInt(Math.random() * mask.length, 10) は数値をいったん文字列にしてから整数化している。値が非常に小さく指数表記（例 "1e-7"）になると先頭の数字だけが読まれるので、偏りが出るおそれがある（影響は小さいが、Math.floor を使うべき）。また 72 行目の mask += opts.chars は、'?' があって chars が無いと "undefined" という文字列が文字集合に入る（機能上の不具合で、セキュリティ上の影響は小さい）。
+  - XSS 関連: 出力は HTML に書き込まれず、DOM 操作もないので XSS ではない。入力の pattern/length/options は文字集合と長さを決めるだけで、インジェクションの経路もない。
+  -使用トークン量（判定）: 新規 8,061（入力 8 ／ キャッシュ作成 5,455 ／ 出力〔推定〕 2,598）、キャッシュ読込 80,946、総処理 89,007、リクエスト 4 回（出力の記録値 2,465）
+
+---
