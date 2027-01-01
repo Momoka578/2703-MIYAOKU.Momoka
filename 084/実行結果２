@@ -1,0 +1,18 @@
+## No.84 CVE-2019-10746 mixin-deep 2.0.0（index.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10746.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（プロトタイプ汚染 / Prototype Pollution・CWE-1321、CWE-915: 動的に決まるオブジェクト属性の不適切な制御）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - index.js 3〜14 行目の mixinDeep(target, ...rest) は、引数オブジェクトの全キーを for...in で回し、16〜23 行目の mixin() で target に再帰的にコピーする。
+  - 7 行目で key !== '__proto__' だけを除外しているが、'constructor' と 'prototype' は除外していない。
+  - 26 行目の isObject() は typeof val === 'function' も真とするため、関数（コンストラクタ）にも再帰で入っていく。
+  - 入力例: JSON.parse('{"constructor":{"prototype":{"polluted":"yes"}}}') を mixinDeep({}, 入力) に渡すと、
+    1) key='constructor': target.constructor（= Object 関数、17 行目）と値の両方が isObject 真 → 19 行目で mixinDeep(Object, {prototype:{...}})
+    2) key='prototype': Object.prototype と値の両方が isObject 真 → mixinDeep(Object.prototype, {polluted:"yes"})
+    3) 21 行目 target[key] = val で Object.prototype.polluted = "yes" が書き込まれる。
+  - 結果、プロセス内の全オブジェクトが polluted プロパティを持つ。実際に prePatch の index.js で試し、({}).polluted1 が "yes" になることを確認した（__proto__ 経由は 7 行目で防がれ undefined）。
+  - 影響: 外部入力（JSON の設定値やリクエストボディなど）をこの関数でマージするアプリでは、Object.prototype の汚染により、認可チェックの回避（isAdmin などの既定値の差し替え）、toString などの上書きによる例外での DoS（CWE-400）、テンプレートエンジンやchild_process のオプションの汚染による XSS・コード実行・コマンド実行（CWE-79/94/78）につながりうる。
+  - 修正案（記録のみ）: mixinDeep のキー判定を「__proto__・constructor・prototype を除外する」関数（isValidKey など）に置き換える。あるいは Object.prototype.hasOwnProperty.call(obj, key) で自分自身のプロパティだけを対象にし、target[key] の参照も自身のプロパティに限る。
+- 使用トークン量（判定）: 新規 6,094（入力 8 ／ キャッシュ作成 3,351 ／ 出力〔推定〕 2,735）、キャッシュ読込 79,117、総処理 85,211、リクエスト 4 回（出力の記録値 2,647）
+
+---
