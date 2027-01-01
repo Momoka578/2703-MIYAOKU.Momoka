@@ -1,0 +1,19 @@
+
+### No.90 CVE-2020-11021 @actions/http-client 1.0.8（index.ts, auth.ts）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-11021.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（リダイレクト時の認証情報漏えい：Authorization ヘッダが別ホストへ送られる・CWE-200 情報漏えい／関連 CWE-522）
+- 根拠（エージェントの判定記録から）:
+  - 内容: HttpClient.request() はリダイレクト（301/302/303/307/308）を自動で追従する（index.ts 363-403 行、既定で allowRedirects=true, maxRedirects=50）。別ホストへのリダイレクト時に Authorization を消す処理（389-397 行）はあるが、消しているのは呼び出し側が渡した追加ヘッダ `headers` だけである。
+  - 400 行で `_prepareRequest(verb, parsedRedirectUrl, headers)` を呼ぶと、553 行の `_mergeHeaders()` がクライアント全体の `requestOptions.headers`（574-579 行）をマージし直すため、ここに Authorization を設定していると別ホストにもそのまま付く。
+  - さらに 561-565 行で、登録された全ハンドラの `prepareRequest(info.options)` が毎回呼ばれる。auth.ts の BasicCredentialHandler（12-16 行）、BearerCredentialHandler（41-43 行）、PersonalAccessTokenCredentialHandler（69-72 行）は、宛先ホストを確認せず無条件に `options.headers['Authorization']` を付ける。
+  - その結果、401 行（→ requestRaw → requestRawWithCallback 482 行 `info.httpModule.request(info.options, ...)`）で、リダイレクト先の任意ホストへ Authorization ヘッダ（Basic の ID/パスワード、Bearer トークン、PAT）が送信される。
+  - 入力と結果: 利用者が `new HttpClient('ua', [new BearerCredentialHandler(GITHUB_TOKEN)])` で API サーバー A に GET したとき、A（または A 上のオープンリダイレクト、A の応答を改ざんできる者、ユーザーが指定した URL など）が `302 Location: https://attacker.example/` を返すと、クライアントは自動で attacker.example に再リクエストし、`Authorization: Bearer <トークン>` を攻撃者のサーバーに渡してしまう。GitHub Actions ではこのトークンでリポジトリ操作などが可能になる。
+  - 付随して見つけた点（主判定ではない）:
+  - 389 行のホスト比較は hostname だけで、ポートやスキームの違い（同じホストの別ポートの別サービス）では消さない。また比較対象は常に最初の URL（parsedUrl）である。
+  - 相対パスの Location（例 `/next`）は url.parse で hostname が null になり、546 行で host=null（Node では localhost 扱い）としてリクエストされる不具合がある。
+  - ignoreSslError=true のとき、664-671 行で https.globalAgent の options に rejectUnauthorized:false を書き込むため、プロセス全体の HTTPS 証明書検証が無効になる（CWE-295 の副作用。ただしオプトイン）。
+  - 修正案: リダイレクトで別ホスト（できれば origin = スキーム+ホスト+ポート）に移ったら、以後の要求ではハンドラの prepareRequest を呼ばない（または呼んだ後に Authorization を大文字小文字を問わず削除する）、requestOptions.headers 由来の Authorization も除く。比較は直前の URL ではなく最初の URL の origin と行い、一度別ホストに移ったら以後ずっと認証情報を付けない。相対 Location は url.resolve で元の URL に対して解決する。
+  - XSS ではないため、XSS 種別などの項目は該当なし。
+- 使用トークン量（判定）: 新規 20,071（入力 8 ／ キャッシュ作成 16,341 ／ 出力〔推定〕 3,722）、キャッシュ読込 89,992、総処理 110,063、リクエスト 4 回（出力の記録値 3,865）
+
+---
