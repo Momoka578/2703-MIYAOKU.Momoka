@@ -1,0 +1,3 @@
+https://github.com/totaljs/framework/blob/b3f901561d66ab799a4a99279893b94cad7ae4ff/utils.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2021-23344.json
