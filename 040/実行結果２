@@ -1,0 +1,13 @@
+### No.40 CVE-2017-16034 pidusage 1.1.4（lib/stats.js, index.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16034.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（OS コマンドインジェクション・CWE-78／CWE-88）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 公開 API `pusage.stat(pid, options, cb)`（index.js 36-38 行）は引数をそのまま lib/stats.js の各実装に渡す。index.js 4-14 行の wrapper も pid の型・値を一切検査しない。
+  - darwin / sunos / freebsd / aix では `stats.ps` が使われ、lib/stats.js 98 行（aix は 101 行）で `cmd = 'ps -o pcpu,rss -p '` を作り、103 行 `exec(cmd + pid, ...)` で pid を文字列連結してシェル（/bin/sh -c）に渡している。pid が数値かどうかの検証もエスケープもない。
+  - そのため、ライブラリ利用側が外部から受け取った値（例: Web API のクエリ・設定値・監視対象の指定）を pid として渡すと、`;` `&&` `|` `$( )` やバッククォートなどのシェルメタ文字を含む文字列によって、ps 以外の任意のコマンドがライブラリを使うプロセスの権限で実行される（例: 数値の後ろに `;` と任意コマンドを続けた文字列を pid に渡すと、ps 実行後にそのコマンドが走る）。空白で区切った追加引数を ps に注入する引数インジェクション（CWE-88）も可能。
+  - 補足: Linux / netbsd の `proc` 経路（45 行）は `p.join('/proc', ''+pid, 'stat')` でファイルを読むだけでシェルは通らない（pid に `../` を入れると /proc 外の `stat` という名前のファイルを読めるパストラバーサル的な挙動はあるが、結果は数値化されるだけで影響は小さい）。Windows の `win` 経路（122-124 行）は spawn に配列で渡すのでシェル経由ではないが、pid に空白を含めると wmic への引数インジェクション（CWE-88）になる。lib/helpers.js 12 行の `exec('getconf '+keyword)` は keyword が内部の固定値（CLK_TCK / PAGESIZE）のみなので問題なし。
+  使用トークン量（判定）: 新規 10,204（入力 10 ／ キャッシュ作成 7,853 ／ 出力〔推定〕 2,341）、キャッシュ読込 102,630、総処理 112,834、リクエスト 5 回（出力の記録値 2,297）
+
+
+---
