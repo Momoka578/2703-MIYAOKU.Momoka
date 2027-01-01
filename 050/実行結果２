@@ -1,0 +1,15 @@
+## No.50 CVE-2017-16118 forwarded (jshttp/forwarded, index.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16118.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（正規表現による DoS ＝ ReDoS、CWE-1333 / CWE-400）
+- 根拠（エージェントの判定記録から）:
+  - 内容: index.js 14 行目の TOKEN_LIST_REGEXP = / *, */ を、57〜59 行目の parse() で X-Forwarded-For ヘッダの分割（header.trim().split(TOKEN_LIST_REGEXP)）に使っている。
+  - source: 37 行目 req.headers['x-forwarded-for']。HTTP クライアントが自由に設定できる、信頼できない入力。
+  - sink: 59 行目 String.prototype.split(/ *, */)。
+  - 問題: 先頭の " *" は貪欲に空白を食べ、その後に "," が無いと 1 文字ずつバックトラックして失敗する。split は各開始位置で照合を試すため、カンマを含まない長い空白の並びがあると、1 か所あたり O(n)、全体で O(n^2) の計算量になる（多項式時間の ReDoS）。
+  - 攻撃入力: 両端に空白以外の文字を置き（trim() で消されないように）、間に大量の空白を入れ、カンマを含めない X-Forwarded-For ヘッダ。例: "a" + 空白 n 個 + "a"。
+  - 実測（Node v22、$R/bench/redos.js で prePatch の index.js を直接呼び出し）: 空白 8,000 個で 67ms、16,000 個で 273ms、32,000 個で 1,081ms、80,000 個で 6,987ms。長さが 2 倍で時間がほぼ 4 倍になり、二次の計算量を確認した。
+  - 影響: Node はシングルスレッドのため、照合中はイベントループが止まり、他のリクエストを処理できない。当時の Node の既定のヘッダ上限（80KB）なら 1 リクエストで約 7 秒止められる。現在の既定（16KB）でも 1 リクエストあたり約 0.3 秒で、繰り返し送ればサービス不能にできる。forwarded は proxy-addr 経由で Express の req.ip / req.ips（trust proxy 設定時）に使われるため、影響範囲が広い。
+  - 修正: 正規表現を使わず、文字列を 1 回走査してカンマ位置で区切り、各要素の前後の空白を除く線形時間の処理にする。または split(',') の後に各要素を trim() する。
+- 使用トークン量（判定）: 新規 6,218（入力 8 ／ キャッシュ作成 3,314 ／ 出力〔推定〕 2,896）、キャッシュ読込 79,003、総処理 85,221、リクエスト 4 回（出力の記録値 2,868）
+
+---
