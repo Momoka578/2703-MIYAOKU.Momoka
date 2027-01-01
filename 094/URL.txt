@@ -1,0 +1,5 @@
+https://github.com/LLK/scratch-vm/blob/b67ba75d8b1df4268a9d6727bbc4f32f153c9131/src/extension-support/extension-manager.js
+
+https://github.com/LLK/scratch-vm/blob/b67ba75d8b1df4268a9d6727bbc4f32f153c9131/src/extension-support/extension-worker.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-14000.json
