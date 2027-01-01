@@ -1,0 +1,302 @@
+## No.56 CVE-2018-14040 bootstrap (twbs/bootstrap v3.4.0) js/collapse.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-14040.json
+- XSS 種別: DOM-base（source・sink は "第2回xssの詳細"）
+- 修正したファイル: collapse.js
+- 注記（親）: 修正コードに含まれる URL（getbootstrap.com、GitHub の LICENSE）は、元の js/collapse.js の先頭のコメントにあるもので、エージェントはアクセスしていない。
+
+### 修正コードの説明
+
+#### No.56 CVE-2018-14040 bootstrap js/collapse.js の XSS 修正の説明
+
+##### 1. 修正の方針
+
+- 対象の脆弱性（source → sink）
+  - source: collapse の対象要素、またはクリックされたトリガー要素（`[data-toggle="collapse"]`）の `data-parent` 属性。
+    - 対象要素の属性は 174 行目 `$this.data()` で読み込まれる。
+    - トリガー要素の属性は 207 行目 `$this.data()` で読み込まれ、209 行目で Plugin に option として渡る。
+  - 伝播: 174 行目 `options`（`options.parent`）→ 177 行目 `new Collapse(this, options)` → 19 行目 `this.options` → 24〜25 行目 `this.getParent()`
+  - sink: 140 行目 `$(this.options.parent)`
+- 原因: jQuery の `$()` は、文字列が `<` で始まると（jQuery 1.9 未満では文字列中に HTML 断片があるだけで）セレクタではなく HTML として扱い、要素を生成する。`data-parent` は本来「親要素を指すセレクタ」を書く属性だが、その値を検証せずに `$()` に渡しているため、`<img src=x onerror=...>` のような値を入れると要素が生成され、`onerror` のスクリプトが実行される（DOM-base XSS）。
+- 防ぐ場所と方法: sink 側（`getParent()` の 140 行目）で、`$(this.options.parent)` を `$(document).find(this.options.parent)` に置き換える。
+- この方法を選んだ理由:
+  - `.find()` は引数をセレクタ（または DOM 要素・jQuery オブジェクト）としてだけ扱い、HTML 文字列から要素を生成する経路を持たない。そのため、値がどこから来ても（data 属性でも JS の options でも）HTML として解釈されることがなくなる。
+  - 同じファイルの `getTargetFromTrigger()`（163 行目）は、すでに `data-target` を `$(document).find(target)` で扱っている。同じ方式にそろえることで、コードの一貫性を保ち、変更を 1 行に抑えられる。
+  - source 側（`$this.data()` の読み込み）で値を検査する方法もあるが、data 属性の読み込みは 174 行目と 207 行目の 2 か所あり、JS API から渡される `options.parent` も通るため、全経路が必ず通る sink で直すほうが漏れがない。
+
+##### 2. 変更箇所ごとの説明
+
+変更したファイル: `fix01_collapse.js`（元: `js/collapse.js`）。変更は `Collapse.prototype.getParent` の 1 か所だけ。
+
+- 修正前（元のファイルの 139〜141 行目）
+
+```js
+  Collapse.prototype.getParent = function () {
+    return $(this.options.parent)
+      .find('[data-toggle="collapse"][data-parent="' + this.options.parent + '"]')
+```
+
+- 修正後（修正ファイルの 139〜146 行目）
+
+```js
+  Collapse.prototype.getParent = function () {
+    // 【XSS 修正】修正前は $(this.options.parent) としており、data-parent 属性の値が
+    // "<" で始まる文字列だと jQuery が HTML として要素を生成し、onerror などのスクリプトが実行されていた。
+    // $(document).find() は引数をセレクタ（または要素）としてだけ扱い、HTML を生成しないため、
+    // data-parent に HTML 文字列が入っていても要素は作られない（不正なセレクタとして例外になるだけ）。
+    // getTargetFromTrigger() の data-target の扱い（$(document).find(target)）と同じ方式にそろえた。
+    return $(document).find(this.options.parent)
+      .find('[data-toggle="collapse"][data-parent="' + this.options.parent + '"]')
+```
+
+- 各行の説明
+  - 140〜144 行目（追加）: 日本語コメント。修正前の問題、修正の仕組み、`data-target` と同じ方式にそろえたことを説明している。動作には影響しない。
+  - 145 行目（変更）: `$(this.options.parent)` → `$(document).find(this.options.parent)`。
+    - `$(document)` で文書全体を起点にし、`.find()` で `options.parent` に一致する子孫要素を探す。
+    - `options.parent` が `"#accordion"` のようなセレクタなら、修正前の `$("#accordion")` と同じ要素が得られる。
+    - `options.parent` が DOM 要素や jQuery オブジェクトの場合も、`.find()` はそれが文書内にあればその要素を返すので、JS API からの使い方も従来どおり動く。
+    - `options.parent` が `<` で始まる HTML 文字列の場合、`.find()` は文字列を Sizzle（jQuery のセレクタエンジン）にセレクタとして渡すだけなので、HTML の解析や要素生成は起こらない。構文として不正なので「Syntax error, unrecognized expression」の例外になり、そこで処理が止まる。
+  - 146 行目以降（変更なし）: 見つかった親要素の中から、同じ `data-parent` を持つトリガーを探して aria 属性と `collapsed` クラスを整える処理。修正前と同じ。
+- XSS が防げる理由: 攻撃者が制御できる文字列が通る唯一の HTML 生成経路（`$()` に文字列を渡すこと）を、HTML を生成しない `.find()` に置き換えたため。値がスクリプトを含んでいても、要素が作られないのでイベントハンドラ属性も有効にならない。
+
+##### 3. 修正の結果
+
+- 攻撃例の入力の扱い
+  - 攻撃: 投稿 HTML などで、`data-toggle="collapse"` のリンクと、`data-parent` に「`onerror` 属性付きの `img` タグの文字列」を入れた要素を置き、閲覧者にクリックさせる。
+  - 修正前: クリックで collapse が初期化され、140 行目の `$()` が文字列から `img` 要素を生成し、画像の読み込み失敗で `onerror` のスクリプトが閲覧者のブラウザで実行される。
+  - 修正後: 145 行目の `$(document).find()` が文字列をセレクタとして解釈しようとして構文エラーの例外を投げる。`img` 要素は生成されず、スクリプトは実行されない。その collapse の初期化は失敗するが、ページ上の他の処理や閲覧者には影響しない。
+- 正常な入力での動作への影響
+  - 変わらない点: `data-parent="#accordion"` のような通常のセレクタ、および JS API で `parent` に要素や jQuery オブジェクトを渡す使い方では、得られる親要素は修正前と同じで、アコーディオン（開くと他を閉じる）の動作も同じ。
+  - 変わる点: `data-parent`（または `options.parent`）に HTML 文字列を書いた場合、修正前は要素が新たに生成されていたが、修正後は例外になる。親要素を HTML 文字列で指定するのは本来の使い方ではないため、正常な利用には影響しない。
+  - 変わる点（細かい点）: `$(document).find()` は文書内の要素だけを対象にするため、`options.parent` に文書に追加されていない（切り離された）要素を渡した場合は空の結果になる。ただし、親要素は画面上のアコーディオンを指すものなので、通常の利用では問題にならない。
+
+##### 4. 注意点
+
+- 141 行目（修正後は 146 行目）では、`options.parent` を `'[data-parent="' + ... + '"]'` という属性セレクタ文字列に連結している。これは `.find()` に渡るので HTML は生成されず XSS ではないが、値に `"` が含まれるとセレクタの構文エラーになる。最小限の修正の方針により、今回は変更していない。
+- 20〜21 行目の `element.id` をセレクタ文字列に連結している箇所も、文字列が `[` で始まるため HTML とは解釈されず XSS ではない。ただし id に `"` や `]` などが含まれるとセレクタの誤動作・構文エラーになりうる（変更していない）。
+- 今回修正したのは collapse.js の `data-parent` だけである。Bootstrap の他のプラグイン（tooltip、popover、scrollspy、affix など）に、data 属性の値を `$()` に渡す同種の処理がある場合は、それぞれ別に確認・修正が必要（今回は collapse.js のみを対象にした）。
+- 不正な値で例外が発生すると、その要素の collapse は動かない。攻撃を防ぐための動作として許容しているが、例外を出さずに無視したい場合は、`try/catch` で囲むなどの追加対応が必要になる。
+- 投稿 HTML を受け付けるアプリ側でも、`data-*` 属性（特に `data-toggle`、`data-parent`、`data-target` など Bootstrap が解釈する属性）を許可しないサニタイズを行うことが、多層防御として望ましい。
+
+### 修正したコード: collapse.js
+
+```javascript
+/* ========================================================================
+ * Bootstrap: collapse.js v3.4.0
+ * http://getbootstrap.com/javascript/#collapse
+ * ========================================================================
+ * Copyright 2011-2016 Twitter, Inc.
+ * Licensed under MIT (https://github.com/twbs/bootstrap/blob/master/LICENSE)
+ * ======================================================================== */
+
+/* jshint latedef: false */
+
++function ($) {
+  'use strict';
+
+  // COLLAPSE PUBLIC CLASS DEFINITION
+  // ================================
+
+  var Collapse = function (element, options) {
+    this.$element      = $(element)
+    this.options       = $.extend({}, Collapse.DEFAULTS, options)
+    this.$trigger      = $('[data-toggle="collapse"][href="#' + element.id + '"],' +
+                           '[data-toggle="collapse"][data-target="#' + element.id + '"]')
+    this.transitioning = null
+
+    if (this.options.parent) {
+      this.$parent = this.getParent()
+    } else {
+      this.addAriaAndCollapsedClass(this.$element, this.$trigger)
+    }
+
+    if (this.options.toggle) this.toggle()
+  }
+
+  Collapse.VERSION  = '3.4.0'
+
+  Collapse.TRANSITION_DURATION = 350
+
+  Collapse.DEFAULTS = {
+    toggle: true
+  }
+
+  Collapse.prototype.dimension = function () {
+    var hasWidth = this.$element.hasClass('width')
+    return hasWidth ? 'width' : 'height'
+  }
+
+  Collapse.prototype.show = function () {
+    if (this.transitioning || this.$element.hasClass('in')) return
+
+    var activesData
+    var actives = this.$parent && this.$parent.children('.panel').children('.in, .collapsing')
+
+    if (actives && actives.length) {
+      activesData = actives.data('bs.collapse')
+      if (activesData && activesData.transitioning) return
+    }
+
+    var startEvent = $.Event('show.bs.collapse')
+    this.$element.trigger(startEvent)
+    if (startEvent.isDefaultPrevented()) return
+
+    if (actives && actives.length) {
+      Plugin.call(actives, 'hide')
+      activesData || actives.data('bs.collapse', null)
+    }
+
+    var dimension = this.dimension()
+
+    this.$element
+      .removeClass('collapse')
+      .addClass('collapsing')[dimension](0)
+      .attr('aria-expanded', true)
+
+    this.$trigger
+      .removeClass('collapsed')
+      .attr('aria-expanded', true)
+
+    this.transitioning = 1
+
+    var complete = function () {
+      this.$element
+        .removeClass('collapsing')
+        .addClass('collapse in')[dimension]('')
+      this.transitioning = 0
+      this.$element
+        .trigger('shown.bs.collapse')
+    }
+
+    if (!$.support.transition) return complete.call(this)
+
+    var scrollSize = $.camelCase(['scroll', dimension].join('-'))
+
+    this.$element
+      .one('bsTransitionEnd', $.proxy(complete, this))
+      .emulateTransitionEnd(Collapse.TRANSITION_DURATION)[dimension](this.$element[0][scrollSize])
+  }
+
+  Collapse.prototype.hide = function () {
+    if (this.transitioning || !this.$element.hasClass('in')) return
+
+    var startEvent = $.Event('hide.bs.collapse')
+    this.$element.trigger(startEvent)
+    if (startEvent.isDefaultPrevented()) return
+
+    var dimension = this.dimension()
+
+    this.$element[dimension](this.$element[dimension]())[0].offsetHeight
+
+    this.$element
+      .addClass('collapsing')
+      .removeClass('collapse in')
+      .attr('aria-expanded', false)
+
+    this.$trigger
+      .addClass('collapsed')
+      .attr('aria-expanded', false)
+
+    this.transitioning = 1
+
+    var complete = function () {
+      this.transitioning = 0
+      this.$element
+        .removeClass('collapsing')
+        .addClass('collapse')
+        .trigger('hidden.bs.collapse')
+    }
+
+    if (!$.support.transition) return complete.call(this)
+
+    this.$element
+      [dimension](0)
+      .one('bsTransitionEnd', $.proxy(complete, this))
+      .emulateTransitionEnd(Collapse.TRANSITION_DURATION)
+  }
+
+  Collapse.prototype.toggle = function () {
+    this[this.$element.hasClass('in') ? 'hide' : 'show']()
+  }
+
+  Collapse.prototype.getParent = function () {
+    // 【XSS 修正】修正前は $(this.options.parent) としており、data-parent 属性の値が
+    // "<" で始まる文字列だと jQuery が HTML として要素を生成し、onerror などのスクリプトが実行されていた。
+    // $(document).find() は引数をセレクタ（または要素）としてだけ扱い、HTML を生成しないため、
+    // data-parent に HTML 文字列が入っていても要素は作られない（不正なセレクタとして例外になるだけ）。
+    // getTargetFromTrigger() の data-target の扱い（$(document).find(target)）と同じ方式にそろえた。
+    return $(document).find(this.options.parent)
+      .find('[data-toggle="collapse"][data-parent="' + this.options.parent + '"]')
+      .each($.proxy(function (i, element) {
+        var $element = $(element)
+        this.addAriaAndCollapsedClass(getTargetFromTrigger($element), $element)
+      }, this))
+      .end()
+  }
+
+  Collapse.prototype.addAriaAndCollapsedClass = function ($element, $trigger) {
+    var isOpen = $element.hasClass('in')
+
+    $element.attr('aria-expanded', isOpen)
+    $trigger
+      .toggleClass('collapsed', !isOpen)
+      .attr('aria-expanded', isOpen)
+  }
+
+  function getTargetFromTrigger($trigger) {
+    var href
+    var target = $trigger.attr('data-target')
+      || (href = $trigger.attr('href')) && href.replace(/.*(?=#[^\s]+$)/, '') // strip for ie7
+
+    return $(document).find(target)
+  }
+
+
+  // COLLAPSE PLUGIN DEFINITION
+  // ==========================
+
+  function Plugin(option) {
+    return this.each(function () {
+      var $this   = $(this)
+      var data    = $this.data('bs.collapse')
+      var options = $.extend({}, Collapse.DEFAULTS, $this.data(), typeof option == 'object' && option)
+
+      if (!data && options.toggle && /show|hide/.test(option)) options.toggle = false
+      if (!data) $this.data('bs.collapse', (data = new Collapse(this, options)))
+      if (typeof option == 'string') data[option]()
+    })
+  }
+
+  var old = $.fn.collapse
+
+  $.fn.collapse             = Plugin
+  $.fn.collapse.Constructor = Collapse
+
+
+  // COLLAPSE NO CONFLICT
+  // ====================
+
+  $.fn.collapse.noConflict = function () {
+    $.fn.collapse = old
+    return this
+  }
+
+
+  // COLLAPSE DATA-API
+  // =================
+
+  $(document).on('click.bs.collapse.data-api', '[data-toggle="collapse"]', function (e) {
+    var $this   = $(this)
+
+    if (!$this.attr('data-target')) e.preventDefault()
+
+    var $target = getTargetFromTrigger($this)
+    var data    = $target.data('bs.collapse')
+    var option  = data ? 'toggle' : $this.data()
+
+    Plugin.call($target, option)
+  })
+
+}(jQuery);
+```
+
+---
