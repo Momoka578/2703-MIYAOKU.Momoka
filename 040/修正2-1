@@ -1,0 +1,487 @@
+## No.40 CVE-2017-16034 pidusage 1.1.4（lib/stats.js, index.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16034.json
+- 判定（第2回）: 脆弱性あり（OS コマンドインジェクション・CWE-78／CWE-88）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある OS コマンドインジェクション（CWE-78 / CWE-88）と、「補足」の Windows の経路（wmic）での引数インジェクション（CWE-88）。/proc の経路での pid によるパスの操作は直してよい。
+- 修正したファイル: index.js、stats.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 50,576（入力 12 ／ キャッシュ作成 27,737 ／ 出力〔推定〕 22,827）、キャッシュ読込 179,491、総処理 230,067、リクエスト 6 回（出力の記録値 22,666）
+  - うちコード（取得・読解を含む）: 新規 30,579（入力 6 ／ キャッシュ作成 16,807 ／ 出力〔推定〕 13,766）、キャッシュ読込 64,758、総処理 95,337、リクエスト 3 回（出力の記録値 13,786）
+  - うち説明: 新規 19,997（入力 6 ／ キャッシュ作成 10,930 ／ 出力〔推定〕 9,061）、キャッシュ読込 114,733、総処理 134,730、リクエスト 3 回（出力の記録値 8,880）
+
+### 修正コードの説明
+
+#### No.40 CVE-2017-16034 pidusage 1.1.4（lib/stats.js, index.js）の修正の説明
+
+修正ファイル:
+- `fix01_stats.js`（元: `lib/stats.js`）
+- `fix01_index.js`（元: `index.js`）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性
+1. **OS コマンドインジェクション（CWE-78）**: darwin / sunos / freebsd / aix の `stats.ps` が、`'ps -o pcpu,rss -p ' + pid` という文字列を `child_process.exec`（内部で `/bin/sh -c` を起動する）に渡している。pid に `;` `&&` `|` `$( )` やバッククォートが入ると、ps 以外のコマンドが実行される。
+2. **ps への引数インジェクション（CWE-88）**: 同じ箇所で、pid に空白を入れると ps に別のオプションを追加できる。
+3. **wmic への引数インジェクション（CWE-88、補足の指摘）**: Windows の `stats.win` が、`'PROCESS ' + pid + ' get ...'` を空白で `split(' ')` して spawn に渡している。シェルは通らないが、pid の中の空白で wmic への引数が増える。
+4. **/proc 経路のパスの操作（直してよいとされた指摘）**: Linux / netbsd の `stats.proc_calc` が `p.join('/proc', ''+pid, 'stat')` で読むファイルを決めているため、pid に `../` を入れると /proc の外の `stat` という名前のファイルを読める。入口の検証で同時に防げるので、これも直した。
+
+##### どこで、どのように防ぐか
+2 段構えにした。
+
+- **(A) 入口での検証（index.js）**: 公開 API `pusage.stat(pid, options, cb)` は、OS に関係なく必ず `wrapper` が返す関数を通る。そこで pid を「0 以上の整数（number）」か「数字だけの文字列」に限って受け付け、整数（number）に正規化してから OS ごとの実装に渡す。それ以外は、コマンドもファイルの読み込みもせずに、コールバックにエラーを返す。これで ps・wmic・/proc の 3 つの経路すべてに、数字だけの値しか届かなくなる。
+- **(B) シェルを通さない・引数を分割しない（lib/stats.js）**: ps は `exec`（シェル経由・文字列連結）をやめて `execFile('ps', [...])`（シェルを起動せず、引数を配列で渡す）にした。wmic は文字列を `split(' ')` するのをやめ、最初から配列で引数を作るようにした。pid は常に argv の 1 要素としてだけ渡る。
+
+##### この方法を選んだ理由
+- コマンドインジェクションの根本の原因は「外部から来る値をシェルのコマンド文字列に連結していること」なので、(B) でシェルを使わない形にするのが最も確実である。エスケープ（シングルクォートで囲むなど）は OS やシェルの違いで漏れが出やすいので使わなかった。
+- ただし (B) だけでは、pid が引数の 1 要素であっても、ps の `-p` に任意の文字列（例: カンマや空白で区切った複数の pid）が渡り、/proc の経路のパスの操作も残る。また Windows では、プログラムごとに引数の解釈が違う（wmic は独自に引数を解析する）ため、配列で渡すだけで十分とは言い切れない。そこで、pid は本来ただの整数なので、入口 (A) で整数以外を拒否する許可リスト型の検証を入れた。
+- 検証を `index.js` の `wrapper` 1 か所に置いたのは、公開 API のすべての経路（ps / win / proc）がここを通るからである。OS ごとの実装に同じ検証を 3 回書くより、修正が小さく、漏れも出にくい。
+- 判定時のメモの `parseInt` だけだと、`parseInt('1; rm -rf ~')` が `1` になるように、後ろに付いた攻撃の文字列を黙って捨てて処理を続けてしまう。不正な入力に気づけるように、正規表現 `/^[0-9]+$/` で「全体が数字だけ」のときだけ受け付け、それ以外はエラーにした。
+
+#### 2. 変更箇所ごとの説明
+
+##### 2-1. index.js: pid を検証する関数を追加（修正後 4〜19 行。元のコードには無い）
+
+修正前: なし（`index.js` の 1〜2 行の `require` の直後）
+
+修正後:
+```js
+// 【修正】Number.MAX_SAFE_INTEGER と同じ値（古い Node でも使えるよう数値で書く）。
+// この上限以下の整数は String() すると必ず数字だけの文字列になる（1e+21 のような指数表記にならない）。
+var MAX_PID = 9007199254740991
+
+// 【修正】pid を検証して整数に正規化する関数を追加。
+// ...
+function normalizePid(pid) {
+  if(typeof pid == 'string' && /^[0-9]+$/.test(pid))
+    pid = parseInt(pid, 10)
+
+  if(typeof pid != 'number' || pid !== Math.floor(pid) || pid < 0 || pid > MAX_PID)
+    return null
+
+  return pid
+}
+```
+
+各行の働き:
+- 6 行 `var MAX_PID = 9007199254740991`: 受け付ける pid の上限。`Number.MAX_SAFE_INTEGER` と同じ値だが、このライブラリは古い Node も対象にしているので（`var` だけで書かれている）、定数で書いた。この範囲の整数は `String()` で必ず `0-9` だけの文字列になる。`1e21` 以上の数は `"1e+21"` のような表記になるので、上限で除外する。
+- 12〜13 行: pid が文字列で、**全体が** 数字（0-9）だけのときに限り、10 進数として `parseInt` する。`"1234"` は `1234` になる。`"1; touch /tmp/x"` や `"1 -A"`、`"../../etc"` は正規表現に合わないので変換されず、文字列のまま次の検査に進む。
+- 15〜16 行: number 型でない（変換されなかった文字列、配列、オブジェクト、null、undefined など）、整数でない（小数・NaN。`NaN !== Math.floor(NaN)` は真になる）、負数、上限を超える（Infinity を含む）のどれかなら `null`（不正）を返す。
+- 18 行: 検証に通った整数を返す。
+
+##### 2-2. index.js: wrapper で pid を検証してから実装に渡す（元 13 行 → 修正後 30〜46 行）
+
+修正前（元 13 行）:
+```js
+    return stats[stat_type](pid, options, cb)
+```
+
+修正後（30〜46 行）:
+```js
+    var safePid = normalizePid(pid)
+
+    if(safePid === null) {
+      var err = new TypeError('[pidusage] pid must be a non-negative integer (got ' + typeof pid + ')')
+
+      if(typeof cb == 'function')
+        process.nextTick(function() { cb(err, null) })
+
+      return
+    }
+
+    return stats[stat_type](safePid, options, cb)
+```
+（実際のファイルでは各所に `// 【修正】` のコメントがある）
+
+各行の働き:
+- 32 行: 2-1 の関数で pid を検証・正規化する。
+- 34〜43 行: 不正なら、`stats.ps` / `stats.win` / `stats.proc` のどれも呼ばずに終わる。つまり ps・wmic の起動も、/proc のファイルの読み込みも起きない。
+  - 36 行: エラーは `TypeError`。メッセージに入力値そのものは入れず、`typeof pid` だけを入れる。攻撃者が決めた文字列（改行などを含みうる）がそのままアプリのログに書かれるのを避けるためである。
+  - 39〜40 行: コールバックは `process.nextTick` で非同期に呼ぶ。元のコードでは、ps の失敗や /proc の読み込みの失敗も非同期でコールバックに返るので、呼び出し側から見た順序（`stat()` から戻った後でコールバックが呼ばれる）を変えないためである。`cb` が関数でないときは呼ばない（例外で落ちないようにする）。
+- 46 行: 検証済みの整数 `safePid` だけを OS ごとの実装に渡す。元の `pid`（文字列のままかもしれない値）は渡さない。
+
+防げる理由: 公開 API `exports.stat` は `pusage[platform]`（= `wrapper(...)` が返す関数）しか呼ばないので（修正後 69〜71 行、元のコードの 36〜38 行と同じ）、darwin / sunos / freebsd / aix / win / linux / netbsd のすべてで、実装に届く pid は 0 以上の整数だけになる。整数を文字列にしたものは数字だけなので、シェルのメタ文字・空白・`/`・`.` が入る余地がない。
+
+##### 2-3. lib/stats.js: exec を execFile に替える（元 4 行 → 修正後 4〜6 行）
+
+修正前:
+```js
+var exec = require('child_process').exec
+```
+
+修正後:
+```js
+// 【修正】シェル（/bin/sh -c）を経由してコマンド文字列を実行する exec をやめ、
+// 実行ファイル名と引数の配列を分けて渡す（シェルを起動しない）execFile を使う
+var execFile = require('child_process').execFile
+```
+
+- `exec` は渡された文字列を `/bin/sh -c` に渡すので、文字列の中のシェルのメタ文字が解釈される。`execFile` は指定した実行ファイルを直接起動し（PATH から探すのは exec と同じ）、引数は配列の要素ごとにそのまま argv になる。`lib/stats.js` の中で `exec` を使っていたのは ps の 1 か所だけなので、`exec` の読み込みは削除した。
+
+##### 2-4. lib/stats.js: ps の起動（元 98〜103 行 → 修正後 100〜110 行）
+
+修正前:
+```js
+    var cmd = 'ps -o pcpu,rss -p '
+
+    if(os.platform() == 'aix')
+      cmd = 'ps -o pcpu,rssize -p ' //this one could work on other platforms
+
+    exec(cmd + pid, function(err, stdout, stderr) {
+```
+
+修正後:
+```js
+    var args = ['-o', 'pcpu,rss', '-p', String(pid)]
+
+    if(os.platform() == 'aix')
+      args = ['-o', 'pcpu,rssize', '-p', String(pid)] //this one could work on other platforms
+
+    execFile('ps', args, function(err, stdout, stderr) {
+```
+（100〜103 行と 109 行に `// 【修正】` のコメントがある）
+
+- 104 行: ps に渡す引数を配列で作る。`String(pid)` は配列の 1 要素なので、中に空白や `;` があっても 1 個の引数のまま `-p` の値として ps に渡る。
+- 106〜107 行: aix のときの出力項目（`rssize`）の違いは元のコードと同じ。配列の形に直しただけ。
+- 110 行: `execFile('ps', args, ...)` で、シェルを起動せずに ps を直接起動する。コールバックの引数（err, stdout, stderr）と、0 以外の終了コードで err になる点は exec と同じなので、111 行以降の出力の解析は変えていない。
+
+防げる理由: シェルが起動されないので、`;` `&&` `|` `$( )` やバッククォートは単なる文字として ps に渡るだけで、別のコマンドは実行されない。また引数は配列の要素の単位で決まるので、pid の中の空白で ps のオプション（`-A` など）を増やすこともできない。さらに 2-2 の検証で、ここに届く pid は整数だけになっている。
+
+##### 2-5. lib/stats.js: wmic の起動（元 122〜124 行 → 修正後 129〜137 行）
+
+修正前:
+```js
+    var args = 'PROCESS ' + pid + ' get workingsetsize,usermodetime,kernelmodetime'
+
+    var wmic = spawn('wmic', args.split(' '), {detached: true})
+```
+
+修正後:
+```js
+    var argv = ['PROCESS', String(pid), 'get', 'workingsetsize,usermodetime,kernelmodetime']
+    var args = argv.join(' ')
+
+    var wmic = spawn('wmic', argv, {detached: true})
+```
+（129〜131 行、133 行、136 行に `// 【修正】` のコメントがある）
+
+- 132 行: wmic への引数を最初から配列で作る。元のコードと同じ 4 個の引数（`PROCESS`、pid、`get`、取得する項目）になる。
+- 134 行: `args` は、エラー時のメッセージ（修正後 152 行、161 行。元 139 行、148 行）で `wmic PROCESS 1234 get ...` の形で表示するためだけに残した。表示の内容は元のコードと同じで、実行には使わない。
+- 137 行: `args.split(' ')` ではなく配列 `argv` を spawn に渡す。
+
+防げる理由: 元のコードは、pid を連結した文字列を空白で分割していたので、pid の中の空白の数だけ wmic への引数が増えた（例: pid に `1 get commandline` を入れると、別の get 句が付け加わる）。修正後は pid が常に 1 個の引数なので、pid の中身で引数の数や構成が変わることはない。さらに 2-2 の検証で、ここに届く pid は整数だけになっている。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+| 入力（pid） | 修正前 | 修正後 |
+|---|---|---|
+| `"1; touch /tmp/pwned"`（darwin など ps の経路） | シェルが `ps -o pcpu,rss -p 1` の後に `touch /tmp/pwned` を実行する | `normalizePid` が `null` を返し、`TypeError: [pidusage] pid must be a non-negative integer (got string)` がコールバックに返る。ps も touch も実行されない |
+| `"1 && id"`、`"$(id)"`、`` "`id`" ``、`"1 \| nc ..."` | シェルが解釈して任意のコマンドが実行される | 同上（エラーを返すだけ） |
+| `"1 -o args"` など、空白で ps のオプションを足す入力（CWE-88） | ps に余分なオプションが渡る | 同上（エラーを返すだけ） |
+| `"1 get commandline"` など（Windows の wmic の経路、CWE-88） | wmic への引数が増える | 同上（エラーを返すだけ） |
+| `"../../tmp/x"`（Linux / netbsd の /proc の経路） | `/tmp/x/stat` を読もうとする | 同上（エラーを返すだけ）。ファイルは読まない |
+
+仮に入口の検証を通らない呼び方（後述の `lib/stats.js` を直接呼ぶ場合）をしても、ps と wmic の経路では pid は 1 個の引数としてしか渡らないので、シェルのコマンドの実行や、オプションの追加はできない（ps は「不正な pid」としてエラーで終わる）。
+
+##### 正常な入力での動作への影響
+変わらない点:
+- `pusage.stat(1234, cb)`、`pusage.stat(1234, {childrens: true}, cb)`、`pusage.stat(process.pid, cb)` のように整数を渡す通常の使い方は、元のコードと同じコマンド（`ps -o pcpu,rss -p 1234`、`wmic PROCESS 1234 get ...`）・同じファイル（`/proc/1234/stat`）を使い、同じ結果を返す。
+- `"1234"` のように数字だけの文字列を渡す使い方も、整数 `1234` に変換して同じように動く。`history` のキーも `"1234"` のままである（オブジェクトのキーは文字列になるため）。
+- ps の出力の解析、エラー時の挙動（ps が失敗したら err を返す）、wmic のエラーメッセージの文面は変えていない。
+
+変わる点:
+- 整数として正しくない pid（記号・空白を含む文字列、小数、負数、NaN、配列、`new Number(1)` のようなオブジェクト、前後に空白のある `" 123 "` など）は、ps・wmic・/proc を使う前に `TypeError` でエラーになる。元のコードでは、こうした値でも ps の出力の 1 行目だけを返すなど、偶然動く場合があった（例: 配列 `[1, 2]` は `-p 1,2` になっていた）が、どれも本来の使い方ではない。
+- pid が不正なときに `cb` が渡されていなければ、何もせずに終わる（元のコードでは後で例外になる場合があった）。
+
+#### 4. 注意点
+
+- **XSS について**: この対象は HTML を出力しない Node.js のライブラリで、判定の記録でも XSS（CWE-79）の指摘はない。XSS は今回の作業の対象外なので、それに当たる修正はしていない。
+- **lib/helpers.js の `exec('getconf ' + keyword)`**: 判定の記録で、keyword が内部の固定値（CLK_TCK / PAGESIZE）だけなので問題なしとされた箇所である。外部の値が入らないので直していない（ファイルも変更していない）。
+- **`lib/stats.js` を直接呼ぶ場合**: 入口の検証は公開 API（`index.js` の `stat`）に置いた。ライブラリの利用者が内部モジュール `require('pidusage/lib/stats')` を直接読み込んで `proc` / `ps` / `win` を呼ぶと、検証を通らない。その場合も、ps と wmic の経路は 2-4・2-5 の修正でシェルのコマンドの実行と引数の追加はできないが、/proc の経路（`proc_calc` の `p.join('/proc', ''+pid, 'stat')`）では `../` によるパスの操作が残る。内部モジュールは公開 API ではないので、検証を 3 か所に重ねて書くことはしなかった。内部モジュールも直接使われうるなら、`normalizePid` を `lib/stats.js` 側にも置き、各実装の先頭で呼ぶのがよい。
+- **`exports.unmonitor(pid)`**: `history` から消すだけでコマンドやファイルには使わないので、検証を入れていない。`"0123"` のように先頭に 0 が付いた文字列で `stat` を呼ぶと、`history` のキーは `"123"` になるので、`unmonitor("0123")` では消えない（ふつうの数値・数字の文字列なら問題ない）。
+- **受け付ける pid の範囲**: 0 も受け付ける（Windows の System Idle Process の pid が 0 のため。数字だけなので安全上の問題はない）。上限は `Number.MAX_SAFE_INTEGER`。実際の OS の pid の上限（Linux なら通常 4194304 以下）より大きいが、数字だけの文字列になることを保証するための上限なので、存在しない pid は ps や /proc の読み込みのエラーとして、元のコードと同じように返る。
+- **Windows の引数の渡し方**: Windows では、Node が配列の引数を 1 本のコマンドラインに組み立て（空白を含む要素は引用符で囲む）、wmic がそれを独自に解析する。wmic の解析の仕方までは保証できないので、Windows の経路の安全性は、主に入口の整数の検証（2-2）で担保している。
+- 元のコードの、修正と関係しない不具合（ps の出力が 1 行しかないときに `stdout.split(os.EOL)[1]` が `undefined` になって例外になる、など）は、今回の脆弱性の修正の対象外なので変えていない。
+
+### 修正したコード: index.js
+
+```javascript
+var os = require('os')
+var stats = require('./lib/stats')
+
+// 【修正】Number.MAX_SAFE_INTEGER と同じ値（古い Node でも使えるよう数値で書く）。
+// この上限以下の整数は String() すると必ず数字だけの文字列になる（1e+21 のような指数表記にならない）。
+var MAX_PID = 9007199254740991
+
+// 【修正】pid を検証して整数に正規化する関数を追加。
+// 受け付けるのは、0 以上 MAX_PID 以下の整数の number か、数字（0-9）だけからなる文字列のみ。
+// それ以外（; & | $ ` 空白 / . などを含む文字列、小数、負数、NaN、Infinity、配列・オブジェクトなど）は null を返す。
+function normalizePid(pid) {
+  if(typeof pid == 'string' && /^[0-9]+$/.test(pid))
+    pid = parseInt(pid, 10)
+
+  if(typeof pid != 'number' || pid !== Math.floor(pid) || pid < 0 || pid > MAX_PID)
+    return null
+
+  return pid
+}
+
+var wrapper = function(stat_type) {
+
+  return function(pid, options, cb) {
+
+    if(typeof options == 'function') {
+      cb = options
+      options = {}
+    }
+
+    // 【修正】OS ごとの実装（ps / wmic / /proc）に渡す前に、公開 API の入口で pid を検証する。
+    // 整数として正しくない pid は、コマンドの引数にもファイルのパスにも使わず、コールバックにエラーを返して終わる。
+    var safePid = normalizePid(pid)
+
+    if(safePid === null) {
+      // 【修正】エラーメッセージには入力値そのものを入れない（攻撃者が決めた文字列がログに混ざるのを避ける）
+      var err = new TypeError('[pidusage] pid must be a non-negative integer (got ' + typeof pid + ')')
+
+      // 【修正】ほかのエラー（ps や /proc の読み込みの失敗）と同じく、コールバックは非同期で呼ぶ
+      if(typeof cb == 'function')
+        process.nextTick(function() { cb(err, null) })
+
+      return
+    }
+
+    // 【修正】検証・正規化した pid だけを OS ごとの実装に渡す
+    return stats[stat_type](safePid, options, cb)
+  }
+}
+
+var pusage = {
+  darwin: wrapper('ps'),
+  sunos: wrapper('ps'),
+  freebsd: wrapper('ps'),
+  netbsd: wrapper('proc'),
+  win: wrapper('win'),
+  linux: wrapper('proc'),
+  aix: wrapper('ps'),
+  unsupported: function(pid, options, cb) {
+    cb = typeof options == 'function' ? options : cb
+
+    cb(new Error(os.platform() + ' is not supported yet, please fire an issue (https://github.com/soyuka/pidusage)'))
+  }
+}
+
+var platform = os.platform();
+platform = platform.match(/^win/) ? 'win' : platform; //nor is windows a winner...
+platform = pusage[platform] ? platform : 'unsupported';
+
+exports.stat = function() {
+  pusage[platform].apply(stats, [].slice.call(arguments));
+};
+
+exports.unmonitor = function(pid) {
+  delete stats.history[pid];
+};
+
+exports._history = stats.history;
+```
+
+### 修正したコード: stats.js
+
+```javascript
+var os = require('os')
+var fs = require('fs')
+var p = require('path')
+// 【修正】シェル（/bin/sh -c）を経由してコマンド文字列を実行する exec をやめ、
+// 実行ファイル名と引数の配列を分けて渡す（シェルを起動しない）execFile を使う
+var execFile = require('child_process').execFile
+var spawn = require('child_process').spawn
+var helpers = require('./helpers')
+var format = require('util').format
+
+var stats = {
+  history: {},
+  cpu: null, //used to store cpu informations
+  proc: function(pid, options, done) {
+    var self = this
+
+    if(this.cpu !== null) {
+      fs.readFile('/proc/uptime', 'utf8', function(err, uptime) {
+        if(err)
+          return done(err, null)
+
+        if(uptime === undefined) {
+          console.error("[pidusage] We couldn't find uptime from /proc/uptime")
+          self.cpu.uptime = os.uptime()
+        } else {
+          self.cpu.uptime = uptime.split(' ')[0]
+        }
+
+        return self.proc_calc(pid, options, done)
+      })
+    } else {
+      helpers.cpu(function(err, cpu) {
+        if(err)
+          return done(err, null)
+
+        self.cpu = cpu
+        return self.proc_calc(pid, options, done)
+      })
+    }
+  },
+  proc_calc: function(pid, options, done) {
+    var history = this.history[pid] ? this.history[pid] : {}
+    var cpu = this.cpu
+    var self = this
+
+    //Arguments to path.join must be strings
+    fs.readFile(p.join('/proc', ''+pid, 'stat'), 'utf8', function(err, infos) {
+
+      if(err)
+        return done(err, null)
+
+      //https://github.com/arunoda/node-usage/commit/a6ca74ecb8dd452c3c00ed2bde93294d7bb75aa8
+      //preventing process space in name by removing values before last ) (pid (name) ...)
+      var index = infos.lastIndexOf(')')
+      infos = infos.substr(index + 2).split(' ')
+
+      //according to http://man7.org/linux/man-pages/man5/proc.5.html (index 0 based - 2)
+      //In kernels before Linux 2.6, start was expressed in jiffies. Since Linux 2.6, the value is expressed in clock ticks
+      var stat = {
+          utime: parseFloat(infos[11]),
+          stime: parseFloat(infos[12]),
+          cutime: parseFloat(infos[13]),
+          cstime: parseFloat(infos[14]),
+          start: parseFloat(infos[19]) / cpu.clock_tick,
+          rss: parseFloat(infos[21])
+      }
+
+      //http://stackoverflow.com/questions/16726779/total-cpu-usage-of-an-application-from-proc-pid-stat/16736599#16736599
+
+      var childrens = options.childrens ? stat.cutime + stat.cstime : 0
+
+      var total = stat.stime - (history.stime || 0) + stat.utime - (history.utime || 0) + childrens
+
+      total = total / cpu.clock_tick
+
+      //time elapsed between calls
+      var seconds = history.uptime !== undefined ? cpu.uptime - history.uptime : stat.start - cpu.uptime
+      seconds = Math.abs(seconds)
+      seconds = seconds === 0 ? 1 : seconds //we sure can't divide through 0
+
+      self.history[pid] = stat
+      self.history[pid].uptime = cpu.uptime
+
+      return done(null, {
+        cpu: (total / seconds) * 100,
+        memory: stat.rss * cpu.pagesize
+      })
+    })
+  },
+  /**
+   * Get pid informations through ps command
+   * @param  {int}   pid
+   * @return  {Function} done (err, stat)
+   * on os x skip headers with pcpu=,rss=
+   * on linux it could be --no-header
+   * on solaris 11 can't figure out a way to do this properly so...
+   */
+  ps: function(pid, options, done) {
+
+    // 【修正】コマンド文字列に pid を連結してシェルに渡すのをやめ、ps の引数を配列で組み立てる。
+    // pid は String() で argv の 1 要素としてだけ ps に渡るので、; && | $( ) ` などの
+    // シェルのメタ文字は解釈されず、空白で別の引数（ps のオプション）に分かれることもない。
+    // （pid が 0 以上の整数であることは index.js の入口で検証済み）
+    var args = ['-o', 'pcpu,rss', '-p', String(pid)]
+
+    if(os.platform() == 'aix')
+      args = ['-o', 'pcpu,rssize', '-p', String(pid)] //this one could work on other platforms
+
+    // 【修正】exec(cmd + pid, ...) をやめ、execFile('ps', args, ...) で ps を直接起動する
+    execFile('ps', args, function(err, stdout, stderr) {
+      if(err)
+        return done(err, null)
+
+      stdout = stdout.split(os.EOL)[1]
+      stdout = stdout.replace(/^\s+/, '').replace(/\s\s+/g, ' ').split(' ')
+
+      return done(null, {
+        cpu: parseFloat(stdout[0].replace(',', '.')),
+        memory: parseFloat(stdout[1]) * 1024
+      })
+    })
+  },
+  /**
+   * This is really in a beta stage
+   */
+  win: function(pid, options, done) {
+    var history = this.history[pid] ? this.history[pid] : {}
+		//  http://social.msdn.microsoft.com/Forums/en-US/469ec6b7-4727-4773-9dc7-6e3de40e87b8/cpu-usage-in-for-each-active-process-how-is-this-best-determined-and-implemented-in-an?forum=csharplanguage
+    // 【修正】引数を 1 本の文字列で作って空白で split するのをやめ、最初から配列で作る。
+    // pid は String() で 1 個の引数としてだけ wmic に渡るので、pid の中の空白で
+    // wmic への別の引数（get 句やスイッチなど）が増えることはない。
+    var argv = ['PROCESS', String(pid), 'get', 'workingsetsize,usermodetime,kernelmodetime']
+    // 【修正】args はエラーメッセージに表示するための文字列としてだけ残す（実行には使わない）
+    var args = argv.join(' ')
+
+    // 【修正】args.split(' ') ではなく、配列 argv をそのまま渡す
+    var wmic = spawn('wmic', argv, {detached: true})
+    var stdout = ''
+    var stderr = ''
+    var self = this
+    var uptime = os.uptime()
+
+    wmic.stdout.on('data', function(d) {
+     stdout += d.toString()
+    })
+
+    wmic.stderr.on('data', function(d) {
+      stderr += d.toString()
+    })
+
+    wmic.on('error', function(err) {
+      console.error('[pidusage] Command "wmic ' + args + '" failed with error %s', err)
+    })
+
+    wmic.on('close', function(code) {
+      stdout = stdout.trim()
+      stderr = stderr.trim()
+
+      if(!stdout || code !== 0) {
+        var error = format('%s Wmic errored, please open an issue on https://github.com/soyuka/pidusage with this message.%s', new Date().toString(), os.EOL)
+        error += format('Command was "wmic %s" %s System informations: %s - release: %s %s - type %s %s', args, os.EOL, os.EOL, os.release(), os.EOL, os.type(), os.EOL)
+        stderr = error + (stderr ? format('Wmic reported the following error: %s.', stderr) : 'Wmic reported no errors (stderr empty).')
+        stderr = format('%s%s%sWmic exited with code %d.', os.EOL, stderr, os.EOL, code)
+        stderr = format('%s%sStdout was %s', stderr, os.EOL, stdout ? stdout : 'empty')
+
+        return done(new Error(stderr, null))
+      }
+
+      stdout = stdout.split(os.EOL)[1].replace(/\s\s+/g, ' ').split(' ')
+
+      var stats = {
+        kernelmodetime: parseFloat(stdout[0]),
+        usermodetime: parseFloat(stdout[1]),
+      }
+
+      var workingsetsize = parseFloat(stdout[2])
+
+      //process usage since last call
+      var total = stats.kernelmodetime - (history.kernelmodetime || 0) + stats.usermodetime - (history.usermodetime || 0)
+      total = total / 10000000
+
+      //time elapsed between calls
+      var seconds = history.uptime !== undefined ? uptime - history.uptime : 0
+      seconds = Math.abs(seconds)
+      seconds = seconds === 0 ? 1 : seconds //we sure can't divide through 0
+
+      self.history[pid] = stats
+      self.history[pid].uptime = uptime
+
+      return done(null, {cpu: (total / seconds) * 100, memory: workingsetsize})
+    })
+    wmic.stdin.end()
+  }
+}
+
+module.exports = stats;
+```
+
+---
