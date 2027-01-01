@@ -1,0 +1,20 @@
+### No.70 SARD 501350 browse/full.jsp（+ BrowserServlet.java, tools/edit-item-form.jsp, admin/EditItemServlet.java）
+- 対象: https://samate.nist.gov/SARD/test-cases/501350/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング XSS・CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠（主たる脆弱性）: dspace-jspui/src/main/webapp/browse/full.jsp の 217 行目と 297 行目で、閲覧条件の authority キーを `<input type="hidden" name="authority" value="<%=bi.getAuthority() %>"/>` と HTML エスケープせずに属性値へ出力している。直後の value 側（221・301 行目）や見出し（202 行目）は Utils.addEntities() でエスケープしているのに、authority だけが生のまま出ている。
+  - bi.getAuthority() の値は、リクエストパラメータ authority そのもの（上流 AbstractBrowserServlet.java 113 行目 request.getParameter("authority") → 292 行目 scope.setAuthorityValue() → 上流 BrowseEngine.java 360 行目 browseInfo.setAuthority()）。BrowserServlet.java 67 行目でスコープを作り、89 行目 processBrowse → 168 行目 showFullPage で full.jsp に渡る。途中で検証もエスケープもない（month/year/starts_with には XSS 対策があるが authority にはない）。
+  - /browse?type=<索引>&authority=<" で属性を閉じて script やイベント属性を足す文字列> のような URL を開くと、ダブルクォートで value 属性を抜け出し、任意の HTML/JavaScript が閲覧者のブラウザで実行される。/browse は匿名でも開けるページ（web.xml の browse は registered-only 等のフィルタ対象外）。
+  - 前提: full.jsp は検索結果が 1 件以上あるときだけ表示される（上流 AbstractBrowserServlet.processBrowse）。Solr の authority フィルタは完全一致なので、攻撃文字列と同じ authority キーを持つアイテムが必要。これは、アイテムを編集できる利用者が EditItemServlet.java 732・756 行目（choice_<field>_authority_<n> パラメータをそのまま addMetadata に渡す。値の検証なし）で任意の authority キーを保存すれば満たせる。保存後は、著者一覧などの閲覧画面から普通にリンクをたどった利用者でも発火する。
+  - 同じ原因（出力時のエスケープ漏れ）の XSS が tools/edit-item-form.jsp にも複数ある（いずれもストア型。管理者・編集者が編集画面を開くと発火）:
+    - 486 行目: メタデータ値 dcv.get(i).getValue() を textarea の中に生のまま出力。投稿者がタイトルなどに </textarea> と script を入れておくと発火する。
+    - 490 行目: language を value 属性に生のまま出力。
+    - 601 行目: ビットストリームの source を value 属性に生のまま出力（name・description・user format description は Utils.addEntities 済みなのに、source だけ漏れている）。source は EditItemServlet.java 798→827 行目（bitstream_source_* パラメータ）または 1022・1035 行目（アップロードしたファイル名をパス込みでそのまま設定）から入る。ファイル名に " と HTML を入れてアップロードすれば保存される。
+    - doAuthority() の 142〜143・147〜149 行目（option の value と表示）、160 行目（textarea）、173 行目（authority キーを value 属性へ）も生のまま出力している。
+    - 266 行目のコレクション名、473〜475・511 行目のスキーマ/要素/限定子名も未エスケープだが、管理者しか変えられない値なので危険度は低い。
+  - XSS 以外の注意（修正対象外）: EditItemServlet.java 246〜251 行目で submit_cancel_cc があると、256 行目の checkEditAuthorization より前に showEditForm を呼ぶ。そのため、ログインした利用者なら誰でも任意アイテムの編集画面（メタデータ・ビットストリーム情報）を表示できる（認可漏れ CWE-862 の疑い。更新処理自体は後で認可チェックされる）。
+- 使用トークン量（判定）: 新規 86,861（入力 32 ／ キャッシュ作成 68,854 ／ 出力〔推定〕 17,975）、キャッシュ読込 923,262、総処理 1,010,123、リクエスト 16 回（出力の記録値 18,405）
+- 注記（親）: No.69（SARD 501349）と No.70（SARD 501350）は、展開したソースが同一（親が diff で確認。zip はファイルの日時などのため完全には一致しない）。別々のエージェントで判定したところ、どちらも同じ 2 系統（browse/full.jsp の authority、tools/edit-item-form.jsp のメタデータ値など）を指摘したが、主とした sink と XSS 種別が違った（No.69 は edit-item-form.jsp のストア型を主、No.70 は full.jsp の反射型を主）。
+
+---
