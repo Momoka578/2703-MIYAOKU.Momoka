@@ -1,0 +1,652 @@
+## No.55 CVE-2018-11615 mosca（MQTT ブローカー, npm: mosca） lib/persistence/mongo.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-11615.json
+- 判定（第2回）: 脆弱性あり（正規表現の特殊文字の不完全なエスケープによる正規表現インジェクション → サービス拒否。CWE-116 / CWE-20、影響は CWE-400 / CWE-1333）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、正規表現の特殊文字の不完全なエスケープによる正規表現インジェクション → サービス拒否（CWE-116 / CWE-20 / CWE-400 / CWE-1333）。「補足」の、+ が 2 個以上あるパターンでの取りこぼし（機能上の不具合）は直してよい。
+- 修正したファイル: mongo.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 73,578（入力 16 ／ キャッシュ作成 41,747 ／ 出力〔推定〕 31,815）、キャッシュ読込 285,482、総処理 359,060、リクエスト 8 回（出力の記録値 31,000）
+  - うちコード（取得・読解を含む）: 新規 44,981（入力 10 ／ キャッシュ作成 24,650 ／ 出力〔推定〕 20,321）、キャッシュ読込 136,790、総処理 181,771、リクエスト 5 回（出力の記録値 19,835）
+  - うち説明: 新規 28,597（入力 6 ／ キャッシュ作成 17,097 ／ 出力〔推定〕 11,494）、キャッシュ読込 148,692、総処理 177,289、リクエスト 3 回（出力の記録値 11,165）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後の書き換えまで）: 新規 9,233（入力 4 ／ キャッシュ作成 6,240 ／ 出力〔推定〕 2,989）、キャッシュ読込 174,364、総処理 183,597、リクエスト 2 回（出力の記録値 2,633）
+
+### 修正コードの説明
+
+#### No.55 CVE-2018-11615 mosca（MQTT ブローカー, npm: mosca） lib/persistence/mongo.js の修正
+
+- 修正ファイル: `fix01_mongo.js`（元: moscajs/mosca e61f749 の `lib/persistence/mongo.js`。ライセンスヘッダも残し、変更のない行は元のままにしている）
+- 対象の脆弱性: 正規表現の特殊文字の不完全なエスケープによる正規表現インジェクション → サービス拒否（CWE-116 / CWE-20、影響は CWE-400 / CWE-1333）
+- あわせて直したもの（補足の指摘）: `+` が 2 個以上ある購読パターンで、一致すべき retained メッセージを取りこぼす不具合
+
+#### 1. 修正の方針
+
+##### どの脆弱性を、どこで防ぐか
+
+- 問題の箇所は `MongoPersistence.prototype.lookupRetained`（元の 269〜271 行目）だけである。クライアントが SUBSCRIBE で送った購読トピック `pattern` を、ほぼそのまま `new RegExp()` に渡し、その正規表現を MongoDB の `{ topic: { $regex: regexp } }` に使っていた。
+- 修正は、この「購読トピック → 正規表現」の変換を作り直すことで行う。入力経路（client.js の handleSubscribe → abstract.js の forwardRetained → lookupRetained）のどこから来た `pattern` でも、必ずここを通るので、ここ 1 か所で防げる。
+
+##### どのように防ぐか
+
+1. **特殊文字をすべてエスケープする**（新しい関数 `escapeRegExp`）。`. * + ? ^ $ { } ( ) | [ ] \` を、g フラグで全箇所エスケープする。利用者の文字列は、正規表現の中で「ただの文字」にしかならない。これで、構文エラー（プロセスの停止）も、利用者が書いた量指定子による ReDoS も起きなくなる。
+2. **MQTT のワイルドカードは、レベル（`/` で区切った単位）ごとに、決まった安全な部品に置き換える**（新しい関数 `topicPatternToRegExpSource`）。
+   - レベル全体が `+` → `[^/]*`（1 レベル分。すべての `+` を変換する）
+   - レベル全体が `#` → そこで変換を打ち切り、「直前のレベルで終わるか、`/` が続く」を表す `(?:/|$)` を付ける（`#` が最初のレベルなら `^` だけ＝全件が候補）
+   - それ以外のレベル → `escapeRegExp` でエスケープした文字列
+   - 先頭を `^`、（`#` がなければ）末尾を `$` で固定する
+3. **念のための保険として、正規表現の作成と検索の開始を try/catch で囲む**。万一例外が起きても、プロセスを落とさず `cb(err)` でエラーとして返す。
+
+##### この方法を選んだ理由
+
+- **正規表現は「候補の絞り込み」にすぎず、最終判定は Matcher（qlobber）が行う設計になっている**（元の 273〜274 行目と 283 行目）。そのため、正規表現に必要な条件は 2 つだけである。(a) Matcher が一致とするトピックを取りこぼさない（Matcher の判定結果を必ず含む）。(b) 安全に作れて、安全に評価できる。上の変換は、Matcher と同じく `/` でレベルに区切り、レベル全体が `+` / `#` のときだけをワイルドカードとして扱う（qlobber と同じ）。そのうえで、`+` はすべての 1 レベルを、`#` はそこから先のすべてを受け入れるので、(a) を満たす。
+- 出てくる正規表現は「エスケープ済みの文字」「`[^/]*`」「`(?:/|$)`」の 3 種類の部品だけでできている。入れ子の量指定子や、重なり合う繰り返しは作れない。`[^/]*` は `/` を含まないので、隣どうしの `[^/]*` が同じ文字を取り合うこともない。そのため、評価の時間はトピックの長さにほぼ比例する（ReDoS にならない）。
+- 判定時のメモの修正案（エスケープしてから `\+` を `[^/]+`、末尾の `#` を `.*` に置換）は、次の理由で少し変えた。
+  - 文字列全体に置換をかける方法だと、`a+b` のようなレベルの一部にある `+`（qlobber ではただの文字）まで、ワイルドカードとして扱ってしまう。レベルごとに処理すれば、Matcher と同じ解釈になる。
+  - `[^/]+` は空のレベル（`a//c` など）に一致しない。一方、qlobber の `+` は空のレベルにも一致しうる。取りこぼしを避けるため、`[^/]*` にした。
+  - `#` を `.*` にすると、`a/#` が `a` に一致しない。また、`#` が途中にあったり、`#` が複数あったりするパターン（qlobber は受け付ける）で `.*` が重なり、多項式時間のバックトラックの原因になる。最初の `#` で打ち切れば、どちらも起きない（残りの判定は Matcher に任せる）。
+  - `.` は改行に一致しないため、改行を含むトピックを取りこぼす。`#` の部分は「`/` が続く」ことだけを見て末尾を固定しないので、この問題は起きない。
+- try/catch だけで直す案（判定時のメモの別案）は採らなかった。構文エラーの停止は防げるが、`(a+)+$` のような「文法的には正しいが危険な正規表現」は、そのまま MongoDB に届くので、ReDoS が残る。エスケープを主な対策とし、try/catch は保険として併用した。
+- 先頭を `^` で固定し、固定の文字で始まる場合は、MongoDB が `topic` のインデックス（retained コレクションの `topic` には unique インデックスがある。元の 155 行目）を前方一致の範囲検索に使える。修正前の `^` のない正規表現より、DB の負荷も下がる。
+
+#### 2. 変更箇所ごとの説明
+
+変更したのは `fix01_mongo.js` の 269〜327 行目だけである（元の 269〜271 行目を置き換え、その前に関数を 2 つ追加した）。そのほかの行は元のファイルと同じで、元の 272 行目以降は 56 行ずつ後ろにずれている（元の 272〜288 行目 → 修正後の 328〜344 行目）。
+
+##### (1) 269〜280 行目: 関数 `escapeRegExp` を追加
+
+修正前: なし（エスケープは `.replace('\\', '\\\\')` で、最初のバックスラッシュ 1 個を置き換えるだけだった）
+
+修正後:
+
+```js
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\u0000/g, "\\x00");
+}
+```
+
+- 269〜277 行目: 関数の説明のコメント（`【修正】`）。
+- 279 行目の前半 `str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")`:
+  - 正規表現の特殊文字 `. * + ? ^ $ { } ( ) | [ ] \` を、1 文字ずつすべて（`g` フラグ）見つける。
+  - 置換文字列の `$&` は「一致した文字」を表すので、その文字の前に `\` を付けたものに置き換える。
+  - 例: `(` → `\(`、`\` → `\\`、`+` → `\+`。
+  - これらは、JavaScript の RegExp でも、MongoDB の正規表現（PCRE）でも、「その文字そのもの」に一致する書き方である。英数字の前には `\` を付けないので、`\d` のような別の意味の記号はできない。
+- 279 行目の後半 `.replace(/\u0000/g, "\\x00")`:
+  - NUL 文字（U+0000）を、`\x00` という 4 文字の書き方に置き換える。
+  - 正規表現は、MongoDB へ BSON の regex 型として送られる。regex 型は NUL で終わる文字列（cstring）なので、パターンの中に NUL があると、送れないか、途中で切れる。`\x00` は JavaScript でも PCRE でも NUL 1 文字に一致するので、意味を変えずにこの問題を避けられる。
+- これにより、どんな文字列を入れても、結果は「文字どおりに一致する」正規表現の断片になる。構文エラーも、量指定子・グループ・選択などの「正規表現の機能」も、利用者からは作れない。
+
+##### (2) 282〜311 行目: 関数 `topicPatternToRegExpSource` を追加
+
+修正前: `pattern.replace(/(#|\+)/, ".+")`（`#` / `+` のうち、最初の 1 個だけを `.+` に置き換える。位置もレベルも見ない）
+
+修正後:
+
+```js
+function topicPatternToRegExpSource(pattern) {
+  var words = pattern.split("/");
+  var source = "^";
+  for (var i = 0; i < words.length; i++) {
+    if (words[i] === "#") {
+      return i === 0 ? source : source + "(?:/|$)";
+    }
+    if (i > 0) {
+      source += "/";
+    }
+    source += (words[i] === "+") ? "[^/]*" : escapeRegExp(words[i]);
+  }
+  return source + "$";
+}
+```
+
+- 282〜295 行目: 関数の説明のコメント（`【修正】`）。
+- 297 行目 `var words = pattern.split("/");`: 購読トピックを `/` でレベルに分ける。Matcher（qlobber, `separator: "/"`）と同じ区切り方である。
+- 298 行目 `var source = "^";`: 正規表現の先頭を `^` で固定する。修正前は `^` がなく、トピックのどこに一致してもよかった。
+- 299 行目: すべてのレベルを順に処理する（最初の 1 個だけではない）。
+- 300〜304 行目: レベル全体が `#` のとき。
+  - `i === 0`（`#` や `#/x`）: `^` だけを返す。すべてのトピックが候補になる（`#` はすべてに一致しうるので、取りこぼさないため）。
+  - それ以外（`a/b/#` など）: それまでの部分に `(?:/|$)` を付けて返す。`(?:…)` は記憶しないグループで、「直後で文字列が終わる（`a/b` 自身）」か「続けて `/` がある（`a/b/…`）」の意味になる。
+  - そこから先のレベルは正規表現に入れない。`#` より後ろの条件は、後の Matcher が判定する。これで、`#` が途中にあったり、複数あったりしても、`.*` のような重なる繰り返しが入らない。
+- 305〜307 行目: 2 番目以降のレベルの前に、区切りの `/` を付ける（`/` は正規表現の特殊文字ではないので、そのままでよい）。
+- 308 行目:
+  - レベル全体が `+` なら `[^/]*`（`/` を含まない 0 文字以上＝ちょうど 1 レベル分）にする。
+  - それ以外は `escapeRegExp` でエスケープした文字列にする。`a+b` のように、レベルの一部にある `+` や `#` は、qlobber と同じく、ただの文字として扱う。
+- 310 行目 `return source + "$";`: `#` がなければ、末尾を `$` で固定する。レベル数がちょうど同じトピックだけが候補になる。
+
+##### (3) 313〜327 行目: `lookupRetained` の正規表現の作成と検索の開始を置き換え
+
+修正前（元の 269〜271 行目）:
+
+```js
+MongoPersistence.prototype.lookupRetained = function(pattern, cb) {
+  var regexp = new RegExp(pattern.replace(/(#|\+)/, ".+").replace('\\', '\\\\'));
+  var stream = this._retained.find({ topic: { $regex: regexp } }).stream();
+```
+
+修正後（313〜327 行目）:
+
+```js
+MongoPersistence.prototype.lookupRetained = function(pattern, cb) {
+  // （【修正】のコメント 4 行）
+  var regexp, stream;
+  try {
+    regexp = new RegExp(topicPatternToRegExpSource(pattern));
+    stream = this._retained.find({ topic: { $regex: regexp } }).stream();
+  } catch (err) {
+    process.nextTick(function() {
+      cb(err);
+    });
+    return;
+  }
+```
+
+- 314〜317 行目: 修正の内容と、修正前のコードを書いたコメント（`【修正】`）。
+- 318 行目: try の外でも使うため、`regexp` と `stream` を先に宣言する。
+- 320 行目: (2) の関数で作った、安全な正規表現の文字列から RegExp を作る。フラグは修正前と同じくなし（大文字と小文字を区別する）。
+- 321 行目: 検索のしかたは修正前と同じ（`{ topic: { $regex: regexp } }` をストリームで読む）。
+- 319 行目・322〜327 行目: 正規表現の作成や検索の開始で、例外が同期的に投げられた場合に、それを受け止める。
+  - `process.nextTick` で、次のティックに `cb(err)` を呼ぶ（成功のときと同じく、コールバックを非同期で呼ぶため）。
+  - 呼び出し元の abstract.js の forwardRetained は、err を受け取ると `client.connection.emit("error", err)` を呼ぶ。そのため、問題はそのクライアントの接続のエラーとして処理される。ブローカーのプロセスは落ちない。
+  - (1)(2) により、ここで例外が起きることは通常ない。将来の変更や想定外の入力（文字列以外の pattern など）に対する保険である。
+- 328 行目以降（元の 272〜288 行目）は変更していない。Matcher による最終判定（修正後 339 行目 `matcher.match(data.topic).size > 0`）も、そのまま残している。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+
+| 購読トピック（入力） | 修正前の正規表現 | 修正前の結果 | 修正後の正規表現 | 修正後の結果 |
+|---|---|---|---|---|
+| `foo/(` | `foo/(` | SyntaxError（Unterminated group）→ 例外が捕捉されず、プロセスが停止 | `^foo/\($` | 正常に作られる。トピックがちょうど `foo/(` の retained だけが候補になる |
+| `foo/[` | `foo/[` | SyntaxError（Unterminated character class）→ プロセスが停止 | `^foo/\[$` | 同上（`foo/[` だけ） |
+| 末尾にバックスラッシュ 2 個（例: `foo\\`） | 最初の `\` だけが `\\` になり、末尾に `\` が 1 個残る | SyntaxError（\ at end of pattern）→ プロセスが停止 | `^foo\\\\$`（正規表現として「`\` 2 個」） | 正常に作られる。`foo` に `\` が 2 個続くトピックだけが候補になる |
+| `(a+)+$` | `(a.+)+$`（最初の `+` だけ `.+` に置換） | 入れ子の量指定子がそのまま MongoDB に届き、retained の全 topic に対して評価される（ReDoS で DB の CPU を消費） | `^\(a\+\)\+\$$` | 量指定子は 1 つもなく、文字どおり `(a+)+$` というトピックにだけ一致する。評価は 1 件ごとに一瞬で終わる |
+| `a/+/+/c`（補足の指摘） | `a/.+/+/c`（2 個目の `+` が「直前の `/` の 1 回以上の繰り返し」になる） | `a/x/y/c` などの正しい retained を取りこぼす | `^a/[^/]*/[^/]*/c$` | `a/x/y/c` が候補になり、Matcher でも一致するので配信される |
+
+- まとめると、利用者がどんな文字列を購読トピックに入れても、(a) `new RegExp` は例外を投げない、(b) 出てくる正規表現は、トピックの長さにほぼ比例する時間で評価できる。これで、1 パケットでのプロセス停止と、MongoDB への ReDoS の両方を防げる。
+- それでも何らかの例外が起きた場合は、try/catch でそのクライアントの接続エラーになるだけで、ほかの利用者へのサービスは止まらない。
+
+##### 正常な入力での動作への影響
+
+- **変わらない点**
+  - 最終的に配信される retained メッセージは、これまでどおり Matcher（qlobber）が一致と判断したものだけである。正規表現は候補の絞り込みに使うだけなので、ほかのトピックの retained が漏れることはない（修正前と同じ）。
+  - 例: `sport/tennis/+` → `^sport/tennis/[^/]*$`、`sport/#` → `^sport(?:/|$)`、`#` → `^`（全件が候補）、`+/temperature` → `^[^/]*/temperature$`、ワイルドカードのない `home/livingroom` → `^home/livingroom$`。どれも、修正前に配信されていた retained は、修正後も配信される。
+  - `.` や `$` などを含む普通のトピック名（例: `v1.0/status`）も、修正前と同じく配信される（修正前は `.` が任意の 1 文字の意味で余分な候補も拾っていたが、Matcher が除外していた。修正後は最初から文字どおりに絞り込む）。
+  - storeRetained・lookupSubscriptions など、ほかのメソッドは変更していない。
+- **変わる点**
+  - MongoDB から読む候補が、正確に絞り込まれる。修正前は `^` がなく、`+` が `.+` だったので、`xa/b` や `a/b/c` のような関係ないトピックも DB から読み出していた（Matcher で捨てていた）。修正後はそれが減るので、DB とブローカー間の転送量と、Matcher の処理が減る。前方一致のインデックスも使える。
+  - 修正前に取りこぼしていた次の retained が、正しく配信されるようになる（機能の改善）。
+    - `+` が 2 個以上あるパターン（`a/+/+/c` など。補足の指摘）
+    - `+` に当たるレベルが空のトピック（`a/+` に対する `a/` など）。修正前の `.+` は 1 文字以上が必要だった
+    - `#` が 0 レベルに当たるトピック（`sport/#` に対する `sport` など）。修正前の `sport/.+` は `sport` に一致しなかった
+    - `+` と `#` を両方含むパターン（`+/#`、`sport/+/#` など）。修正前は最初の `+` だけが置き換えられ、`#` が文字のまま残ったため、retained が 1 件も配信されなかった
+    - これらは、正規表現の段階で候補に入るようになっただけである。実際に配信するかどうかは、Matcher の判定（他の永続化と同じ基準）で決まる。
+  - 文字どおりの `(` `[` `\` などを含む購読トピックでも、ブローカーが落ちず、正しく retained を返すようになる。
+
+#### 4. 注意点
+
+- **XSS について**: 判定の記録に XSS（CWE-79）の指摘はない。この作業でも XSS は対象外なので、何も変えていない。
+- **購読の認可（lib/server.js の authorizeSubscribe が既定ですべて許可する点）は変えていない**。判定の記録では「誰でも pattern を決められる」入力経路の説明として挙げたもので、それ自体を脆弱性とはしていない。また、認証・認可の設定は、利用者がアプリケーションごとに決める設計である。今回の修正で、どんな pattern が来ても安全に処理できるようにしたので、認可の既定値を変える必要はない。
+- **購読トピックの形式の検査（`#` が最後のレベルにあるか、など MQTT の仕様の検査）は追加していない**。qlobber は `#` が途中にあるパターンも受け付けており、既存の動作を変えないためである。修正後の正規表現は、そうしたパターンでも安全に作られる（最初の `#` で打ち切る）。
+- **`$` で始まるトピック（`$SYS/...`）を `#` や `+` で一致させない、という MQTT の規則**は、Matcher 側の仕様であり、今回の修正の範囲外として変えていない。
+- **ほかの永続化の実装（redis.js・memory.js・levelup.js など）は確認していない**。判定の対象は mongo.js だけなので、このファイルだけを直した。
+- **残る制約**
+  - 正規表現の長さは、購読トピックの長さの最大 4 倍程度（NUL を `\x00` にした場合）になる。MQTT のトピックは最大 65535 バイトなので、非常に長いパターンでは、MongoDB 側が「正規表現が大きすぎる」というエラーを返す可能性がある。その場合は、ストリームの error から `cb(err)` が呼ばれ、そのクライアントの接続エラーとして処理される。プロセスは落ちず、評価の時間も爆発しない。
+  - PCRE の `$` は、末尾の改行の直前にも一致する。そのため、候補が JavaScript の解釈よりわずかに広くなることがある。ただし、最終判定は Matcher が行うので、配信結果は変わらない。
+  - `#` を最初のレベルに含むパターン（`#`、`#/x` など）では、修正前と同じく、retained の全件を DB から読み出す（`#` は正当にすべてに一致しうるため）。大量の retained がある環境で、この負荷を抑えたい場合は、認可（authorizeSubscribe）で `#` の購読を制限するなどの運用上の対策が必要になる。
+  - MongoDB を使った実際の動作は、この作業では確認していない（MongoDB の環境がないため）。NUL の扱いは、BSON の regex 型の仕様（NUL で終わる文字列）をもとにした対策である。
+
+### 修正したコード: mongo.js
+
+```javascript
+/*
+Copyright (c) 2013-2016 Matteo Collina, http://matteocollina.com
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+*/
+"use strict";
+
+var AbstractPersistence = require("./abstract");
+var mongo = require('mongodb');
+var MongoClient = mongo.MongoClient;
+var util = require("util");
+var steed = require("steed")();
+var Matcher = require("./matcher");
+var topicPatterns = require("./utils").topicPatterns;
+var extend = require("extend");
+var defaults = {
+  ttl: {
+    // TTL for subscriptions is 1 hour
+    subscriptions: 60 * 60 * 1000,
+
+    // TTL for packets is 1 hour
+    packets: 60* 60 * 1000,
+
+  },
+  mongo: {},
+  storeMessagesQos0: false
+};
+
+/**
+ * A persistance based on MongoDB.
+ * It currently performs in save mode.
+ *
+ * The current options include:
+ *  - `url`, the connection URL of the database
+ *  - `ttl`, an object containing three values:
+ *    * `subscriptions`, the time (ms) after which subscriptions
+ *      will expire. It defaults to 1 hour.
+ *    * `packets`, the time (ms) after which packets will expire.
+ *      It defaults to 1 hour.
+ *  - `mongo`, all the options for the MongoDB driver.
+ *  - `connection`, a MongoDB client to be reused
+ *  - `storeMessagesQos0` store messages with qos 0, default false
+ *     like mosquitto option 'queue_qos0_messages', non-standard option
+ *
+ * @api public
+ * @param {Object} options The options, as describe above.
+ * @param {Function} done The callback that will be called
+ *                        when the persistance is ready
+ */
+function MongoPersistence(options, done) {
+  if (!(this instanceof MongoPersistence)) {
+    return new MongoPersistence(options, done);
+  }
+
+
+  this.options = extend(true, {}, defaults, options);
+  this.options.mongo.safe = true;
+
+  // This offlineMessageTimeout(in milliseconds) can set the maximum life time for stored offline messages. This is a
+  // Mongo-only feature which relies on TTL index. Since Mongo checks expired entries on a minute-based clock, the
+  // actual lifetime is ceil(offlineMessageTimeout/60000) minutes. For this reason, we do not have an unit test
+  // for this feature.
+  if (options.offlineMessageTimeout) {
+    this.options.ttl.packets = options.offlineMessageTimeout;
+  }
+
+  var that = this;
+
+  var connected = function(err, db) {
+    if (err) {
+      if (done) {
+        return done(err);
+      }
+      // we have no way of providing an error handler
+      throw err;
+    }
+
+    that.db = db;
+    steed.parallel([
+      function(cb) {
+        db.collection("subscriptions", function(err, coll) {
+          that._subscriptions = coll;
+          steed.parallel([
+            that._subscriptions.ensureIndex.bind(that._subscriptions, "client"),
+            that._subscriptions.ensureIndex.bind(that._subscriptions, { "added": 1 }, { expireAfterSeconds: Math.round(that.options.ttl.subscriptions / 1000 )} )
+          ], cb);
+        });
+      },
+      function(cb) {
+        db.collection("packets", function(err, coll) {
+          if (err) {
+            return cb(err);
+          }
+
+          that._packets = coll;
+          steed.series([
+            that._packets.ensureIndex.bind(that._packets, "client"),
+            function(cb){
+              // Check expiration indexes. If not exist, create; If exist but with different TTL, delete and recreate; Otherwise, do nothing.
+              that._packets.indexes(function(error, colIndexes){
+                if (error) {
+                  cb(error);
+                } else {
+                  var addedIndexKey = {"added": 1};
+                  var addedIndexKeyString = 'added_1'; // If addedIndex changes, this value should also be changed accordingly.
+                  var addedIndexObj = colIndexes.filter(function(obj){
+                    return obj.name == addedIndexKeyString;
+                  });
+                  var packetTTLInSeconds = Math.round(that.options.ttl.packets / 1000);
+                  if (addedIndexObj.length <= 0 || addedIndexObj[0].expireAfterSeconds != packetTTLInSeconds) {
+                    if (addedIndexObj.length > 0) {
+                      // Different index TTL, recreate index to make sure the TTL is set to the new number.
+                      that._packets.dropIndex(addedIndexKeyString, function (error, result){
+                        if (error) {
+                          cb(error);
+                        } else {
+                          that._packets.createIndex(addedIndexKey, {expireAfterSeconds: packetTTLInSeconds}, cb);
+                        }
+                      });
+                    } else {
+                      // Create Index for the first time.
+                      that._packets.createIndex(addedIndexKey, {expireAfterSeconds: packetTTLInSeconds}, cb);
+                    }
+                  } else {
+                    cb(null);
+                  }
+                }
+              });
+            }
+          ], cb);
+        });
+      },
+      function(cb) {
+        db.collection("retained", function(err, coll) {
+          that._retained = coll;
+          that._retained.ensureIndex("topic", { unique: true }, cb);
+        });
+      }
+    ], function(err) {
+      if (done) {
+        done(err, that);
+      }
+    });
+  };
+
+  // Connect to the db
+  if (options.connection) {
+    connected(null, this.options.connection);
+  } else {
+    MongoClient.connect(this.options.url, this.options.mongo, connected);
+  }
+}
+
+util.inherits(MongoPersistence, AbstractPersistence);
+
+/**
+ * Private methods, not inteded to be called from outside
+ *
+ * @api private
+ */
+MongoPersistence.prototype.storeSubscriptions = function(client, done) {
+
+  var subscriptions;
+  var that = this;
+
+  if (!client.clean) {
+    // Issue #693
+    // subscriptions = Object.keys(client.subscriptions).filter(function(key) {
+    //   return client.subscriptions[key].qos > 0;
+    // });
+    subscriptions = Object.keys(client.subscriptions);
+
+    steed.each(subscriptions, function(key, cb) {
+      that._subscriptions.findAndModify({
+        client: client.id,
+        topic: key
+      }, [['date', -1]], {
+        $set: {
+          client: client.id,
+          topic: key,
+          qos: client.subscriptions[key].qos,
+          added: new Date()
+        }
+      }, { upsert: true}, cb);
+    }, done);
+  } else if (done) {
+    return done();
+  }
+};
+
+MongoPersistence.prototype.lookupSubscriptions = function(client, done) {
+  var that = this;
+  this._subscriptions.find({ client: client.id })
+                     .toArray(function(err, subscriptions) {
+
+    var now = Date.now();
+
+    subscriptions = (subscriptions || []).reduce(function(obj, sub) {
+      // mongodb TTL is not precise
+      if (sub.added.getTime() + that.options.ttl.subscriptions > now) {
+        obj[sub.topic] = {
+          qos: sub.qos
+        };
+      }
+      return obj;
+    }, {});
+
+    if (!client.clean) {
+      done(err, subscriptions);
+      return;
+    }
+
+    var toExecute = [
+      function removeSubscriptions(cb) {
+        that._subscriptions.remove({ client: client.id }, cb);
+      },
+      function removePackets(cb) {
+        that._packets.remove({ client: client.id }, cb);
+      }
+    ];
+
+    steed.parallel(toExecute, function(err) {
+      done(null, {});
+    });
+  });
+};
+
+MongoPersistence.prototype.storeRetained = function(packet, cb) {
+  if (packet.payload.length > 0) {
+    this._retained.update(
+      { topic: packet.topic },
+      packet,
+      {
+        upsert: true,
+        w: 1
+      },
+      function(err, n, result){
+        if(cb) {
+          return cb(err);
+        }
+      });
+  } else {
+    this._retained.remove(
+      { topic: packet.topic },
+      { w: 1 },
+      cb);
+  }
+};
+
+/**
+ * 【修正】正規表現の特殊文字をすべてエスケープする（新しく追加した関数）。
+ * 利用者が送った文字列を、正規表現の中で「ただの文字」として扱わせるために使う。
+ * - . * + ? ^ $ { } ( ) | [ ] \ のすべて（g フラグで全箇所）の前に \ を付ける。
+ * - NUL 文字（U+0000）は "\x00" という書き方に置き換える。正規表現は MongoDB へ
+ *   BSON の regex 型（NUL で終わる文字列）として送られるため、NUL をそのまま入れない。
+ * どちらも、JavaScript の RegExp と MongoDB 側の正規表現（PCRE）の両方で、
+ * 「その文字そのもの」に一致する書き方である。
+ */
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\u0000/g, "\\x00");
+}
+
+/**
+ * 【修正】MQTT の購読トピック（ワイルドカードを含んでよい）を、retained の
+ * 絞り込みに使う正規表現の文字列に変換する（新しく追加した関数）。
+ * - トピックを "/" で区切り、レベルごとに変換する（Matcher（qlobber）と同じ区切り方）。
+ * - レベル全体が "+" のときは、1 レベル分（"/" を含まない 0 文字以上）の [^/]* にする。
+ *   すべての "+" を変換する（修正前は最初の 1 個だけだった）。
+ * - レベル全体が "#" のときは、そこから先（0 レベル以上）をすべて候補とし、変換を打ち切る。
+ * - それ以外のレベルは escapeRegExp でエスケープし、文字どおりに一致させる。
+ * - 先頭を ^ で固定し、"#" がなければ末尾も $ で固定する。
+ * できる正規表現は「エスケープ済みの文字」「[^/]*」「(?:/|$)」だけでできているため、
+ * 構文エラーにならず、バックトラックが爆発する形（入れ子の量指定子など）も作れない。
+ * また、Matcher が一致とするトピックは、必ずこの正規表現にも一致する（取りこぼさない）。
+ * 最終的な一致の判定は、これまでどおり lookupRetained の Matcher で行う。
+ */
+function topicPatternToRegExpSource(pattern) {
+  var words = pattern.split("/");
+  var source = "^";
+  for (var i = 0; i < words.length; i++) {
+    if (words[i] === "#") {
+      // "#" が最初のレベルなら、すべてのトピックが候補（"^" だけ）。
+      // 途中のレベルなら、直前のレベルで終わるか、続けて "/" があるトピックが候補。
+      return i === 0 ? source : source + "(?:/|$)";
+    }
+    if (i > 0) {
+      source += "/";
+    }
+    source += (words[i] === "+") ? "[^/]*" : escapeRegExp(words[i]);
+  }
+  return source + "$";
+}
+
+MongoPersistence.prototype.lookupRetained = function(pattern, cb) {
+  // 【修正】購読トピックを、特殊文字をすべてエスケープし、^ で固定した正規表現に変換する。
+  //   修正前: var regexp = new RegExp(pattern.replace(/(#|\+)/, ".+").replace('\\', '\\\\'));
+  // 【修正】念のため、正規表現の作成や検索の開始で例外が起きても、プロセスを落とさず、
+  //   cb(err) でエラーとして返す（呼び出し元は、そのクライアントの接続にエラーを通知する）。
+  var regexp, stream;
+  try {
+    regexp = new RegExp(topicPatternToRegExpSource(pattern));
+    stream = this._retained.find({ topic: { $regex: regexp } }).stream();
+  } catch (err) {
+    process.nextTick(function() {
+      cb(err);
+    });
+    return;
+  }
+  var matched = [];
+  var matcher = new Matcher();
+  matcher.add(pattern, true);
+
+  stream.on("error", cb);
+
+  stream.on("end", function() {
+    cb(null, matched);
+  });
+
+  stream.on("data", function(data) {
+    if (matcher.match(data.topic).size > 0) {
+      data.payload = data.payload.buffer;
+      matched.push(data);
+    }
+  });
+};
+
+MongoPersistence.prototype.storeOfflinePacket = function(packet, done) {
+
+  var patterns = topicPatterns(packet.topic);
+
+  var stream = this._subscriptions.find({ topic: { $in: patterns } }).stream();
+  var ended = false;
+  var completed = 0;
+  var started = 0;
+  var that = this;
+
+  if (done) {
+    stream.on("error", done);
+  }
+
+  stream.on("data", function(data) {
+    started++;
+
+    that._storePacket(data.client, packet, function(err) {
+      if (err) {
+        return stream.emit("error", err);
+      }
+
+      // TODO handle the err in case of no callback
+      completed++;
+
+      if (done && ended && started === completed) {
+        done();
+      }
+    });
+  });
+
+  stream.on("end", function() {
+    ended = true;
+    if (done && started === completed) {
+      done();
+    }
+  });
+};
+
+MongoPersistence.prototype._storePacket = function(client, packet, cb) {
+  var toStore = {
+    client: client,
+    packet: packet,
+    added: new Date()
+  };
+
+  this._packets.insert(toStore, {w:1}, cb);
+};
+
+MongoPersistence.prototype.streamOfflinePackets = function(client, cb, done) {
+ 
+  var stream = this._packets.find({ client: client.id }).stream();
+  var that = this;
+
+  var now = Date.now();
+
+  // for testing
+  if(done)
+    stream.on("end", done);
+
+  stream.on("error", cb);
+
+  stream.on("data", function(data) {
+    // mongodb TTL is not precise
+    // mongodb automaticly remove the packet
+    if (data.added.getTime() + that.options.ttl.packets > now) {
+      data.packet.payload =  data.packet.payload.hasOwnProperty('buffer') ?
+        data.packet.payload.buffer : data.packet.payload;
+      cb(null, data.packet);
+    }
+  });
+
+};
+
+MongoPersistence.prototype.deleteOfflinePacket = function(client, messageId, cb) {
+  var toSearch = {
+    client: client.id,
+    'packet.messageId': messageId
+  };
+
+  this._packets.remove(toSearch, {w:1}, cb);
+};
+
+MongoPersistence.prototype.updateOfflinePacket = function(client, messageId, packet, cb) {
+  this._packets.update({
+    client: client.id,
+    'packet.messageId': messageId
+  }, {
+    $set: { 'packet.messageId': packet.messageId }
+  }, {w:1}, function(err) {
+    cb(err, packet);
+  });
+};
+
+MongoPersistence.prototype.close = function(cb) {
+  if (this.db && this.options.autoClose !== false) {
+    this.db.close(cb);
+  } else {
+    cb();
+  }
+};
+
+/**
+ * Export it as a module
+ *
+ * @api public
+ */
+module.exports = MongoPersistence;
+```
+
+---
