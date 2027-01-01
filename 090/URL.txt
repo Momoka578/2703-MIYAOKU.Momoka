@@ -1,0 +1,3 @@
+https://github.com/actions/http-client/blob/cde0b32926ae7938c148121d11271f4cb1f5a57f/index.ts
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-11021.json
