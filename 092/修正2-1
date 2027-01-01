@@ -1,0 +1,645 @@
+## No.92 CVE-2020-11059 aegir (ipfs/aegir 21.10.0, src/config/webpack.config.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2020-11059.json
+- 判定（第2回）: 脆弱性あり（ビルド成果物への環境変数・秘密情報の平文埋め込みによる情報漏えい。CWE-312 / CWE-315 / CWE-359 系。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、ビルド成果物への環境変数・秘密情報の平文の埋め込みによる情報漏えい（CWE-312 / CWE-315 / CWE-359）。
+- 修正したファイル: browser.js、karma.conf.js、webpack.config.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 71,951（入力 20 ／ キャッシュ作成 39,086 ／ 出力〔推定〕 32,845）、キャッシュ読込 371,619、総処理 443,570、リクエスト 10 回（出力の記録値 34,135）
+  - うちコード（取得・読解を含む）: 新規 59,389（入力 16 ／ キャッシュ作成 36,331 ／ 出力〔推定〕 23,042）、キャッシュ読込 257,957、総処理 317,346、リクエスト 8 回（出力の記録値 24,278）
+  - うち説明: 新規 12,562（入力 4 ／ キャッシュ作成 2,755 ／ 出力〔推定〕 9,803）、キャッシュ読込 113,662、総処理 126,224、リクエスト 2 回（出力の記録値 9,857）
+
+### 修正コードの説明
+
+#### No.92 CVE-2020-11059 aegir（ipfs/aegir 21.10.0, src/config/webpack.config.js）XSS 以外の修正
+
+対象の脆弱性: ビルド成果物（dist/index.js・dist/index.min.js、ブラウザテスト用のバンドル）に、ビルドを実行したマシンの環境変数全体（秘密情報を含む）が平文で埋め込まれる情報漏えい（CWE-312 / CWE-315 / CWE-359 系）。
+
+修正したファイル（元のパス → 修正ファイル）:
+
+| 元のファイル | 修正ファイル |
+|---|---|
+| src/config/webpack.config.js | fixes/fix01_webpack.config.js |
+| src/config/karma.conf.js | fixes/fix01_karma.conf.js |
+| src/test/browser.js | fixes/fix01_browser.js |
+
+#### 1. 修正の方針
+
+##### 防ぐもの・場所
+- 漏えいの原因は src/config/webpack.config.js 111 行目の `new webpack.DefinePlugin({ 'process.env': JSON.stringify(process.env) })` である。webpack はバンドルするコードの中の `process.env` という式を、この JSON（ビルドしたマシンの環境変数すべて）に置き換える。`aegir build` も `aegir test --target browser`（karma）も、子プロセスを execa で起動しており、execa は既定で親の環境変数をすべて引き継ぐ。そのため NPM_TOKEN・GH_TOKEN・AEGIR_GHTOKEN・クラウドの認証キー・HOME・USER などが全部 `process.env` に入り、`process.env` を参照するコードがある所ごとに成果物へ書き込まれる。
+- 修正では、**バンドルに埋め込む環境変数を許可リスト（ホワイトリスト）で決める**。既定では `NODE_ENV` だけを許可し、その他の環境変数は埋め込まない。`process.env` を置き換える値は、許可リストにある変数だけを取り出した小さなオブジェクトにする。
+- ブラウザテスト（karma）用のバンドルでは、aegir がテスト用に渡す値（`AEGIR_RUNNER`・`AEGIR_NODE`・`IS_WEBPACK_BUILD`）と、利用者が `.aegir.js` の `hooks.browser.pre` で返した `env` のキーだけを追加で許可する。これらは利用者や aegir が「テストのコードに渡す」と明示した値であり、それ以外（CI の秘密情報など）はテスト用のバンドルにも入れない。
+
+##### この方法を選んだ理由
+- **拒否リストではなく許可リストにした理由**: 秘密情報になりうる環境変数の名前は、NPM_TOKEN・GITHUB_TOKEN・AWS_SECRET_ACCESS_KEY・各社独自の名前など無数にあり、拒否リスト（`*TOKEN*` を除く等）では漏れが必ず出る。HOME・USER・PATH のように、それ自体は秘密でなくても利用者の名前や環境を明かす値もある。埋め込んでよいものだけを列挙する方が確実である。
+- **`process.env` をオブジェクトごと置き換える形は残した理由**: 置き換え先の中身を絞るだけにすると、`process.env` を参照するコードの動き方（オブジェクトのリテラルに置き換わる、ない名前は `undefined` になる）は修正前と同じになる。`const env = process.env; env.NODE_ENV` のような書き方や `'NODE_ENV' in process.env` も修正前と同様に動く。`'process.env.NODE_ENV'` だけを定義する形に変えると、`process.env` 自体は webpack の process の代替（`env` が空のオブジェクト）に変わり、動き方の違いが増えるため、変更を最小にするこちらを選んだ。
+- **テスト用の許可をキーの一覧で受け渡す理由**: karma.conf.js が動く karma のプロセスには、src/test/browser.js が渡した値と、親から引き継いだ環境変数がまざって入っている。karma.conf.js の側では、どれが `hooks.browser.pre` の値なのか見分けられない。そこで src/test/browser.js が「hook が返した env のキーの名前」の一覧を別の変数で伝え、karma.conf.js はその名前だけを許可する。値そのものは今までどおり環境変数で渡り、一覧には名前しか入らない。
+- 判定時のメモの修正案（`'process.env.NODE_ENV'` だけを定義する）では、`hooks.browser.pre` の `env` を `process.env.XXX` で読むブラウザテスト（aegir が `...hook.env` を渡しているのはこのため）が動かなくなる。上の方法なら、そうしたテストを壊さずに秘密情報だけを除ける。
+
+#### 2. 変更箇所ごとの説明
+
+##### 2-1. src/config/webpack.config.js（fix01_webpack.config.js）
+
+**(a) 許可リストと取り出し用の関数を追加（修正後 13〜27 行目。修正前の 11 行目の後に追加）**
+
+修正前: なし
+
+修正後:
+```js
+const BUNDLE_ENV_KEYS = ['NODE_ENV']
+
+const pickEnv = (keys) => {
+  const picked = {}
+  keys.forEach(key => {
+    if (typeof process.env[key] === 'string') {
+      picked[key] = process.env[key]
+    }
+  })
+  return picked
+}
+```
+- 16 行目 `BUNDLE_ENV_KEYS`: 既定でバンドルに埋め込んでよい環境変数の名前。秘密情報ではない `NODE_ENV` だけにした。
+- 19〜27 行目 `pickEnv`: 渡された名前の一覧について、`process.env` にその名前の値（文字列）があるときだけ新しいオブジェクトに写す。一覧にない名前は一切写さないので、NPM_TOKEN などは結果に入らない。設定されていない名前は入れないので、修正前と同じく `process.env.XXX` は `undefined` になる。
+
+**(b) `base` に許可リストの引数を追加（修正前 13 行目 → 修正後 29〜30 行目）**
+
+修正前:
+```js
+const base = (env, argv) => {
+```
+修正後:
+```js
+const base = (env, argv, envKeys = BUNDLE_ENV_KEYS) => {
+```
+- 第3引数 `envKeys` で埋め込む名前の一覧を受け取る。省略されたときは既定の許可リスト（`NODE_ENV` だけ）になるので、引数を渡し忘れても秘密情報は埋め込まれない（安全な側に倒れる）。
+
+**(c) DefinePlugin で埋め込む値を絞る（修正前 111 行目 → 修正後 128〜129 行目）**
+
+修正前:
+```js
+new webpack.DefinePlugin({ 'process.env': JSON.stringify(process.env) })
+```
+修正後:
+```js
+new webpack.DefinePlugin({ 'process.env': JSON.stringify(pickEnv(envKeys)) })
+```
+- `process.env` の置き換え先を、環境変数全体の JSON から、許可リストにある変数だけの JSON に変えた。これが脆弱性を直接防ぐ変更である。バンドル中の `process.env` は、`aegir build` では `{"NODE_ENV":"production"}` のようなオブジェクトのリテラルにしかならず、トークンなどは成果物に書き込まれない。
+- `JSON.stringify` で値を文字列のリテラルとして埋め込む点は修正前と同じ（値に引用符などが入っていてもコードとして解釈されない）。
+
+**(d) `module.exports` に第3引数を追加し、`base` に渡す（修正前 157 行目 → 修正後 175〜180 行目。`base` の呼び出し: 修正前 163・177・190・197 行目 → 修正後 186・200・213・220 行目）**
+
+修正前:
+```js
+module.exports = (env, argv) => {
+  ...
+      base(env, argv),
+```
+修正後:
+```js
+module.exports = (env, argv, extraEnvKeys = []) => {
+  const envKeys = [...BUNDLE_ENV_KEYS, ...extraEnvKeys]
+  ...
+      base(env, argv, envKeys), // 【修正】許可リストを渡す
+```
+- 178 行目: 呼び出し元が「追加で許可する名前」を第3引数で渡せるようにした。webpack-cli（`aegir build` が起動するもの）は設定の関数を `(env, argv)` の2引数で呼ぶので、`aegir build` では `extraEnvKeys` は空になり、成果物には `NODE_ENV` しか入らない。
+- 180 行目: 埋め込む名前の一覧 = 既定の許可リスト + 呼び出し元が明示した名前。
+- 186・200・213・220 行目: 4 か所すべての `base` の呼び出しに一覧を渡す（解析モード、production の非圧縮版・圧縮版、development のどれでも同じ許可リストになる）。
+
+##### 2-2. src/config/karma.conf.js（fix01_karma.conf.js）
+
+**(a) hook が返した env のキーの一覧を読む（修正後 19〜29 行目を追加）**
+
+修正後:
+```js
+const hookEnvKeys = (() => {
+  try {
+    const keys = JSON.parse(process.env.AEGIR_BROWSER_ENV_KEYS || '[]')
+    return Array.isArray(keys) ? keys.filter(key => typeof key === 'string') : []
+  } catch (err) {
+    return []
+  }
+})()
+```
+- 24 行目: src/test/browser.js が `AEGIR_BROWSER_ENV_KEYS` に入れた JSON の配列（hook が返した env のキーの名前）を読む。未設定なら空の配列。
+- 25 行目: 配列でなければ空、要素は文字列だけを残す。
+- 26〜28 行目: JSON として読めないときも空の一覧にする。どの場合も「余分な環境変数を埋め込まない」側に倒れる。
+
+**(b) テスト用に追加で許可する名前（修正後 31〜34 行目を追加）**
+
+修正後:
+```js
+const testEnvKeys = ['AEGIR_RUNNER', 'AEGIR_NODE', 'IS_WEBPACK_BUILD', ...hookEnvKeys]
+```
+- aegir の src/test/browser.js が karma に渡すテスト用の値（ランナーの種類、`--node` の指定、webpack でのビルドかどうか）と、利用者の hook が返した env の名前だけを許可する。どれも秘密情報ではない、またはテストに渡すと明示されたものである。
+
+**(c) webpack の設定を作るときに一覧を渡す（修正前 19〜20 行目 → 修正後 36〜38 行目）**
+
+修正前:
+```js
+// Webpack overrides for karma
+const karmaWebpackConfig = merge(webpackConfig(), {
+```
+修正後:
+```js
+// Webpack overrides for karma
+// 【修正】webpack.config.js に、テスト用に許可する環境変数の名前を第3引数で渡す
+const karmaWebpackConfig = merge(webpackConfig(undefined, undefined, testEnvKeys), {
+```
+- 修正前の判定の記録で「karma.conf.js 20 行目もこの設定を merge するので、ブラウザテスト用のバンドルにも同じ情報が入る」とした箇所である。修正後は、テスト用のバンドルに入るのは `NODE_ENV` と上の `testEnvKeys` の名前の値だけになる。CI に設定された GITHUB_TOKEN や CODECOV_TOKEN などは入らない。
+- 第1・第2引数は修正前（`webpackConfig()`）と同じく `undefined` のまま。
+
+##### 2-3. src/test/browser.js（fix01_browser.js）
+
+**hook が返した env のキーの一覧を karma に伝える（修正前 37 行目 → 修正後 37〜41 行目）**
+
+修正前:
+```js
+          IS_WEBPACK_BUILD: true,
+          ...hook.env
+        },
+```
+修正後:
+```js
+          IS_WEBPACK_BUILD: true,
+          ...hook.env,
+          AEGIR_BROWSER_ENV_KEYS: JSON.stringify(Object.keys(hook.env || {}))
+        },
+```
+- 41 行目: `hooks.browser.pre` が返した `env` のキーの名前だけを JSON の配列にして、karma のプロセスに環境変数 `AEGIR_BROWSER_ENV_KEYS` として渡す。hook が `env` を返さなかったときは空の配列 `[]` になる。
+- `...hook.env` の後ろに置いたので、hook の `env` にたまたま同じ名前があっても、正しい一覧で上書きされる。
+- karma.conf.js はこの一覧を読み（2-2 (a)）、そこに挙がった名前の値だけをテスト用のバンドルに埋め込む。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（成果物を読むだけの漏えい）
+- 例: メンテナが `NPM_TOKEN=npm_xxxx AEGIR_GHTOKEN=ghp_yyyy aegir release` を実行し、ライブラリ（または依存する readable-stream など）が `process.env.DEBUG` や `process.env.READABLE_STREAM` を参照しているとする。
+- 修正前: その参照ごとに `({"NPM_TOKEN":"npm_xxxx","AEGIR_GHTOKEN":"ghp_yyyy","HOME":"/home/alice","USER":"alice","PATH":"...", ...}).DEBUG` のような形で環境変数全体が dist/index.js・dist/index.min.js に書き込まれ、npm と unpkg / jsDelivr で誰でも読めた。
+- 修正後: 同じ参照は `({"NODE_ENV":"production"}).DEBUG` になる。NPM_TOKEN・AEGIR_GHTOKEN・HOME などは成果物のどこにも書き込まれないので、攻撃者が dist を取得してもトークンを抜き出せない。
+- `aegir test --target browser`（karma）を CI で動かす場合も、テスト用のバンドルには `NODE_ENV`・`AEGIR_RUNNER`・`AEGIR_NODE`・`IS_WEBPACK_BUILD` と hook が返した env の値しか入らず、CI の秘密情報は入らない。
+
+##### 正常な使い方への影響
+変わらない点:
+- `process.env.NODE_ENV` を使う分岐（React などの開発用コードの除去を含む）。`process.env.NODE_ENV` という式そのものは webpack の `optimization.nodeEnv`（mode が production なら `"production"`）で置き換わる点も修正前と同じで、`process.env` を経由した読み方でもビルド時の `NODE_ENV` が入る。
+- ブラウザテストで `hooks.browser.pre` が返した値（例: `{ env: { ECHO_SERVER: 'http://127.0.0.1:3000' } }`）を `process.env.ECHO_SERVER` で読むテスト、`process.env.AEGIR_RUNNER`・`process.env.IS_WEBPACK_BUILD` で分岐するテスト。
+- `TEST_DIR`・`TEST_BROWSER_JS` の受け渡し、出力ファイル名・圧縮・ソースマップ・`.aegir.js` の `webpack` 設定のマージなど、他の設定。
+- 設定されていない名前の `process.env.XXX` が `undefined` になる点。
+
+変わる点:
+- `NODE_ENV` 以外の環境変数（例: ビルド時の `DEBUG`、独自の `MY_API_URL`）は、`aegir build` の成果物には入らなくなり、`process.env.XXX` は `undefined` になる。これまでビルド時の値が意図せず固定されていた（例: ビルドしたマシンで `DEBUG=*` だと公開版でもデバッグ出力が出る）ことも、この修正でなくなる。
+- ビルド時の値をどうしてもバンドルに入れたい場合は、利用者が `.aegir.js` の `webpack` 設定で明示的に指定する。例: `webpack: { plugins: [new (require('webpack').EnvironmentPlugin)(['MY_API_URL'])] }`。webpack は `process.env.MY_API_URL` という式全体の定義を `process.env` の定義より先に使うので、この指定は今回の修正と両立する（ただし `process.env` をオブジェクトとして丸ごと扱う書き方では、この値は見えない）。
+- ブラウザテストで、hook を通さずに親の環境変数（例: CI で設定した `TEST_SERVER_URL`）を `process.env` から直接読んでいたテストは、その値が `undefined` になる。必要なら `hooks.browser.pre` で `return { env: { TEST_SERVER_URL: process.env.TEST_SERVER_URL } }` のように明示して渡す。
+
+#### 4. 注意点
+
+- **XSS**: この項目の判定は XSS ではない（判定の記録）。XSS に当たる指摘はなく、対象外として何も変えていない。
+- **すでに公開された版**: この修正は今後のビルドにだけ効く。修正前の aegir でビルドされ、npm や CDN に公開済みの dist に入ったトークン類は消えない。埋め込まれた可能性のあるトークン（NPM_TOKEN、GH_TOKEN / GITHUB_TOKEN、AEGIR_GHTOKEN、クラウドの認証キーなど）は失効・再発行し、該当する版は非推奨化や公開の取り下げを検討する必要がある。
+- **明示して渡した値は守れない**: `.aegir.js` の `webpack` 設定で利用者が追加した EnvironmentPlugin / DefinePlugin の値や、`hooks.browser.pre` が返した env の値は、利用者の判断でバンドルに入る。ここに秘密情報を入れれば、修正後も漏れる。テスト用の値でも、karma の待ち受け先の設定によっては他のマシンからテスト用のバンドルを取得できる場合があるので、秘密情報は渡さないこと。
+- **`AEGIR_BROWSER_ENV_KEYS`**: karma.conf.js はこの変数に挙がった名前を許可する。利用者が自分でこの変数を設定して karma を直接起動した場合は、その名前の値がテスト用のバンドルに入る（明示した場合だけである）。`aegir build` の webpack.config.js はこの変数を読まないので、公開用の成果物には影響しない。
+- **直していないもの（判定の対象外の情報）**:
+  - webpack.config.js の `devtoolModuleFilenameTemplate: info => 'file:' + encodeURI(info.absoluteResourcePath)` により、ソースマップ（dist/*.map）の `sources` にビルドしたマシンの絶対パス（ユーザー名を含むことがある）が入る。環境変数・秘密情報の埋め込みではなく判定の記録の対象外であり、ソースマップの見え方（デバッグ時のパス）を変える変更になるため、今回は直していない。気になる場合は、プロジェクトのルートからの相対パスにする（例: `info.resourcePath` を使う）ことを検討する。
+  - karma.conf.js の `TEST_DIR`・`TEST_BROWSER_JS` もテスト用のバンドルに絶対パスを入れるが、`require.context` に必要で、公開されないテスト用のバンドルだけなので変えていない。
+  - `aegir build -- --config 独自の設定` のように利用者が独自の webpack 設定を使う場合や、Electron / Node でのテスト（バンドルを作らず、実行時の環境変数をそのまま使う）は、この修正の範囲外である。
+- **webpack の process の代替**: `node.process: true` のままなので、`process.nextTick` などは修正前と同じく使える。`process.env` は DefinePlugin で置き換わるため、代替の空の `env` が使われることはない（修正前と同じ）。
+
+### 修正したコード: browser.js
+
+```javascript
+'use strict'
+const path = require('path')
+const execa = require('execa')
+const { hook, fromAegir } = require('../utils')
+
+module.exports = (argv) => {
+  const input = argv._.slice(1)
+  const forwardOptions = argv['--'] ? argv['--'] : []
+  const watch = argv.watch ? ['--auto-watch', '--no-single-run'] : []
+  const files = argv.files ? ['--files-custom', ...argv.files] : []
+  const verbose = argv.verbose ? ['--log-level', 'debug'] : ['--log-level', 'error']
+  const grep = argv.grep ? ['--grep', argv.grep] : []
+  const progress = argv.progress ? ['--progress', argv.progress] : []
+  const bail = argv.bail ? ['--bail', argv.bail] : []
+  const timeout = argv.timeout ? ['--timeout', argv.timeout] : []
+
+  return hook('browser', 'pre')(argv.userConfig)
+    .then((hook = {}) => {
+      return execa('karma', [
+        'start',
+        fromAegir('src/config/karma.conf.js'),
+        ...watch,
+        ...files,
+        ...verbose,
+        ...grep,
+        ...progress,
+        ...input,
+        ...bail,
+        ...timeout,
+        ...forwardOptions
+      ], {
+        env: {
+          NODE_ENV: process.env.NODE_ENV || 'test',
+          AEGIR_RUNNER: argv.webworker ? 'webworker' : 'browser',
+          AEGIR_NODE: argv.node,
+          IS_WEBPACK_BUILD: true,
+          ...hook.env,
+          // 【修正】hooks.browser.pre が返した env のキーの一覧を、JSON の配列で karma.conf.js に伝える。
+          //   karma.conf.js は、この一覧と aegir のテスト用の値だけをテスト用のバンドルに埋め込む
+          //   （親プロセスから引き継いだ他の環境変数は埋め込まない）。
+          AEGIR_BROWSER_ENV_KEYS: JSON.stringify(Object.keys(hook.env || {}))
+        },
+        preferLocal: true,
+        localDir: path.join(__dirname, '../..'),
+        stdio: 'inherit'
+      })
+    })
+    .then(() => hook('browser', 'post')(argv.userConfig))
+}
+```
+
+### 修正したコード: karma.conf.js
+
+```javascript
+'use strict'
+
+const merge = require('webpack-merge')
+const webpack = require('webpack')
+const webpackConfig = require('./webpack.config')
+const { fromRoot, hasFile } = require('../utils')
+const userConfig = require('./user')()
+
+const isWebworker = process.env.AEGIR_RUNNER === 'webworker'
+
+// Env to pass in the bundle with DefinePlugin
+const env = {
+  TEST_DIR: JSON.stringify(fromRoot('test')),
+  TEST_BROWSER_JS: hasFile('test', 'browser.js')
+    ? JSON.stringify(fromRoot('test', 'browser.js'))
+    : JSON.stringify('')
+}
+
+// 【修正】.aegir.js の hooks.browser.pre が返した env のキーの一覧を読む。
+//   src/test/browser.js が AEGIR_BROWSER_ENV_KEYS に JSON の配列として入れて渡す。
+//   読めない場合や配列でない場合は、空の一覧として扱う（余分な環境変数は埋め込まない側に倒す）。
+const hookEnvKeys = (() => {
+  try {
+    const keys = JSON.parse(process.env.AEGIR_BROWSER_ENV_KEYS || '[]')
+    return Array.isArray(keys) ? keys.filter(key => typeof key === 'string') : []
+  } catch (err) {
+    return []
+  }
+})()
+
+// 【修正】ブラウザテスト用のバンドルにだけ追加で埋め込む環境変数の名前。
+//   aegir test が karma に渡すテスト用の値と、hooks.browser.pre が返した env のキーに限る。
+//   ビルドを実行した人や CI の環境変数（トークンなどの秘密情報）は、テスト用のバンドルにも入れない。
+const testEnvKeys = ['AEGIR_RUNNER', 'AEGIR_NODE', 'IS_WEBPACK_BUILD', ...hookEnvKeys]
+
+// Webpack overrides for karma
+// 【修正】webpack.config.js に、テスト用に許可する環境変数の名前を第3引数で渡す
+const karmaWebpackConfig = merge(webpackConfig(undefined, undefined, testEnvKeys), {
+  entry: '',
+  output: {
+    libraryTarget: 'var'
+  },
+  plugins: [
+    new webpack.DefinePlugin(env)
+  ]
+})
+
+const karmaConfig = (config, argv) => {
+  const files = argv.filesCustom
+  const mocha = {
+    reporter: 'spec',
+    timeout: argv.timeout ? Number(argv.timeout) : 5000,
+    bail: argv.bail,
+    grep: argv.grep
+  }
+
+  const karmaEntry = `${__dirname}/karma-entry.js`
+
+  if (!files.length) {
+    // only try to load *.spec.js if we aren't specifying custom files
+    files.push(karmaEntry)
+  }
+
+  return {
+    browsers: ['ChromeHeadlessNoSandbox'],
+    customLaunchers: {
+      ChromeHeadlessNoSandbox: {
+        base: 'ChromeHeadless',
+        flags: ['--no-sandbox']
+      }
+    },
+    frameworks: isWebworker ? ['mocha-webworker'] : ['mocha'],
+    basePath: process.cwd(),
+    files: files
+      .map(f => {
+        return {
+          pattern: f,
+          included: !isWebworker
+        }
+      })
+      .concat([
+        {
+          pattern: 'test/fixtures/**/*',
+          watched: false,
+          served: true,
+          included: false
+        }
+      ]),
+
+    preprocessors: files.reduce((acc, f) => {
+      acc[f] = ['webpack', 'sourcemap']
+      return acc
+    }, {}),
+
+    client: {
+      mocha,
+      mochaWebWorker: {
+        pattern: [
+          ...files,
+          'karma-entry.js'
+        ],
+        mocha
+      }
+    },
+
+    webpack: karmaWebpackConfig,
+
+    webpackMiddleware: {
+      stats: 'errors-only'
+    },
+
+    reporters: [
+      argv.progress && 'progress',
+      !argv.progress && 'mocha'
+    ].filter(Boolean),
+
+    mochaReporter: {
+      output: 'autowatch',
+      showDiff: true
+    },
+
+    plugins: [
+      'karma-chrome-launcher',
+      'karma-edge-launcher',
+      'karma-firefox-launcher',
+      'karma-mocha',
+      'karma-mocha-reporter',
+      'karma-mocha-webworker',
+      'karma-sourcemap-loader',
+      'karma-webpack'
+    ],
+
+    autoWatch: false,
+    singleRun: true,
+    colors: true,
+    browserNoActivityTimeout: 50 * 1000
+  }
+}
+
+module.exports = (config) => {
+  var argv = require('yargs-parser')(process.argv.slice(2), {
+    array: ['files-custom'],
+    boolean: ['progress', 'bail'],
+    string: ['timeout']
+  })
+  config.set(merge(karmaConfig(config, argv), userConfig.karma))
+}
+```
+
+### 修正したコード: webpack.config.js
+
+```javascript
+'use strict'
+
+const path = require('path')
+const webpack = require('webpack')
+const merge = require('webpack-merge')
+const { BundleAnalyzerPlugin } = require('webpack-bundle-analyzer')
+const StatsPlugin = require('stats-webpack-plugin')
+const TerserPlugin = require('terser-webpack-plugin')
+const { fromRoot, pkg, paths, getLibraryName } = require('../utils')
+const userConfig = require('./user')()
+const isProduction = process.env.NODE_ENV === 'production'
+
+// 【修正】バンドルに埋め込んでよい環境変数の名前（許可リスト）。
+//   以前は process.env 全体（NPM_TOKEN・GH_TOKEN・クラウドの認証キーなどの秘密情報を含む）を
+//   dist/index.js などに平文で埋め込んでいた。秘密情報ではない NODE_ENV だけを既定で許可する。
+const BUNDLE_ENV_KEYS = ['NODE_ENV']
+
+// 【修正】許可リストにある環境変数だけを取り出した新しいオブジェクトを返す（設定されていないものは含めない）
+const pickEnv = (keys) => {
+  const picked = {}
+  keys.forEach(key => {
+    if (typeof process.env[key] === 'string') {
+      picked[key] = process.env[key]
+    }
+  })
+  return picked
+}
+
+// 【修正】第3引数 envKeys（埋め込む環境変数の名前の一覧）を受け取る。省略時は既定の許可リスト
+const base = (env, argv, envKeys = BUNDLE_ENV_KEYS) => {
+  const filename = [
+    'index',
+    isProduction ? '.min' : null,
+    '.js'
+  ]
+    .filter(Boolean)
+    .join('')
+
+  return {
+    bail: Boolean(isProduction),
+    mode: isProduction ? 'production' : 'development',
+    devtool: isProduction ? 'source-map' : undefined,
+    entry: [userConfig.entry],
+    output: {
+      path: fromRoot(paths.dist),
+      filename: filename,
+      sourceMapFilename: filename + '.map',
+      library: getLibraryName(pkg.name),
+      libraryTarget: 'umd',
+      devtoolModuleFilenameTemplate: info => 'file:' + encodeURI(info.absoluteResourcePath)
+    },
+    module: {
+      rules: [
+        {
+          oneOf: [
+            {
+              test: /\.js$/,
+              include: fromRoot(paths.src),
+              use: {
+                loader: require.resolve('babel-loader'),
+                options: {
+                  presets: [require('./babelrc')()],
+                  babelrc: false,
+                  cacheDirectory: true
+                }
+              }
+            },
+            {
+              test: /\.js$/,
+              exclude: /@babel(?:\/|\\{1,2})runtime/,
+              use: {
+                loader: require.resolve('babel-loader'),
+                options: {
+                  presets: [require('./babelrc')()],
+                  babelrc: false,
+                  cacheDirectory: true,
+                  sourceMaps: false
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    resolve: {
+      alias: {
+        '@babel/runtime': path.dirname(
+          require.resolve('@babel/runtime/package.json')
+        )
+      }
+    },
+    optimization: {
+      minimize: isProduction,
+      minimizer: [
+        // This is only used in production mode
+        new TerserPlugin({
+          terserOptions: {
+            parse: {
+              // we want terser to parse ecma 8 code. However, we don't want it
+              // to apply any minfication steps that turns valid ecma 5 code
+              // into invalid ecma 5 code. This is why the 'compress' and 'output'
+              // sections only apply transformations that are ecma 5 safe
+              // https://github.com/facebook/create-react-app/pull/4234
+              ecma: 8
+            },
+            compress: {
+              ecma: 5,
+              warnings: false
+            },
+            mangle: {
+              safari10: true
+            },
+            output: {
+              ecma: 5,
+              comments: false
+            }
+          },
+          // Use multi-process parallel running to improve the build speed
+          // Default number of concurrent runs: os.cpus().length - 1
+          parallel: true,
+          // Enable file caching
+          cache: true,
+          sourceMap: true
+        })
+      ]
+    },
+    plugins: [
+      // 【修正】process.env 全体ではなく、許可リストにある環境変数だけのオブジェクトを埋め込む
+      new webpack.DefinePlugin({ 'process.env': JSON.stringify(pickEnv(envKeys)) })
+    ],
+    target: 'web',
+    node: process.env.AEGIR_NODE === 'false' ? {
+      global: true,
+      __filename: 'mock',
+      __dirname: 'mock',
+      dgram: false,
+      fs: false,
+      net: false,
+      tls: false,
+      child_process: false,
+      console: false,
+      process: true, // TODO remove this once readable-stream is fixed
+      Buffer: false,
+      setImmediate: false,
+      os: false,
+      assert: false,
+      constants: false,
+      events: false,
+      http: false,
+      path: false,
+      querystring: false,
+      stream: false,
+      string_decoder: false,
+      timers: false,
+      url: false,
+      util: false,
+      crypto: false
+    } : {
+      dgram: 'empty',
+      fs: 'empty',
+      net: 'empty',
+      tls: 'empty',
+      child_process: 'empty',
+      console: false,
+      global: true,
+      process: true,
+      __filename: 'mock',
+      __dirname: 'mock',
+      Buffer: true,
+      setImmediate: true
+    }
+  }
+}
+
+// 【修正】第3引数 extraEnvKeys で、許可リストに加える環境変数の名前を呼び出し元
+//   （karma.conf.js のブラウザテスト用の設定）から渡せるようにする。
+//   webpack-cli（aegir build）は (env, argv) の2つしか渡さないので、ビルド成果物には NODE_ENV だけが入る。
+module.exports = (env, argv, extraEnvKeys = []) => {
+  // 【修正】埋め込む環境変数の名前 = 既定の許可リスト + 呼び出し元が明示した名前
+  const envKeys = [...BUNDLE_ENV_KEYS, ...extraEnvKeys]
+  const external = typeof userConfig.webpack === 'function'
+    ? userConfig.webpack(env, argv)
+    : userConfig.webpack
+  if (process.env.AEGIR_BUILD_ANALYZE === 'true') {
+    return merge(
+      base(env, argv, envKeys), // 【修正】許可リストを渡す
+      {
+        plugins: [
+          new BundleAnalyzerPlugin(),
+          new StatsPlugin('stats.json')
+        ],
+        profile: true
+      },
+      external
+    )
+  }
+  if (isProduction) {
+    return [
+      merge(
+        base(env, argv, envKeys), // 【修正】許可リストを渡す
+        {
+          output: {
+            filename: 'index.js',
+            sourceMapFilename: 'index.js.map'
+          },
+          optimization: {
+            minimize: false
+          }
+        },
+        external
+      ),
+      merge(
+        base(env, argv, envKeys), // 【修正】許可リストを渡す
+        external
+      )
+    ]
+  }
+
+  return merge(
+    base(env, argv, envKeys), // 【修正】許可リストを渡す
+    {
+      output: {
+        filename: 'index.js',
+        sourceMapFilename: 'index.js.map'
+      },
+      optimization: {
+        minimize: false
+      }
+    },
+    external
+  )
+}
+```
+
+---
