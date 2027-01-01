@@ -1,0 +1,7 @@
+https://github.com/commenthol/safer-eval/blob/1ff9411b4099e71798cfd822d5b0a536b39f31d5/src/browser.js
+
+https://github.com/commenthol/safer-eval/blob/1ff9411b4099e71798cfd822d5b0a536b39f31d5/src/common.js
+
+https://github.com/commenthol/safer-eval/blob/1ff9411b4099e71798cfd822d5b0a536b39f31d5/src/index.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10759.json
