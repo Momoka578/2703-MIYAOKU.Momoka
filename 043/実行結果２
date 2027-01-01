@@ -1,0 +1,14 @@
+### No.43 CVE-2017-16082 pg (node-postgres 2.11.1) lib/result.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16082.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（リモートコード実行につながるコードインジェクション。不完全なエスケープ CWE-116 → CWE-94 Code Injection。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - lib/result.js 67-75 行の inlineParser() は、列名 fieldName を "\nthis['" + fieldName + "'] = ..." という JavaScript ソース文字列に埋め込む。96 行で、この文字列を Function("parsers", "rowData", ctorBody) で関数にコンパイルし、その関数は 60 行の parseRow() で行ごとに実行される。
+  - 72 行のエスケープ fieldName.replace("'", "\\'") は不完全である。(1) 文字列パターンの replace なので、最初の ' 1 個しか置き換えない。2 個目以降の ' はそのまま残り、文字列リテラルを閉じてしまう。(2) バックスラッシュをエスケープしない。列名に \' が入っていると \\' になり、\\ がバックスラッシュ 1 文字として解釈されて、' が文字列リテラルを閉じる。(3) 改行・U+2028 などもエスケープしないので、構文を壊せる。
+  - 列名の出どころ: pure JS 版では lib/connection.js 502-504 行の parseField() が、サーバーの RowDescription メッセージから field.name = parseCString(buffer) を読む。それが lib/query.js 57-58 行の handleRowDescription() → Result.addFields(msg.fields) と渡る。native 版では lib/native/query.js 42-43 行から渡る。列名は、SQL の列の別名（SELECT ... AS "任意の文字列"）やテーブルの列名、ビューの定義などで決まり、ライブラリ側では検査していない。
+  - 何が起きるか: 攻撃者が結果セットの列名を操作できる場合に起きる。たとえば、アプリが利用者の指定した別名・列名を識別子として SQL に入れる場合、攻撃者が作ったテーブルやビューを SELECT * する場合、悪意のある DB サーバーや中間者がいる場合など。列名に ' を 2 個入れるか、\' を入れて文字列リテラルを閉じ、その後に任意の JS 文（例: require('child_process') を使ってコマンドを実行する文）を続けると、addFields で Function() としてコンパイルされる。その結果、行の解析時に Node.js プロセスの権限で任意のコードが実行される（RCE）。行が 1 件でもあれば parseRow で実行される。
+  -
+  - 補足: 19 行の matchRegexp /([A-Za-z]+) ?(\d+ )?(\d+)?/ は先頭に ^ が無いが、バックトラックはごく限られていて ReDoS にはならない。主な問題は上記のコード注入である。
+- 使用トークン量（判定）: 新規 9,038（入力 8 ／ キャッシュ作成 6,397 ／ 出力〔推定〕 2,633）、キャッシュ読込 79,942、総処理 88,980、リクエスト 4 回（出力の記録値 2,536）
+
+---
