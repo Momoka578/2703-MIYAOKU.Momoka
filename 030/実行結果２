@@ -1,0 +1,15 @@
+### No.30 CVE-2017-16006 remarkable 1.6.0（lib/parser_inline.js の validateLink、lib/helpers/parse_link_destination.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16006.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（XSS: リンク URL のスキーム検査が不完全で javascript: / data: URL が href に入る。CWE-79、原因は不完全な入力検証 CWE-20）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - lib/parser_inline.js 146-155 行の validateLink() は、危険なスキームを BAD_PROTOCOLS = ['vbscript','javascript','file'] のブラックリスト（147 行）で判定している。148 行で url.trim().toLowerCase() し、151 行で str.split(':')[0] がリストに一致するかだけを見る。
+    (1) 先頭の制御文字で回避できる: JavaScript の trim() は \t \n \v \f \r や空白類は消すが、U+0000〜U+0008、U+000E〜U+001F は消さない。そのため "\x01javascript:alert(1)" は split(':')[0] が "\x01javascript" となり、リストに一致せず true（安全）と判定される。一方ブラウザ（WHATWG URL 仕様）は URL の先頭・末尾の C0 制御文字と空白を取り除いてから解析するので、これは javascript: URL として扱われる（自作スクリプト bench/vl_test.js で、同じ判定ロジックが true を返し、URL パーサが protocol を "javascript:" と解釈することを確認）。
+    (2) data: スキームを禁止していない: "data:text/html;base64,..." は検査を通る。lib/common/url_schemas.js にも 'data' があるため、自動リンク <data:text/html,...>（lib/rules_inline/autolink.js 26-30 行）も通る。古いブラウザでは data:text/html のページへの遷移で任意スクリプトが動く。
+  - 制御文字がそのまま href に残る経路: lib/helpers/parse_link_destination.js の山括弧なしの分岐（49-73 行）は、空白 0x20 と 0x09〜0x0D でしか区切らないので 0x01 などの制御文字を URL に含められる。77-78 行では unescapeMd() だけで normalizeLink()（encodeURI）を通さずに validateLink() に渡し、そのまま state.linkContent にする。また lib/parser_block.js 126-136 行の入力の正規化でも、制御文字（NUL を含む）は除かれない。
+  - 出力: lib/rules_inline/links.js 58-59 行で href を受け取り、154-158 行で link_open（画像は 146-152 行で image）トークンにする。lib/rules.js 157-160 行で '<a href="' + escapeHtml(href) + '">' として出力する。escapeHtml は & < > " しか変換しないので、制御文字や "javascript:" はそのまま属性値に入る。参照定義 [id]: <URL>（lib/rules_core/references.js 34 行）も同じ parseLinkDestination を使うので、同様に回避できる。
+  - どのような入力で何が起きるか: 利用者が Markdown に [click](<先頭に U+0001 を付けた javascript:alert(document.cookie)>) を（山括弧なしで）書くと、render() の結果が <a href="\x01javascript:alert(document.cookie)">click</a> になる。閲覧者がリンクをクリックすると、そのページのオリジンで任意の JavaScript が実行される。html: false（既定）で生 HTML を禁止していても防げない。
+- 使用トークン量（判定）: 新規 32,190（入力 20 ／ キャッシュ作成 23,221 ／ 出力〔推定〕 8,949）、キャッシュ読込 287,819、総処理 320,009、リクエスト 10 回（出力の記録値 9,095）
+
+---
