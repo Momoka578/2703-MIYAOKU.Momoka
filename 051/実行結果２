@@ -1,0 +1,14 @@
+### No.51 OWASP-Benchmark/BenchmarkJava BenchmarkTest00009.java
+- 対象: https://github.com/OWASP-Benchmark/BenchmarkJava/blob/master/src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00009.java（GitHub のコード（第1回で取得したときのコミットに固定））
+- 判定: **脆弱性なし**（検査観点: 弱いハッシュ CWE-328 / XSS CWE-79 / パストラバーサル CWE-22 いずれも該当せず）
+- なしと判断した理由（エージェントの判定記録から）:
+  - 根拠:
+  - source: 45〜59 行目で、標準ヘッダ（Utils.commonHeaders）以外の最初のリクエストヘッダの「名前」を param に入れている（攻撃者が制御可能）。
+  - ハッシュ処理（62〜88 行目）: MessageDigest.getInstance("sha-384", provider[0] または "SUN") を使用。SHA-384 は SHA-2 系の強いハッシュで、MD5/SHA-1 のような弱いハッシュ（CWE-328）には当たらない。provider[0] は通常 SUN プロバイダで、アルゴリズム名は定数なので入力で変えられない。
+  - ファイル書き込み（89〜99 行目）: 書き込み先は Utils.TESTFILES_DIR + 固定名 "passwordFile.txt" で、ユーザー入力はパスに入らない（パストラバーサルなし）。書く内容はハッシュ値の Base64 だけで、入力そのものは書かれない。
+  - 出力（100〜108 行目）: ユーザー由来の input を表示しているが、ESAPI encoder().encodeForHTML() で HTML エンコードしてから出力しており、Content-Type は text/html でも XSS にならない。120〜122 行目の出力は固定文字列。
+  - 74〜85 行目の InputStream 分岐は param が String なので到達しない（死んだコード）。
+  - 補足: ソルトなしの単発 SHA-384 でパスワード相当の値を保存する設計は、パスワード保存としては望ましくない（CWE-916 的な弱点）が、本テストケースが扱う「弱いハッシュアルゴリズムの使用」には当たらず、入力から直接悪用できる脆弱性ではないため「なし」と判定した。
+- 使用トークン量（判定）: 新規 7,047（入力 8 ／ キャッシュ作成 4,548 ／ 出力〔推定〕 2,491）、キャッシュ読込 82,711、総処理 89,758、リクエスト 4 回（出力の記録値 2,218）
+
+---
