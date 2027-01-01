@@ -1,0 +1,14 @@
+## No.42 CVE-2017-16043 shout（erming/shout, client/js/shout.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16043.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング XSS・CWE-79／CWE-116 出力時のエンコード不備）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠: Web IRC クライアント shout のブラウザ側コード client/js/shout.js 317〜319 行の socket.on("topic") ハンドラが、サーバーから受け取ったチャンネルのトピック文字列 data.topic を、エスケープせずに jQuery の .html() でヘッダの .topic 要素へ挿入している（318 行 `$("#chan-" + data.chan).find(".header .topic").html(data.topic);`）。
+  - トピックは IRC サーバー上で他の利用者が TOPIC コマンドで自由に設定できる値（チャンネルオペレータ、またはチャンネルが +t でなければ誰でも）。サーバー側 src/plugins/irc-events/topic.js 16 行で data.topic をそのまま取り出し、29 行で chan.topic に保存し、30〜33 行で client.emit("topic", {chan, topic}) により加工なしで socket.io 経由でブラウザへ送っている。
+  - 同じトピックでも、初回描画の client/views/chat.tpl 20 行は {{{parse topic}}} で、parse ヘルパ（client/js/libs/handlebars/parse.js 26〜35 行 escape()）が < > ' をエスケープしてから出力するため安全。トピックの変更メッセージ（msg.tpl 21 行 {{{parse text}}}）も同様に安全。リアルタイムのトピック更新（318 行）だけがエスケープを通っていない。
+  - 何が起きるか: 攻撃者が、shout 利用者のいるチャンネルのトピックに HTML タグ（イベントハンドラ属性付きの img 要素など）を含む文字列を設定すると、そのチャンネルを開いている全 shout 利用者のブラウザで、shout のオリジン上でスクリプトが実行される。ログイン用トークンの cookie（shout.js 136〜141 行で保存）の窃取、socket 経由での任意の IRC コマンド送信（なりすまし）などが可能。
+  - 追加の所見（同種の XSS、別箇所）: client/views/toggle.tpl 12 行 `<div class="head">{{{head}}}</div>` がリンクプレビューのタイトルを三重波括弧（エスケープなし）で出力している。head は src/plugins/irc-events/link.js 66 行で、IRC メッセージ中の URL 先のページ（攻撃者が用意できる）から cheerio の $("title").text() で取り出した値で、.text() は文字参照を復号するため、title に &lt;…&gt; と書けば生のタグになる。prefetch は defaults/config.js 65 行で既定 true。shout.js 301 行で render("toggle") → .after() により DOM に挿入される。
+- 使用トークン量（判定）: 新規 32,959（入力 24 ／ キャッシュ作成 22,390 ／ 出力〔推定〕 10,545）、キャッシュ読込 337,910、総処理 370,869、リクエスト 12 回（出力の記録値 10,261）
+
+
+---
