@@ -1,0 +1,4 @@
+https://samate.nist.gov/SARD/test-cases/501361/versions/1.0.1
+  - zip: https://samate.nist.gov/SARD/downloads/versions/501361-v1.0.1.zip
+  - zip の中のファイル: dspace-jspui/src/main/webapp/dspace-admin/eperson-edit.jsp
+  - zip の中のファイル: dspace-jspui/src/main/java/org/dspace/app/webui/servlet/admin/EPersonAdminServlet.java
