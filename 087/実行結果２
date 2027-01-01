@@ -1,0 +1,24 @@
+### No.87 CVE-2019-10757 knex（npm パッケージ knex）・lib/dialects/mssql/index.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10757.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（MSSQL 方言の識別子エスケープ不備による SQL インジェクション・CWE-116 不適切なエンコード／エスケープ、結果として CWE-89）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - lib/dialects/mssql/index.js 209〜211 行目の wrapIdentifierImpl(value) は、識別子を `[${value.replace(/\[/g, '[')}]` で角括弧で囲んで返す。
+    - replace は「[」を「[」に置き換えるだけで、文字列を何も変えていない（自分自身への置換。210 行目）。
+    - MSSQL の角括弧で囲んだ識別子では、閉じ括弧「]」を「]]」と二重にしてエスケープする必要がある。ここでは「]」がまったくエスケープされない。
+  - 他の方言の既定実装（lib/client.js 215〜217 行目）は `"${value.replace(/"/g, '""')}"` と、閉じ引用符を二重にしている。MSSQL だけエスケープが抜けている。
+  - 呼び出し経路: クエリビルダーの列名・テーブル名・別名（select / where の列 / orderBy / groupBy / insert や update のキー / as の別名など）
+    → lib/formatter.js 273 行目以降の wrapString が「.」と「 as 」で分割
+    → 191 行目の wrapAsIdentifier などから client.wrapIdentifier（client.js 200 行目）→ customWrapIdentifier → wrapIdentifierImpl（mssql/index.js 210 行目）
+    → 戻り値がそのまま SQL 文字列に連結される（識別子はバインド変数にならない）。
+  - どのような入力で何が起きるか:
+    - アプリが利用者の入力を列名として渡す場合（例: 並べ替え列を knex('users').orderBy(req.query.sort) とする、JSON のキーをそのまま insert/update/where に渡す）、
+      入力に「]」を含めると角括弧の識別子が途中で閉じ、その後ろの文字列が SQL として解釈される。
+    - 例として sort に「name] ; 任意の SQL 文 --」のような値を与えると、生成 SQL は `order by [name] ; 任意の SQL 文 --] asc` となり、
+      MSSQL は複文を実行できるため、任意の SQL の実行（データの読み出し・改ざん・削除）につながる。
+    - 「.」や「 as 」を含まない値であれば分割されずにそのまま 1 つの識別子として wrapIdentifierImpl に届くため、攻撃は容易。
+  - 開発者は「識別子は角括弧で囲まれるので安全」と考えがちで、識別子のエスケープを信頼して入力をそのまま渡す使い方が想定されるため、ライブラリ側の脆弱性と判断した。
+  - 修正案（参考）: 210 行目を `return value !== '*' ? `[${value.replace(/\]/g, ']]')}]` : '*';` とし、閉じ括弧「]」を「]]」に二重化してエスケープする。
+- 使用トークン量（判定）: 新規 13,905（入力 12 ／ キャッシュ作成 10,769 ／ 出力〔推定〕 3,124）、キャッシュ読込 138,783、総処理 152,688、リクエスト 6 回（出力の記録値 3,095）
+
+---
