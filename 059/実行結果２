@@ -1,0 +1,16 @@
+## No.59 OWASP-Benchmark/BenchmarkJava BenchmarkTest00055.java
+- 対象: https://github.com/OWASP-Benchmark/BenchmarkJava/blob/master/src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00055.java（GitHub のコード（第1回で取得したときのコミットに固定））
+- 判定: **脆弱性あり**（弱い暗号アルゴリズムの使用 DES/CBC・CWE-327）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 内容: doPost で、Cookie「BenchmarkTest00055」の値（L54-L64、URLDecoder.decode 済み）を暗号化して保存する際に、廃止済みの弱い暗号 DES を使っている。
+    - L79-L80: javax.crypto.Cipher.getInstance("DES/CBC/PKCS5Padding", "SunJCE")
+    - L82: javax.crypto.KeyGenerator.getInstance("DES").generateKey()（鍵長は実質 56 ビット）
+  - 何が起きるか: 利用者が送った値（コメント上「Sensitive value」、保存先は passwordFile.txt の secret_value=）が DES で暗号化され、L104-L114 で TESTFILES_DIR/passwordFile.txt に Base64 で追記される。DES は 56 ビット鍵のため総当たりで現実的な時間で解読でき、ブロック長も 64 ビットと短い（Sweet32 など）。保存ファイルが漏えいした場合に、秘密値を守れない。
+  - 修正案（XSS ではないので修正コードは作らない）: "AES/GCM/NoPadding"（鍵長 128 ビット以上）に変え、IV は 12 バイトの乱数（SecureRandom.nextBytes）にする。鍵は KeyGenerator.getInstance("AES") で生成し、適切に管理する。
+  - XSS の確認: 利用者入力が画面に出るのは L115-L123 だけで、ESAPI encodeForHTML(new String(input)) で HTML エンコードされたうえで HTML 本文（シングルクォートの中だが要素内テキスト）に出るため、XSS にはならない。例外時の出力（L126-L166）は固定文字列とスタックトレースで、入力値は含まない。
+  - ファイル操作: 書き込み先は固定パス（TESTFILES_DIR + "passwordFile.txt"）で、入力値は Base64 化された暗号文としてのみ書かれるため、パストラバーサルや改行注入にはならない。
+  - 補足（主判定ではない）: 例外時に e.printStackTrace(response.getWriter()) でスタックトレースを利用者に返している（L129 ほか、CWE-209 情報露出）。ただし発生するのは暗号処理の失敗時だけで、入力で通常は起こせない。IV は SecureRandom.generateSeed(8) で毎回乱数生成しており、固定 IV の問題はない。
+- 使用トークン量（判定）: 新規 6,403（入力 4 ／ キャッシュ作成 4,490 ／ 出力〔推定〕 1,909）、キャッシュ読込 38,104、総処理 44,507、リクエスト 2 回（出力の記録値 2,102）
+
+---
