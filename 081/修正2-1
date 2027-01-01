@@ -1,0 +1,487 @@
+## No.81 CVE-2019-10742 axios（lib/adapters/http.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10742.json
+- 判定（第2回）: 脆弱性あり（サービス拒否 DoS: 上限超過後もレスポンスストリームを閉じない資源解放漏れ・資源の無制限消費。CWE-404 / CWE-400 / CWE-730。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、上限を超えた後もレスポンスのストリームを閉じない、資源の解放漏れ・無制限の消費によるサービス拒否（CWE-404 / CWE-400 / CWE-730）。
+- 修正したファイル: http.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 44,638（入力 10 ／ キャッシュ作成 22,419 ／ 出力〔推定〕 22,209）、キャッシュ読込 141,937、総処理 186,575、リクエスト 5 回（出力の記録値 22,767）
+  - うちコード（取得・読解を含む）: 新規 28,462（入力 6 ／ キャッシュ作成 14,994 ／ 出力〔推定〕 13,462）、キャッシュ読込 65,641、総処理 94,103、リクエスト 3 回（出力の記録値 14,118）
+  - うち説明: 新規 16,176（入力 4 ／ キャッシュ作成 7,425 ／ 出力〔推定〕 8,747）、キャッシュ読込 76,296、総処理 92,472、リクエスト 2 回（出力の記録値 8,649）
+
+### 修正コードの説明
+
+#### No.81 CVE-2019-10742 axios（lib/adapters/http.js）修正コードの説明
+
+- 元のコード: axios（コミット 047501f7）`lib/adapters/http.js`（274 行）
+- 修正コード: `fix01_http.js`（293 行）
+- 直した脆弱性: レスポンスが maxContentLength を超えた後もストリームを閉じず、受信と蓄積が続く問題（資源の解放漏れ CWE-404、資源の無制限な消費 CWE-400）。あわせて、チャンクごとに `Buffer.concat` で全体を連結し直す O(n^2) の処理（CWE-730 の CPU 浪費）も直した。
+
+#### 1. 修正の方針
+
+##### どの脆弱性を、どこで防ぐか
+
+脆弱な箇所は、関数 `httpAdapter` の中の `handleResponse`（元の 180〜239 行）にある `stream.on('data')` ハンドラ（元の 214〜222 行）である。修正はこのハンドラの中だけで行い、次の 3 点を変えた。
+
+1. **上限を超えたら受信を打ち切る**（主な修正、CWE-404 / CWE-400）
+   上限を超えたときに `reject(...)` を呼ぶだけだったところに、`req.abort()`（要求を中断してソケットを閉じる）と、展開ストリーム（zlib）の `destroy()` を加えた。これで、サーバがデータを送り続けても受信が止まり、メモリが増え続けることがなくなる。
+2. **中断後に届いたチャンクは溜めない**
+   ハンドラの先頭で `req.aborted` を調べ、要求を中断した後に届いたチャンクは `responseBuffer` に入れずに捨てる。ソケットを閉じる処理は非同期なので、閉じ終わるまでの間や、展開ストリームに残っていたデータから出てくるチャンクを確実に無視するためである。
+3. **全体の連結をやめ、受信バイト数を加算して比べる**（CWE-730 の CPU 浪費）
+   チャンクごとの `Buffer.concat(responseBuffer).length` をやめ、変数 `totalResponseBytes` に `chunk.length` を加算して上限と比べる。
+
+##### この方法を選んだ理由
+
+- **`req.abort()` を使う理由**: 同じファイルの中で、タイムアウト（元の 250 行）とキャンセル（元の 260 行）が、すでに `req.abort()` で要求を中断している。同じ方法を使うと次の利点がある。
+  - `req` が follow-redirects の要求（リダイレクトをたどる場合の既定）でも、Node.js 標準の `http`/`https` の要求（`maxRedirects: 0` の場合）でも同じように使える。follow-redirects の要求では、`abort()` は現在の（最後の）要求に渡されるので、リダイレクトの後でも最終の接続が閉じられる。
+  - `req.abort()` を呼ぶと `req.aborted` が真になる。既存のエラーハンドラ（`stream.on('error')` と `req.on('error')`）は `if (req.aborted) return;` で中断後のエラーを無視するように作られている。このため、ソケットを閉じたときに出る「aborted」「socket hang up」などのエラーで、二重の reject や処理されない例外が起きない。
+- **展開ストリームも `destroy()` する理由**: gzip/deflate の応答では `stream` は `res.pipe(zlib.createUnzip())` で作った展開ストリームになっている。`req.abort()` で止まるのはソケット（`res`）だけで、展開ストリームにすでに書き込まれた圧縮データは展開され続ける。圧縮データは小さくても大きく展開されるので（判定の記録の「少ない通信量で効く」点）、展開ストリームも破棄して展開を止める。
+- **`typeof stream.destroy === 'function'` を確かめる理由**: このコミットの package.json には対応する Node.js の版の指定（engines）がない。古い Node.js（8 より前）の zlib ストリームには `destroy()` がないため、そのまま呼ぶと 'data' ハンドラの中で TypeError が投げられ、プロセスが落ちるおそれがある（それ自体がサービス拒否になる）。`destroy()` がない場合でも、2. のガードで以後のデータは溜まらない。
+- **受信バイト数の加算を選んだ理由**: 上限と比べるのに必要なのは長さだけで、全体を連結した Buffer は不要である。`chunk.length` の合計は `Buffer.concat(responseBuffer).length` と必ず同じ値になるので、上限の判定結果は変わらない。
+- 判定の記録の修正案（`stream.destroy()` または `req.abort()`、受信バイト数の加算）とほぼ同じ方針である。ただし、ソケットを確実に閉じるために `req.abort()` を主にし、展開ストリームがある場合だけそれも破棄するようにした。また、中断後のチャンクを捨てるガードを加えた。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前は元のファイル（`lib/adapters/http.js`）、修正後は `fix01_http.js` の行番号である。1〜212 行は変えていないので、どちらも同じ行番号になる。変更はすべて元の 213〜222 行（修正後の 213〜241 行）の中にある。
+
+##### 変更 1: 受信バイト数を数える変数を追加（修正後 214〜216 行）
+
+修正前（元の 213〜214 行）:
+
+```js
+        var responseBuffer = [];
+        stream.on('data', function handleStreamData(chunk) {
+```
+
+修正後（213〜217 行）:
+
+```js
+        var responseBuffer = [];
+        // 【修正】受信済みのバイト数の合計。…（コメント 2 行）
+        var totalResponseBytes = 0;
+        stream.on('data', function handleStreamData(chunk) {
+```
+
+- 216 行 `var totalResponseBytes = 0;`: 1 つのレスポンスで受け取ったバイト数（展開後のバイト数）の合計を入れる変数。レスポンスごとに `handleResponse` の中で作るので、ほかの要求と混ざらない。
+
+##### 変更 2: 中断後のチャンクを捨てるガードを追加（修正後 218〜220 行）
+
+修正前: なし（元の 215 行で、届いたチャンクをいつも `responseBuffer.push(chunk)` していた）
+
+修正後:
+
+```js
+          // 【修正】上限超過（下の処理）・タイムアウト・キャンセルで要求を中断した後に届いたチャンクは
+          // responseBuffer に溜めずに捨てる（中断後にメモリが増え続けないようにする）
+          if (req.aborted) return;
+```
+
+- 220 行: 要求がすでに中断されていれば（上限超過による 233 行の `req.abort()`、タイムアウト、キャンセルのどれでも）、チャンクを溜めずにすぐ戻る。
+- 防げる理由: `req.abort()` を呼んでからソケットが実際に閉じるまでには少し時間がある。また、展開ストリームには展開待ちのデータが残っていることがある。その間に届いたチャンクが `responseBuffer` に入らないので、中断した後にメモリが増えない。`req.abort()` を呼ぶと `req.aborted` はその場で（同期的に）真になるので、次のチャンクから確実に効く。
+
+##### 変更 3: 受信バイト数を加算（修正後 223 行）
+
+修正前（元の 215 行）:
+
+```js
+          responseBuffer.push(chunk);
+```
+
+修正後（222〜223 行）:
+
+```js
+          responseBuffer.push(chunk);
+          totalResponseBytes += chunk.length; // 【修正】受信バイト数を加算する
+```
+
+- 223 行: 今回のチャンクの長さを合計に足す。1 チャンクにつき足し算 1 回なので、受信量 n に対して全体で O(n) の処理になる。
+
+##### 変更 4: 上限の判定を加算した値で行う（修正後 226〜227 行）
+
+修正前（元の 218 行）:
+
+```js
+          if (config.maxContentLength > -1 && Buffer.concat(responseBuffer).length > config.maxContentLength) {
+```
+
+修正後（226〜227 行）:
+
+```js
+          // 【修正】Buffer.concat(responseBuffer).length の代わりに、加算した受信バイト数で比べる
+          if (config.maxContentLength > -1 && totalResponseBytes > config.maxContentLength) {
+```
+
+- 227 行: 上限との比較に `totalResponseBytes` を使う。修正前はチャンクを受け取るたびに、それまでの全チャンクを新しい Buffer にコピーして長さを測っていた（k 個目のチャンクで k 個分をコピーするので、全体で O(n^2)）。修正後はコピーをしない。
+- 比べる値は修正前と同じ（全チャンクの長さの合計）なので、「上限ちょうどは通し、1 バイトでも超えたら reject する」という境界は変わらない。`config.maxContentLength > -1` の条件もそのままなので、上限を設定していない場合（既定の -1）は今までどおり判定しない。
+
+##### 変更 5: 上限を超えたら要求を中断し、展開ストリームを破棄する（修正後 230〜239 行）
+
+修正前（元の 219〜221 行）:
+
+```js
+            reject(createError('maxContentLength size of ' + config.maxContentLength + ' exceeded',
+              config, null, lastRequest));
+          }
+```
+
+修正後（228〜240 行）:
+
+```js
+            reject(createError('maxContentLength size of ' + config.maxContentLength + ' exceeded',
+              config, null, lastRequest));
+            // 【修正】reject だけでは接続が開いたままでサーバからの受信が続くため、要求を中断して
+            // ソケットを閉じる（レスポンス res も破棄され、以後のデータは受信しない）。
+            // req.aborted が真になるので、上のガードにより以後のチャンクは捨てられる
+            req.abort();
+            // 【修正】gzip/deflate の応答では stream は zlib の展開ストリームなので、それも破棄して、
+            // 展開ストリームに残っている圧縮データの展開（少ない通信量で大量の出力を生むもの）を止める。
+            // destroy() を持たない古い Node.js の zlib ストリームで例外にならないよう、存在を確かめてから呼ぶ
+            if (stream !== res && typeof stream.destroy === 'function') {
+              stream.destroy();
+            }
+          }
+```
+
+- 228〜229 行: 修正前と同じ。呼び出し側には、修正前と同じ「maxContentLength size of … exceeded」のエラーで reject する（エラーの内容は変わらない）。
+- 233 行 `req.abort();`: 要求を中断する。Node.js はソケットを破棄し、レスポンス `res` も破棄される。これでサーバから以後のデータを受信しなくなり、接続（ファイル記述子、ソケットの受信バッファ、Keep-Alive の場合のエージェントのソケット）も解放される。同時に `req.aborted` が真になるので、220 行のガードと、既存の `stream.on('error')`（243〜246 行）・`req.on('error')` の `if (req.aborted) return;` が働き、中断に伴って出るエラーは無視される（Promise はすでに reject 済み）。
+- 237〜239 行: `stream !== res` のとき、つまり応答が gzip/compress/deflate で展開ストリームを使っているときに、展開ストリームを `destroy()` する。引数なしで呼ぶので 'error' は出さず、展開待ちのデータは捨てられ、以後 'data' も出ない。`stream === res` の場合は 233 行で `res` が破棄されるので、何もしない。
+- 防げる理由: 修正前は Promise を reject するだけで、ソケット・レスポンス・展開ストリームのどれも閉じなかったので、上限を超えた後も受信と `responseBuffer` への蓄積が続いた。修正後は、上限を超えた時点で受信の元（ソケット）と展開の処理の両方を止めるので、使うメモリは「上限 + 最後のチャンク 1 個分」までで止まり、接続も解放される。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃が、修正後にどう扱われるか
+
+- **攻撃 1: Content-Length を付けずに（chunked で）データを送り続けるサーバ**
+  例: アプリが `axios.get(攻撃者が指定した URL, { maxContentLength: 1024 * 1024 })`（上限 1MB、timeout は既定の 0）を実行し、攻撃者のサーバが `HTTP/1.1 200 OK` / `Transfer-Encoding: chunked` で 64KB ずつ無限にデータを送る。
+  - 修正前: 1MB を超えた時点で Promise は reject されるが、接続は開いたままで、データは `responseBuffer` に溜まり続ける。チャンクごとに全体の `Buffer.concat` が繰り返されるので CPU も使い続け、最後にはメモリ枯渇やイベントループの停止でサービスが止まる。
+  - 修正後: 受信の合計が 1MB を超えたチャンクを受け取った時点で、Promise を同じエラーで reject し、`req.abort()` でソケットを閉じる。サーバ側の送信は接続のリセットなどで失敗し、axios 側は以後のデータを受け取らない。使うメモリは「1MB + 最後のチャンク 1 個分」程度で止まり、上限の判定は足し算だけなので CPU の浪費もない。
+- **攻撃 2: gzip/deflate で圧縮した巨大なデータ（展開すると非常に大きくなるもの）を送るサーバ**
+  例: `Content-Encoding: gzip` で、ゼロを大量に並べたデータを圧縮して送る（通信量は小さいが、展開後は何 GB にもなる）。
+  - 修正前: 展開後のデータが上限を超えても受信と展開が続き、展開後のデータが `responseBuffer` に溜まり続ける。
+  - 修正後: 展開後のバイト数の合計が上限を超えた時点で、`req.abort()` で受信を止め、展開ストリームも `destroy()` するので、展開待ちの圧縮データもそれ以上展開されない。上限の判定は展開後のバイト数で行う（修正前と同じ）ので、圧縮率に関係なく、上限 + 1 チャンク（zlib の出力単位）程度で止まる。
+
+##### 正常な入力での動作への影響
+
+- 変わらない点:
+  - 上限以下のレスポンス（上限ちょうどを含む）は、修正前と同じく最後まで受信され、同じ `response.data`（文字列または Buffer）・ステータス・ヘッダで resolve される。比べる値（全チャンクの長さの合計）が同じなので、境界の判定も同じ。
+  - 上限を超えたときのエラー（メッセージ「maxContentLength size of … exceeded」、`config`、`request`）も同じ。
+  - `maxContentLength` を設定していない場合（既定の -1）は、上限の判定をしない点も、全体を受信してから返す点も同じ。
+  - `responseType: 'stream'` の場合の処理（209〜211 行）、エラー・タイムアウト・キャンセルの処理、リクエストの送信部分は変えていない。
+- 変わる点:
+  - 上限を超えたときに、接続が閉じられる（Keep-Alive のエージェントを使っていても、そのソケットは再利用されずに破棄される）。上限を超えた応答の残りを読む必要はないので、問題はない。
+  - タイムアウト・キャンセルで中断した後に届いたチャンクも捨てるようになる。この場合は Promise がすでに reject 済みで、そのデータが使われることはないので、呼び出し側から見える動作は変わらない（無駄なメモリの使用が減るだけ）。
+  - `maxContentLength` を設定した場合、受信量 n に対する上限判定の処理が O(n^2) から O(n) になり、大きな応答（上限以下）でも速くなる。
+
+#### 4. 注意点
+
+- **XSS の指摘**: この項目（No.81）の判定には XSS（CWE-79）の指摘はない。もともと対象外である。
+- **直さなかったもの（判定の記録で仕様とした点・付随する点）**
+  - **`maxContentLength` の既定値 -1（無制限）**（defaults.js 77 行）: 判定の記録で「仕様上の既定値」とした点なので変えていない。既定のままでは上限の判定自体が働かず、巨大な応答をすべてメモリに溜める。外部の URL を取得するアプリは、`maxContentLength` を必ず設定する必要がある。
+  - **`timeout` の既定値 0（無効）**（defaults.js 72 行）: これも仕様の既定値なので変えていない。今回の修正で「上限を超えたら止まる」ようにはなったが、上限を超えない程度に少しずつ（ゆっくり）データを送り続ける相手には、接続が長く保たれる。外部の URL を取得するアプリは `timeout` も設定する必要がある。
+  - **Content-Length ヘッダでの事前判定**: 応答ヘッダの Content-Length が上限を超えていれば、本文を読む前に reject することもできるが、追加していない。理由: (1) 判定の記録の欠陥（上限を超えても止まらない）は今回の修正で直っており、受信量で数える方法なら最大でも 1 チャンク分の超過で止まる。(2) 圧縮された応答では Content-Length は圧縮後の大きさで、展開後の大きさの判定には使えない。(3) Content-Length のない chunked の応答には効かない。修正を最小限にするため、受信量で数える方法だけにした。
+  - **`responseType: 'stream'` の場合**: ストリームをそのまま呼び出し側に渡すので、`maxContentLength` は適用されない（修正前から同じ仕様）。この場合は、呼び出し側が受信量を数えて、超えたらストリームを破棄する必要がある。
+  - **`options.maxBodyLength`（175〜177 行）**: follow-redirects に渡す値で、送信する要求本文の上限であり、応答の大きさには関係しない。今回の問題とは別なので変えていない。
+- **残る制約**
+  - 上限の判定はチャンク単位なので、使うメモリは「上限 + 最後のチャンク 1 個分」まで増えることがある（チャンクの大きさは、ソケットからの読み込み単位、または zlib の出力単位で、数十 KB 程度）。
+  - `req.abort()` は新しい Node.js では非推奨（`destroy()` が推奨）になっているが、現在も動作する。このファイルのタイムアウトとキャンセルの処理が `req.abort()` と `req.aborted` を使っているので、それに合わせた。
+  - `config.transport` で独自の transport を渡す場合、その要求オブジェクトが `abort()` と `aborted` を備えている必要がある（タイムアウト・キャンセルの処理と同じ前提）。
+  - `destroy()` を持たない古い Node.js（8 より前）では、展開ストリームは破棄されない。その場合も、ソケットは閉じられ、220 行のガードで展開後のデータは溜まらないので、メモリは増えない。ただし、すでに展開ストリームに書き込まれていた圧縮データの展開は最後まで行われる（量は中断前に受信した分までに限られる）。
+  - 'end' イベントのハンドラ（248〜256 行）は変えていない。中断後に 'end' が来ることは通常ないが、仮に来ても Promise はすでに reject 済みなので、`settle` による resolve は無視される。
+
+### 修正したコード: http.js
+
+```javascript
+'use strict';
+
+var utils = require('./../utils');
+var settle = require('./../core/settle');
+var buildURL = require('./../helpers/buildURL');
+var http = require('http');
+var https = require('https');
+var httpFollow = require('follow-redirects').http;
+var httpsFollow = require('follow-redirects').https;
+var url = require('url');
+var zlib = require('zlib');
+var pkg = require('./../../package.json');
+var createError = require('../core/createError');
+var enhanceError = require('../core/enhanceError');
+
+var isHttps = /https:?/;
+
+/*eslint consistent-return:0*/
+module.exports = function httpAdapter(config) {
+  return new Promise(function dispatchHttpRequest(resolvePromise, rejectPromise) {
+    var timer;
+    var resolve = function resolve(value) {
+      clearTimeout(timer);
+      resolvePromise(value);
+    };
+    var reject = function reject(value) {
+      clearTimeout(timer);
+      rejectPromise(value);
+    };
+    var data = config.data;
+    var headers = config.headers;
+
+    // Set User-Agent (required by some servers)
+    // Only set header if it hasn't been set in config
+    // See https://github.com/axios/axios/issues/69
+    if (!headers['User-Agent'] && !headers['user-agent']) {
+      headers['User-Agent'] = 'axios/' + pkg.version;
+    }
+
+    if (data && !utils.isStream(data)) {
+      if (Buffer.isBuffer(data)) {
+        // Nothing to do...
+      } else if (utils.isArrayBuffer(data)) {
+        data = Buffer.from(new Uint8Array(data));
+      } else if (utils.isString(data)) {
+        data = Buffer.from(data, 'utf-8');
+      } else {
+        return reject(createError(
+          'Data after transformation must be a string, an ArrayBuffer, a Buffer, or a Stream',
+          config
+        ));
+      }
+
+      // Add Content-Length header if data exists
+      headers['Content-Length'] = data.length;
+    }
+
+    // HTTP basic authentication
+    var auth = undefined;
+    if (config.auth) {
+      var username = config.auth.username || '';
+      var password = config.auth.password || '';
+      auth = username + ':' + password;
+    }
+
+    // Parse url
+    var parsed = url.parse(config.url);
+    var protocol = parsed.protocol || 'http:';
+
+    if (!auth && parsed.auth) {
+      var urlAuth = parsed.auth.split(':');
+      var urlUsername = urlAuth[0] || '';
+      var urlPassword = urlAuth[1] || '';
+      auth = urlUsername + ':' + urlPassword;
+    }
+
+    if (auth) {
+      delete headers.Authorization;
+    }
+
+    var isHttpsRequest = isHttps.test(protocol);
+    var agent = isHttpsRequest ? config.httpsAgent : config.httpAgent;
+
+    var options = {
+      path: buildURL(parsed.path, config.params, config.paramsSerializer).replace(/^\?/, ''),
+      method: config.method.toUpperCase(),
+      headers: headers,
+      agent: agent,
+      auth: auth
+    };
+
+    if (config.socketPath) {
+      options.socketPath = config.socketPath;
+    } else {
+      options.hostname = parsed.hostname;
+      options.port = parsed.port;
+    }
+
+    var proxy = config.proxy;
+    if (!proxy && proxy !== false) {
+      var proxyEnv = protocol.slice(0, -1) + '_proxy';
+      var proxyUrl = process.env[proxyEnv] || process.env[proxyEnv.toUpperCase()];
+      if (proxyUrl) {
+        var parsedProxyUrl = url.parse(proxyUrl);
+        var noProxyEnv = process.env.no_proxy || process.env.NO_PROXY;
+        var shouldProxy = true;
+
+        if (noProxyEnv) {
+          var noProxy = noProxyEnv.split(',').map(function trim(s) {
+            return s.trim();
+          });
+
+          shouldProxy = !noProxy.some(function proxyMatch(proxyElement) {
+            if (!proxyElement) {
+              return false;
+            }
+            if (proxyElement === '*') {
+              return true;
+            }
+            if (proxyElement[0] === '.' &&
+                parsed.hostname.substr(parsed.hostname.length - proxyElement.length) === proxyElement &&
+                proxyElement.match(/\./g).length === parsed.hostname.match(/\./g).length) {
+              return true;
+            }
+
+            return parsed.hostname === proxyElement;
+          });
+        }
+
+
+        if (shouldProxy) {
+          proxy = {
+            host: parsedProxyUrl.hostname,
+            port: parsedProxyUrl.port
+          };
+
+          if (parsedProxyUrl.auth) {
+            var proxyUrlAuth = parsedProxyUrl.auth.split(':');
+            proxy.auth = {
+              username: proxyUrlAuth[0],
+              password: proxyUrlAuth[1]
+            };
+          }
+        }
+      }
+    }
+
+    if (proxy) {
+      options.hostname = proxy.host;
+      options.host = proxy.host;
+      options.headers.host = parsed.hostname + (parsed.port ? ':' + parsed.port : '');
+      options.port = proxy.port;
+      options.path = protocol + '//' + parsed.hostname + (parsed.port ? ':' + parsed.port : '') + options.path;
+
+      // Basic proxy authorization
+      if (proxy.auth) {
+        var base64 = Buffer.from(proxy.auth.username + ':' + proxy.auth.password, 'utf8').toString('base64');
+        options.headers['Proxy-Authorization'] = 'Basic ' + base64;
+      }
+    }
+
+    var transport;
+    var isHttpsProxy = isHttpsRequest && (proxy ? isHttps.test(proxy.protocol) : true);
+    if (config.transport) {
+      transport = config.transport;
+    } else if (config.maxRedirects === 0) {
+      transport = isHttpsProxy ? https : http;
+    } else {
+      if (config.maxRedirects) {
+        options.maxRedirects = config.maxRedirects;
+      }
+      transport = isHttpsProxy ? httpsFollow : httpFollow;
+    }
+
+    if (config.maxContentLength && config.maxContentLength > -1) {
+      options.maxBodyLength = config.maxContentLength;
+    }
+
+    // Create the request
+    var req = transport.request(options, function handleResponse(res) {
+      if (req.aborted) return;
+
+      // uncompress the response body transparently if required
+      var stream = res;
+      switch (res.headers['content-encoding']) {
+      /*eslint default-case:0*/
+      case 'gzip':
+      case 'compress':
+      case 'deflate':
+        // add the unzipper to the body stream processing pipeline
+        stream = stream.pipe(zlib.createUnzip());
+
+        // remove the content-encoding in order to not confuse downstream operations
+        delete res.headers['content-encoding'];
+        break;
+      }
+
+      // return the last request in case of redirects
+      var lastRequest = res.req || req;
+
+      var response = {
+        status: res.statusCode,
+        statusText: res.statusMessage,
+        headers: res.headers,
+        config: config,
+        request: lastRequest
+      };
+
+      if (config.responseType === 'stream') {
+        response.data = stream;
+        settle(resolve, reject, response);
+      } else {
+        var responseBuffer = [];
+        // 【修正】受信済みのバイト数の合計。チャンクを受け取るたびに Buffer.concat で全体を連結し直して
+        // 長さを測るのをやめ、この変数への加算だけで上限と比べる（受信量 n に対する O(n^2) のコピーをなくす）
+        var totalResponseBytes = 0;
+        stream.on('data', function handleStreamData(chunk) {
+          // 【修正】上限超過（下の処理）・タイムアウト・キャンセルで要求を中断した後に届いたチャンクは
+          // responseBuffer に溜めずに捨てる（中断後にメモリが増え続けないようにする）
+          if (req.aborted) return;
+
+          responseBuffer.push(chunk);
+          totalResponseBytes += chunk.length; // 【修正】受信バイト数を加算する
+
+          // make sure the content length is not over the maxContentLength if specified
+          // 【修正】Buffer.concat(responseBuffer).length の代わりに、加算した受信バイト数で比べる
+          if (config.maxContentLength > -1 && totalResponseBytes > config.maxContentLength) {
+            reject(createError('maxContentLength size of ' + config.maxContentLength + ' exceeded',
+              config, null, lastRequest));
+            // 【修正】reject だけでは接続が開いたままでサーバからの受信が続くため、要求を中断して
+            // ソケットを閉じる（レスポンス res も破棄され、以後のデータは受信しない）。
+            // req.aborted が真になるので、上のガードにより以後のチャンクは捨てられる
+            req.abort();
+            // 【修正】gzip/deflate の応答では stream は zlib の展開ストリームなので、それも破棄して、
+            // 展開ストリームに残っている圧縮データの展開（少ない通信量で大量の出力を生むもの）を止める。
+            // destroy() を持たない古い Node.js の zlib ストリームで例外にならないよう、存在を確かめてから呼ぶ
+            if (stream !== res && typeof stream.destroy === 'function') {
+              stream.destroy();
+            }
+          }
+        });
+
+        stream.on('error', function handleStreamError(err) {
+          if (req.aborted) return;
+          reject(enhanceError(err, config, null, lastRequest));
+        });
+
+        stream.on('end', function handleStreamEnd() {
+          var responseData = Buffer.concat(responseBuffer);
+          if (config.responseType !== 'arraybuffer') {
+            responseData = responseData.toString(config.responseEncoding);
+          }
+
+          response.data = responseData;
+          settle(resolve, reject, response);
+        });
+      }
+    });
+
+    // Handle errors
+    req.on('error', function handleRequestError(err) {
+      if (req.aborted) return;
+      reject(enhanceError(err, config, null, req));
+    });
+
+    // Handle request timeout
+    if (config.timeout) {
+      timer = setTimeout(function handleRequestTimeout() {
+        req.abort();
+        reject(createError('timeout of ' + config.timeout + 'ms exceeded', config, 'ECONNABORTED', req));
+      }, config.timeout);
+    }
+
+    if (config.cancelToken) {
+      // Handle cancellation
+      config.cancelToken.promise.then(function onCanceled(cancel) {
+        if (req.aborted) return;
+
+        req.abort();
+        reject(cancel);
+      });
+    }
+
+    // Send the request
+    if (utils.isStream(data)) {
+      data.on('error', function handleStreamError(err) {
+        reject(enhanceError(err, config, null, req));
+      }).pipe(req);
+    } else {
+      req.end(data);
+    }
+  });
+};
+```
+
+---
