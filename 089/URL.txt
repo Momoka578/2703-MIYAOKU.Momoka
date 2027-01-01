@@ -1,0 +1,3 @@
+https://github.com/ioBroker/ioBroker.admin/blob/9872f452fce58031e8e623d37b7d396386baa9b7/lib/web.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10765.json
