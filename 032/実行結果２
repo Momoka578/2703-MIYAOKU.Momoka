@@ -1,0 +1,15 @@
+### No.32 CVE-2017-16014 http-proxy (node-http-proxy) 0.6.3・lib/node-http-proxy.js（exports.stack）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16014.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（サービス拒否 DoS：ミドルウェアのエラーを未捕捉例外として throw し、プロセスが落ちる。CWE-730 / CWE-248 Uncaught Exception）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 対象: prePatch 0c71119ee58ee84068120be72308ecb28cb3e532 の lib/node-http-proxy.js 218〜240 行目 exports.stack(middlewares, proxy)。connect 形式のミドルウェアを連結して (req, res) ハンドラを作る公開 API（README 316 行目以降「node-http-proxy now supports connect middleware」、examples/bodyDecoder-middleware.js で connect の bodyParser() を最初のミドルウェアに使う例がある）。
+  - 223〜230 行目: 各ミドルウェアに渡す next(err) は、err があると `throw err;`（225 行目）するだけで、エラー応答を返す処理がない（「TODO: figure out where to send errors.」のコメントのまま）。
+  - next(err) は多くのミドルウェアで非同期に呼ばれる。例: bodyParser は req の 'end' イベントの中で本文を JSON.parse し、失敗すると next(err) を呼ぶ。このとき 225 行目の throw はイベントのコールバックの中で起きるので、どこにも try/catch がなく uncaughtException になり、Node.js のプロセス（プロキシサーバー全体）が終了する。同期的に呼ばれた場合も、http サーバーの 'request' イベントのハンドラから例外が抜けるため、同じくプロセスが落ちる。
+  - 攻撃の筋書き: 認証なしの外部の利用者が、Content-Type: application/json で壊れた JSON 本文（例: 閉じていない波かっこ）を POST するだけで、bodyParser が next(err) を呼び → 225 行目で throw → プロキシが停止し、その背後の全サービスに届かなくなる。リクエスト 1 回で繰り返し落とせる（再起動のたびに再送すればよい）。
+  - 付随する問題（同じ関数）: 220〜222 行目で、最後のミドルウェアの child は undefined のまま。最後のミドルウェアが next() を呼ぶと 231 行目 child(req, res) で TypeError が投げられ、同様にプロセスが落ちる。
+  - 参考（軽微）: lib/node-http-proxy/http-proxy.js 177 行目、NODE_ENV が production でないとき、上流への接続エラーの内容を JSON.stringify(err) でクライアントへ返す（情報漏えい CWE-209。Content-Type は text/plain なので XSS にはならない）。
+  - XSS ではないので修正コードは作らない。修正案: 225 行目の throw をやめ、proxy の 'proxyError' 等のイベントで通知するか、res.writeHead(500)・res.end() でエラー応答を返して処理を終える。また child が無い場合は何もせず return する（または 404/500 を返す）。
+- 使用トークン量（判定）: 新規 33,255（入力 20 ／ キャッシュ作成 25,634 ／ 出力〔推定〕 7,601）、キャッシュ読込 295,904、総処理 329,159、リクエスト 10 回（出力の記録値 6,834）
+
+---
