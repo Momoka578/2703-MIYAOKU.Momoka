@@ -1,0 +1,3 @@
+https://github.com/lodash/lodash/blob/1f8ea07746963a535385a5befc19fa687a627d2b/lodash.js
+
+https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10744.json
