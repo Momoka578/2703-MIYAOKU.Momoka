@@ -1,0 +1,233 @@
+## No.86 CVE-2019-10750 deeply (alexindigo/deeply v3.0.0, lib/reduce_object.js, merge.js, adapters/object.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10750.json
+- 判定（第2回）: 脆弱性あり（プロトタイプ汚染 Prototype Pollution・CWE-1321 / CWE-915。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるプロトタイプ汚染（CWE-1321 / CWE-915）。
+- 修正したファイル: reduce_object.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 47,597（入力 12 ／ キャッシュ作成 27,758 ／ 出力〔推定〕 19,827）、キャッシュ読込 156,547、総処理 204,144、リクエスト 6 回（出力の記録値 20,014）
+  - うちコード（取得・読解を含む）: 新規 20,620（入力 8 ／ キャッシュ作成 9,569 ／ 出力〔推定〕 11,043）、キャッシュ読込 86,920、総処理 107,540、リクエスト 4 回（出力の記録値 11,257）
+  - うち説明: 新規 26,977（入力 4 ／ キャッシュ作成 18,189 ／ 出力〔推定〕 8,784）、キャッシュ読込 69,627、総処理 96,604、リクエスト 2 回（出力の記録値 8,757）
+
+### 修正コードの説明
+
+#### No.86 CVE-2019-10750 deeply（alexindigo/deeply v3.0.0）の修正コードの説明
+
+- 修正したファイル: `lib/reduce_object.js`（修正版: `fix01_reduce_object.js`）
+- 修正の対象: プロトタイプ汚染（Prototype Pollution・CWE-1321 / CWE-915）
+- 他のファイル（`merge.js`、`adapters/object.js`、`immutable.js`、`mutable.js` など）は変更していない。
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性と場所
+
+deeply では、オブジェクト同士の深いマージは、すべて `lib/reduce_object.js` の `reduceObject()` を通る。
+
+- 通常のオブジェクト: `merge.js` → `adapters/object.js` → `reduceObject()`
+- 関数（ludicrous モードなどで関数用アダプタを使う場合）: `extra/functions_clone.js` / `extra/functions_extend.js` → `reduceObject()`
+
+`reduceObject()` は、マージ元（source）の各キーについて `acc[key] = merge(acc[key], source[key])` を実行する。ここでキーを検査していないことと、`acc[key]` が「acc 自身のプロパティ」でなく「プロトタイプから継承した値」でもそのままマージ先として使われることが、プロトタイプ汚染の原因である。
+
+- キー `__proto__`: `acc['__proto__']` は acc のプロトタイプ（通常は `Object.prototype`）を返す。これがマージ先になり、`Object.prototype` に攻撃者のプロパティが書き込まれる。
+- 一般化すると、「継承した値（acc 自身のものではないオブジェクト）の中へ再帰して書き込む」ことが問題である。`Object.prototype` に限らず、クラスのプロトタイプに置かれた共有オブジェクトなども同じ形で書き換えられる。
+
+そこで、この 1 か所（`reduceObject()` の反復処理）で次の 2 つの対策を行う。
+
+1. キーが `__proto__` のときは読み飛ばす（コピーしない）。
+2. マージ先の既存の値として使うのは、acc 自身のプロパティ（`Object.prototype.hasOwnProperty.call(acc, key)` が true のもの）だけにする。継承した値は `undefined` とみなす。`merge()` は `undefined` を「常に上書きする値」として扱う。そのため新しい値が作られ、acc 自身のプロパティとして設定される。継承元のオブジェクトには一切書き込まない。
+
+##### この方法を選んだ理由
+
+- **1 か所で全経路を防げる**: オブジェクトや関数のプロパティを再帰的にコピーする処理は、すべて `reduceObject()` を通る。ここを直せば、`deeply()`（immutable）、`deeply.mutable()`、ludicrous モード（関数のクローン）のどの入口でも、どの深さでも防げる。`merge()` は再帰のたびに `reduceObject()` を呼ぶので、`{"a": {"b": {"__proto__": ...}}}` のような深い位置のキーも同じく処理される。
+- **`__proto__` は読み飛ばす**: 「継承した値は使わない」という対策 2 だけでは不十分である。読み出しは防げても、最後の `acc['__proto__'] = 新しいオブジェクト` という代入が `__proto__` のセッターとして働き、結果のオブジェクトのプロトタイプが攻撃者のオブジェクトに差し替わる（結果のオブジェクトだけが `isAdmin` などを継承する）。これを防ぐため、`__proto__` は明示的に除外する。
+  - `Object.defineProperty` で「`__proto__` という名前の普通のプロパティ」として残す方法もある。しかしそうすると、結果のオブジェクトをアプリが `Object.assign()` や別のマージ関数に渡したときに、そこで改めてプロトタイプの差し替えや汚染が起きる。そのため、残さずに捨てる方が安全と判断した。
+  - 例外を投げる方法は採らなかった。アプリが例外を処理していないと、細工した入力 1 つでプロセスが落ちる（サービス停止）おそれがあるためである。
+- **`constructor` / `prototype` はキー名で除外せず、対策 2 で防ぐ**: 判定時のメモでは `constructor` と `prototype` も読み飛ばす案があった。しかし、これらは JSON データのフィールド名として正当に使われうる。名前だけで捨てると、正常なデータが失われる。
+  - 通常のオブジェクトでは、`constructor` は自身のプロパティでなく `Object.prototype` から継承した値である。そのため対策 2 により `undefined` とみなされ、`Object`（コンストラクタ関数）やその `prototype` へは再帰しない。
+  - 結果として、`{"constructor": {"prototype": {...}}}` という経路も、名前で除外しなくても防げる。
+
+#### 2. 変更箇所ごとの説明
+
+##### 変更箇所 1: `lib/reduce_object.js` 4〜7 行目（追加）
+
+修正前: なし（2 行目 `module.exports = reduceObject;` の後は、すぐ関数の説明コメント）
+
+修正後:
+
+```js
+// 【修正】「自身のプロパティか」を調べる関数を Object.prototype から直接取り出しておく。
+// マージ先が hasOwnProperty という名前のプロパティを持っている場合や、
+// プロトタイプを持たないオブジェクト（Object.create(null)）の場合でも、正しく判定できるようにするため。
+var hasOwn = Object.prototype.hasOwnProperty;
+```
+
+- 7 行目: `Object.prototype.hasOwnProperty` を変数 `hasOwn` に取り出す。後で `hasOwn.call(acc, key)` の形で使う。
+- `acc.hasOwnProperty(key)` と書かない理由は 2 つある。
+  - マージ先が、マージの結果として `hasOwnProperty` という名前のデータを持つ場合がある。このデータは外部入力から入りうる。例: `{"hasOwnProperty": 1}` をマージした後のオブジェクト。こうなると、`acc.hasOwnProperty` は関数ではなくなる。
+  - `Object.create(null)` で作られたオブジェクトは、`hasOwnProperty` メソッドをそもそも持たない。
+- どちらの場合も、`acc.hasOwnProperty(key)` は例外になったり、誤った判定をしたりする。
+
+##### 変更箇所 2: `lib/reduce_object.js` 24〜31 行目（追加。修正前の 17〜19 行目の間）
+
+修正前（17〜19 行目）:
+
+```js
+  Object.keys(source).reduce(function(acc, key)
+  {
+    acc[key] = merge(acc[key], source[key]);
+```
+
+修正後（22〜31 行目）:
+
+```js
+  Object.keys(source).reduce(function(acc, key)
+  {
+    // 【修正】`__proto__` というキーは読み飛ばす（コピーしない）。
+    // （コメント 3 行省略）
+    if (key === '__proto__')
+    {
+      return acc;
+    }
+```
+
+- 28 行目: キーが `__proto__` のとき、次の 29〜31 行目へ進む。
+- 30 行目: 何もせずに acc をそのまま返し、次のキーへ進む。`reduce` のコールバックなので、`return acc;` で「このキーは処理しない」ことになる。
+- 防げる理由:
+  - `__proto__` キーでは、`acc['__proto__']` の読み出しが起きない。そのため、`Object.prototype`（または acc のプロトタイプ）がマージ先として `merge()` に渡ることがない。
+  - `acc['__proto__'] = ...` の代入も起きない。そのため、acc のプロトタイプが差し替わることもない。
+- キーの比較は `===` で行う。`Object.keys()` が返すキーは常に文字列であり、`__proto__` の表記はこれ 1 通りなので、正規化は不要である。
+
+##### 変更箇所 3: `lib/reduce_object.js` 33〜40 行目（修正前の 19 行目を変更）
+
+修正前（19 行目）:
+
+```js
+    acc[key] = merge(acc[key], source[key]);
+```
+
+修正後（33〜40 行目）:
+
+```js
+    // 【修正】マージ先の既存の値として使うのは、acc 自身のプロパティだけにする。
+    // （コメント 3 行省略）
+    var current = hasOwn.call(acc, key) ? acc[key] : undefined;
+
+    // 【修正】merge に渡す既存の値を acc[key] から current に変更
+    acc[key] = merge(current, source[key]);
+```
+
+- 37 行目: acc 自身がキー `key` のプロパティを持つときだけ、その値 `acc[key]` を `current` にする。持たない（プロトタイプから継承しているか、どこにもない）ときは `undefined` にする。
+- 40 行目: `merge()` の第 1 引数（マージ先の既存の値）を、`acc[key]` から `current` に変えた。代入先は従来どおり `acc[key]` である。
+- `merge()` の動作（`merge.js` 30〜33 行目）: `current` が `undefined` だと、`typeOf(to) != type` が成り立つ（`undefined` の型はオブジェクトや配列の型と一致しない）。そのため、`getInitialValue()` で新しい空の値（`{}`、`[]`、`new Date()` など）が作られる。その新しい値に source の内容がコピーされる。
+- 防げる理由: 継承した値には二度と再帰しない。そのため、次の書き換えは起きない。
+  - `Object.prototype` などの組み込みのプロトタイプ
+  - クラスのプロトタイプに置かれた共有のオブジェクト・配列・Date
+  - `Object`（コンストラクタ）の `prototype`
+- 書き換えられるのは、マージ先自身が持っているプロパティ（呼び出し側が渡した値の一部）だけになる。
+
+##### 変更していない箇所
+
+- `Object.keys(source)` で source 自身の列挙可能なキーだけを反復する点は、元のコードと同じ。
+- 代入 `acc[key] = ...` の形は変えていない。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+
+1. `deeply(defaults, JSON.parse('{"__proto__": {"isAdmin": true}}'))`（immutable・既定のエクスポート）
+   - 修正前: `merge(undefined, defaults)` で新しい `{}` が作られる。次に、2 つ目の引数を `reduceObject` でマージするとき、`acc['__proto__']`（= `Object.prototype`）がマージ先になる。そのため `Object.prototype.isAdmin = true` が書き込まれ、`({}).isAdmin === true` になる。
+   - 修正後: `__proto__` キーは 28〜31 行目で読み飛ばされる。`Object.prototype` は変更されず、`({}).isAdmin` は `undefined` のまま。戻り値は `defaults` の内容のコピーで、`__proto__` キーの中身は含まれない。戻り値のプロトタイプも通常の `Object.prototype` のまま。
+2. `deeply.mutable(target, JSON.parse('{"__proto__": {"isAdmin": true}}'))`（mutable）
+   - 1 と同じく `__proto__` キーが読み飛ばされる。`Object.prototype` も `target` のプロトタイプも変わらない。
+3. 深い位置の `__proto__`
+   - 例: `{"a": {"b": {"__proto__": {"polluted": 1}}}}`
+   - `merge()` は再帰のたびに `reduceObject()` を通るので、どの深さでも同じく読み飛ばされる。結果は `{a: {b: {}}}` になる。
+4. `toString` や `hasOwnProperty` の上書きによるサービス停止（CWE-400）
+   - 例: `{"__proto__": {"toString": "x", "hasOwnProperty": 1}}`
+   - `Object.prototype` に届かないので、プロセス内の他のオブジェクトには影響しない。
+   - なお、`{"toString": "x"}` のように最上位に置いた場合は、結果のオブジェクト自身のプロパティとして設定されるだけである。他のオブジェクトには影響しない。
+5. `{"constructor": {"prototype": {"isAdmin": true}}}`
+   - 修正後: マージ先の通常のオブジェクトは `constructor` を自身のプロパティとして持たない。そのため 37 行目で `current` は `undefined` になり、新しい `{}` に `{prototype: {isAdmin: true}}` がコピーされる。
+   - 結果のオブジェクトの自身のプロパティ `constructor` がそのデータになるだけで、`Object.prototype` は変わらない。
+   - 元のコードでも、既定の型判定（`precise-typeof`）では `Object` が `'function'`、入力が `'object'` と型が違うため、この経路は汚染に至らなかった。ただし、呼び出し側が独自の型判定（`useCustomTypeOf`）で関数も `'object'` と判定する設定にしていると、`Object.prototype` まで届いていた。修正後は、この設定でも最初の段階で継承した `constructor` へ再帰しないため、汚染されない。
+6. 関数のクローン（ludicrous モード）の経路
+   - `extra/functions_clone.js` と `extra/functions_extend.js` も同じ `reduceObject()` を使う。そのため、関数の自身のプロパティに `__proto__` があっても読み飛ばされる。
+   - `Function.prototype` などの継承した値へも再帰しない。
+
+##### 正常な入力での動作への影響
+
+- 変わらない点:
+  - `__proto__` 以外のキーは、従来どおりすべてコピー・深いマージされる。
+  - マージ先が自身のプロパティとして持っている値への深いマージは、従来と同じ動作になる。オブジェクトはキーごとにマージされ、配列・Date は各アダプタの規則どおりに置き換えられる。
+  - immutable（既定）の `deeply(a, b, ...)` は、毎回新しい `{}` から始まり、その自身のプロパティだけを扱う。そのため、既定の型判定では、`__proto__` キーを含まない入力の結果は修正前と同じになる（新しい `{}` が継承しているのは `Object.prototype` の関数だけで、元のコードでもそれらはマージ先として使われず置き換えられていたため）。
+  - `constructor`・`prototype`・`hasOwnProperty`・`toString` などの名前のキーも、普通のデータとして従来どおりコピーされる。
+- 変わる点:
+  - **キー `__proto__` はコピーされなくなる。** JSON で `"__proto__"` という名前のフィールドを正当に使っているデータは、そのフィールドが結果から落ちる。
+  - **mutable で、マージ先がプロトタイプから値を継承している場合**: 例えば `Object.create(proto)` で作ったオブジェクトや、プロトタイプに既定値のオブジェクトを置いたクラスのインスタンスをマージ先にする場合が当たる。
+    - 修正前は、継承元の共有オブジェクトそのものを書き換えていた。同じプロトタイプを持つ全オブジェクトに影響していた。
+    - 修正後は、マージ先自身の新しいプロパティとして値が作られ、継承元は変わらない。
+    - このとき新しい値は source の内容だけから作られる。そのため、継承元のオブジェクトにあって source にないキーは、マージ先自身のプロパティには含まれない。
+
+#### 4. 注意点
+
+- **XSS について**: この判定の記録には、XSS（CWE-79）そのものの指摘はない。「汚染されたプロパティがテンプレートに出力されれば XSS につながる」という指摘は、プロトタイプ汚染の影響として書かれたものである。プロトタイプ汚染を防ぐこの修正で、その前提がなくなる。アプリ側のテンプレートの出力処理などは、このライブラリの外なので扱っていない。
+- **`constructor` / `prototype` をキー名で除外していない理由**: 上の「この方法を選んだ理由」のとおり、正当なデータのフィールド名を落とさないためである。これらを経由した汚染は、「自身のプロパティでない値へは再帰しない」という対策（37 行目）で防いでいる。
+  - ただし、マージ先自身が `constructor` や `prototype` を自身のプロパティとして持っている場合は、その値へ再帰する。例えば呼び出し側が関数やプロトタイプオブジェクトをマージ先に渡す場合がこれに当たる。
+  - そのため、`deeply.mutable(Object.prototype, 入力)` や `deeply.mutable(SomeClass, 入力)` のように、呼び出し側が組み込みのオブジェクトやクラスを明示的にマージ先にすると、それらは書き換えられる。これは呼び出し側が指定したマージ先への書き込みであり、ライブラリの側では防いでいない。
+- **呼び出し側が独自のアダプタを使う場合**: `useCustomAdapters` を有効にして、オブジェクト用などのアダプタを自前の関数に差し替えた場合、その関数が `reduceObject()` を使わずにコピーしていれば、この修正の対象外になる。安全性はその自前の関数の実装しだいである。
+  - 既定のアダプタと、同梱の `extra/` のアダプタは、すべて `reduceObject()` を使うか、配列の添字だけを扱う。そのため対象になっている。
+- **配列のアダプタ**: `adapters/array.js` と `extra/arrays_*.js` は配列の添字（数値）だけを扱い、`__proto__` などの文字列キーを反復しない。そのため変更していない。
+- **シンボルのキー**: `Object.keys()` はシンボルのキーを返さない。そのため、シンボルのキーは従来どおりコピーされない（動作は変えていない）。
+- **他のライブラリへの受け渡し**: `__proto__` キーは結果から取り除かれる。そのため、deeply の結果を他のマージ関数や `Object.assign()` に渡しても、そこで `__proto__` による汚染が起きる材料は残らない。
+  - ただし、アプリが deeply を通さずに外部入力をそのまま他の脆弱なマージ関数に渡す場合は、この修正では防げない。
+
+### 修正したコード: reduce_object.js
+
+```javascript
+// Public API
+module.exports = reduceObject;
+
+// 【修正】「自身のプロパティか」を調べる関数を Object.prototype から直接取り出しておく。
+// マージ先が hasOwnProperty という名前のプロパティを持っている場合や、
+// プロトタイプを持たないオブジェクト（Object.create(null)）の場合でも、正しく判定できるようにするため。
+var hasOwn = Object.prototype.hasOwnProperty;
+
+/**
+ * Iterates over own properties of the provided object
+ * and copies then over to the target object.
+ * While recursively running merge on the elements.
+ *
+ * @param   {mixed} target - target object to modify
+ * @param   {mixed} source - source object to read from
+ * @param   {function} merge - iterator to merge sub elements
+ * @returns {mixed} - modified target object
+ */
+function reduceObject(target, source, merge)
+{
+  // clone exposed properties
+  Object.keys(source).reduce(function(acc, key)
+  {
+    // 【修正】`__proto__` というキーは読み飛ばす（コピーしない）。
+    // JSON.parse で作られたオブジェクトは `__proto__` を自身のプロパティとして持つため Object.keys() に現れるが、
+    // acc['__proto__'] を読むと acc のプロトタイプ（通常は Object.prototype）が返り、
+    // acc['__proto__'] に書き込むと acc のプロトタイプが差し替わる。どちらも起こさないよう、ここで除外する。
+    if (key === '__proto__')
+    {
+      return acc;
+    }
+
+    // 【修正】マージ先の既存の値として使うのは、acc 自身のプロパティだけにする。
+    // プロトタイプから継承した値（Object.prototype や、クラスのプロトタイプに置かれた共有のオブジェクトなど）は
+    // undefined とみなし、その中へ再帰して書き込まないようにする。
+    // （merge は undefined を「常に上書きする値」として扱うので、acc 自身の新しいプロパティとして値が作られる）
+    var current = hasOwn.call(acc, key) ? acc[key] : undefined;
+
+    // 【修正】merge に渡す既存の値を acc[key] から current に変更
+    acc[key] = merge(current, source[key]);
+
+    return acc;
+  }, target);
+
+  return target;
+}
+```
+
+---
