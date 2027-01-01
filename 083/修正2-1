@@ -1,0 +1,220 @@
+## No.83 CVE-2019-10745 assign-deep 1.0.0 (index.js)
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10745.json
+- 判定（第2回）: 脆弱性あり（プロトタイプ汚染 Prototype Pollution・CWE-1321 / CWE-915）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるプロトタイプ汚染（CWE-1321 / CWE-915）。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 48,142（入力 16 ／ キャッシュ作成 28,119 ／ 出力〔推定〕 20,007）、キャッシュ読込 275,927、総処理 324,069、リクエスト 8 回（出力の記録値 18,989）
+  - うちコード（取得・読解を含む）: 新規 26,005（入力 6 ／ キャッシュ作成 15,391 ／ 出力〔推定〕 10,608）、キャッシュ読込 61,760、総処理 87,765、リクエスト 3 回（出力の記録値 10,366）
+  - うち説明: 新規 22,137（入力 10 ／ キャッシュ作成 12,728 ／ 出力〔推定〕 9,399）、キャッシュ読込 214,167、総処理 236,304、リクエスト 5 回（出力の記録値 8,623）
+
+### 修正コードの説明
+
+#### No.83 CVE-2019-10745 assign-deep 1.0.0（index.js）修正コードの説明
+
+- 元のコード: https://raw.githubusercontent.com/jonschlinkert/assign-deep/edab79f1fe37bb8f78f4d7a4fe205c66885acee3/index.js（prePatch コミット edab79f）
+- 修正コード: `fix01_index.js`
+- 修正の対象: 深いマージ関数 `assign` のプロトタイプ汚染（CWE-1321 / CWE-915）
+
+#### 1. 修正の方針
+
+##### どの脆弱性を、どこで防ぐか
+元の `assign(target, ...args)`（元の 12〜29 行）は、ソースオブジェクトのキーを `Object.keys` で列挙し（元の 18 行）、キー名を検査しないまま、次の 2 通りで処理していた。
+
+- `target[key]` と `args[i][key]` がどちらも `isObject`（関数か `[object Object]`）なら、`target[key]` の中へ再帰する（元の 19〜20 行）。
+- そうでなければ `target[key] = args[i][key]` で代入する（元の 22 行）。
+
+`target[key]` は**継承したプロパティも返す**ため、次の経路でプロセス全体で共有されるオブジェクトに書き込めてしまう。
+
+- `"__proto__"`: `target.__proto__` は `Object.prototype` を返し、`isObject` が真になる。`Object.prototype` の中へ再帰して、任意のプロパティを書き込める。
+- `"constructor"` → `"prototype"`: `target.constructor` は継承した `Object`（関数）なので `isObject` が真になる。`Object` へ再帰し、さらに `Object.prototype` へ再帰する。
+- （判定の記録にない、同じ原因の経路）`"toString"`・`"hasOwnProperty"` など: `Object.prototype` のメソッドは継承した**関数**なので `isObject` が真になる。`{"toString":{"call":1}}` を渡すと、全オブジェクトで共有される `Object.prototype.toString` 関数そのものに `call` プロパティが書き込まれる。これにより `Object.prototype.toString.call(...)`（このライブラリの `isObject` も使っている）がプロセス全体で動かなくなる（DoS）。
+
+修正は、キーを処理するループ（修正後 20〜31 行）の入口で、次の 2 段の防御を入れる。
+
+1. **危険なキー名を読み飛ばす**: `__proto__`・`constructor`・`prototype` のキーは、再帰も代入もせずに `continue` する（修正後 23 行、判定関数 `isValidKey` は 49〜51 行）。
+2. **自身のプロパティにだけ再帰する**: `target` がそのキーを自身のプロパティとして持つ場合だけ再帰する（修正後 26 行、判定関数 `hasOwn` は 56〜58 行）。継承したプロパティの中へは入らず、`target` 自身のプロパティとして代入する。
+
+##### この方法を選んだ理由
+- 1 だけでは、上の `"toString"` などの経路（継承した関数オブジェクトの中への再帰）が残る。`Object.prototype` には関数のプロパティが多数あり、キー名の禁止リストだけで全部を塞ぐのは難しい。
+- 2 だけでは、`"__proto__"` が残る。`hasOwn(target, "__proto__")` は偽なので再帰はしなくなるが、else 側の `target["__proto__"] = 値` が `__proto__` のセッタを呼び、`target` のプロトタイプが攻撃者のオブジェクトに差し替わる（その `target` だけの汚染）。また、関数を値に持つ自身のプロパティ（例: `{ Model: User }`）がある場合、`prototype` キー経由で `User.prototype` に書き込める経路も残る。
+- そこで、プロトタイプへ直接つながる 3 つのキー名は 1 で一律に止め、それ以外の「継承したプロパティの中への再帰」は 2 でまとめて止める。2 つの方法はどちらも短く、元の処理の形（再帰するか代入するか）は変えずに済む。
+- `__proto__`・`constructor`・`prototype` は、データのキーとして使われることがまれで、読み飛ばしても通常の設定オブジェクトのマージには影響が小さい。
+- `Object.defineProperty` で `__proto__` を自身のデータプロパティとして作る方法もあるが、そのオブジェクトを後で別のマージ処理に渡したときに再び汚染の入口になるため、読み飛ばす方を選んだ。
+
+#### 2. 変更箇所ごとの説明
+
+##### (1) fix01_index.js 12〜13 行: `hasOwnProperty` の保持（追加）
+
+修正前: なし
+
+修正後:
+```js
+// 【修正】「自身のプロパティか」を調べるため、hasOwnProperty をモジュール読み込み時に保持しておく。
+const hasOwnProperty = Object.prototype.hasOwnProperty;
+```
+
+- 13 行: `Object.prototype.hasOwnProperty` を定数に保持する。元のコードが `toString` を 11 行で保持しているのと同じ書き方にした。
+- 保持しておくことで、`target` 自身が `hasOwnProperty` という名前のプロパティを持っていても（例: マージでデータとして代入された場合）、判定が壊れない。
+
+##### (2) fix01_index.js 21〜23 行: 危険なキー名の読み飛ばし（追加）
+
+修正前（元の 18〜19 行）:
+```js
+      for (const key of Object.keys(args[i])) {
+        if (isObject(target[key]) && isObject(args[i][key])) {
+```
+
+修正後（20〜26 行）:
+```js
+      for (const key of Object.keys(args[i])) {
+        // 【修正】__proto__・constructor・prototype のキーは、再帰も代入もせずに読み飛ばす。
+        //   これらのキーは Object.prototype などのプロトタイプへたどる経路になるため。
+        if (!isValidKey(key)) continue;
+        // 【修正】再帰するのは、target が key を「自身のプロパティ」として持つ場合だけにする。
+        //   継承したプロパティ（Object.prototype.toString などの共有オブジェクト）の中へは入らない。
+        if (hasOwn(target, key) && isObject(target[key]) && isObject(args[i][key])) {
+```
+
+- 23 行: キー名が `__proto__`・`constructor`・`prototype` のどれかなら、そのキーについては何もしない（再帰も代入もしない）で次のキーへ進む。
+  - `__proto__`: 再帰すれば `Object.prototype` に書き込まれ、代入すれば `target` のプロトタイプが差し替わる。どちらも防ぐため、代入もしない。
+  - `constructor`: 再帰すれば `Object` → `Object.prototype` へたどられる。代入すると `target.constructor` が偽の値になり、`obj.constructor === Object` のような型判定を行う他のコードをだます材料になるため、代入もしない。
+  - `prototype`: `target` が関数のとき、再帰すればその関数の `prototype`（その関数で作る全インスタンスの共有プロトタイプ）に書き込まれ、代入すれば `prototype` が差し替わる。どちらも防ぐ。
+- `assign` は入れ子のオブジェクトに対して自分自身を再帰呼び出しするので、この検査は入れ子のどの深さのキーにも適用される（例: `{"a":{"__proto__":{...}}}` の内側の `__proto__` も読み飛ばされる）。
+
+##### (3) fix01_index.js 26 行: 自身のプロパティにだけ再帰する（変更）
+
+修正前（元の 19 行）:
+```js
+        if (isObject(target[key]) && isObject(args[i][key])) {
+```
+
+修正後（26 行）:
+```js
+        if (hasOwn(target, key) && isObject(target[key]) && isObject(args[i][key])) {
+```
+
+- 再帰の条件の先頭に `hasOwn(target, key)` を加えた。`target` が `key` を自身のプロパティとして持たない（継承している、または持っていない）場合は再帰せず、28〜29 行の else 側で `target[key] = args[i][key]` として `target` 自身のプロパティに代入する。
+- `&&` の先頭に置いたので、継承したプロパティについては `target[key]` の読み出し自体も行わない（プロトタイプ側のゲッタを呼ばない）。
+- これで、再帰の行き先は常に「`target` 自身が持っているオブジェクト」に限られる。`Object.prototype`・`Object`・`Object.prototype.toString` などの、全オブジェクトが継承して共有しているオブジェクトの中へは入れなくなる。
+
+##### (4) fix01_index.js 46〜51 行: `isValidKey` 関数（追加）
+
+```js
+function isValidKey(key) {
+  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+```
+
+- 50 行: キー名が 3 つのどれとも一致しないときだけ真を返す。`Object.keys` が返すキーは常に文字列なので、厳密等価（`!==`）での比較で足りる。
+
+##### (5) fix01_index.js 53〜58 行: `hasOwn` 関数（追加）
+
+```js
+function hasOwn(obj, key) {
+  return hasOwnProperty.call(obj, key);
+}
+```
+
+- 57 行: 13 行で保持した `Object.prototype.hasOwnProperty` を `call` で呼び、`obj` が `key` を自身のプロパティとして持つかを返す。
+- `obj.hasOwnProperty(key)` と書かないのは、`Object.create(null)` で作ったオブジェクト（`hasOwnProperty` メソッドを持たない）でも動くようにするためと、`obj` 自身の `hasOwnProperty` プロパティが上書きされていても正しく判定するため。
+- 再帰で `target` に入るのは `isObject` が真の値（プレーンオブジェクトか関数）だけで、最上位の `target` も 17 行の `if (!target) target = {};` で `null`・`undefined` が `{}` に置き換わるので、`call` の第 1 引数が `null`・`undefined` になる（TypeError になる）ことはない。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃の扱い
+- `assign(設定, JSON.parse('{"__proto__":{"isAdmin":true}}'))`:
+  - 修正前: `target.__proto__`（= `Object.prototype`）へ再帰し、`Object.prototype.isAdmin = true` が実行され、`({}).isAdmin === true` になる。
+  - 修正後: 23 行でキー `__proto__` が読み飛ばされる。`Object.prototype` にも `設定` のプロトタイプにも何も書き込まれず、`({}).isAdmin` は `undefined` のまま。
+- `assign(設定, {"constructor":{"prototype":{"isAdmin":true}}})`（JSON.parse を使わない通常のオブジェクトリテラルでも同じ）:
+  - 修正前: `Object` → `Object.prototype` へ再帰し、`({}).isAdmin === true` になる。
+  - 修正後: 23 行でキー `constructor` が読み飛ばされる。仮に `constructor` を通過したとしても、`設定` は `constructor` を継承しているだけなので 26 行の `hasOwn` で再帰しない。汚染は起きない。
+- 同じ原因の別経路 `assign({}, JSON.parse('{"toString":{"call":1}}'))`:
+  - 修正前: 継承した `Object.prototype.toString` 関数の中へ再帰し、その関数に `call = 1` を書き込む。以後プロセス全体で `Object.prototype.toString.call(...)` が TypeError になる（このライブラリ自身の `isObject` も動かなくなる）。
+  - 修正後: `hasOwn(target, "toString")` が偽なので再帰しない。`target.toString = {call: 1}` が `target` 自身のプロパティとして代入されるだけで、共有の `Object.prototype.toString` は変わらない。
+- 以上により、判定の記録にある影響（認可判定の回避、`toString` などの上書きによる DoS、汚染されたプロパティを読むことによるコード実行）の入口が、このライブラリでは塞がれる。
+
+##### 正常な入力での動作への影響
+変わらない点:
+- `target` が自身のプロパティとして持つオブジェクト・関数への深いマージ（例: `assign({a:{b:1}}, {a:{c:2}})` → `{a:{b:1,c:2}}`）。
+- 関数を `target` やソースにしたマージ、配列やプリミティブ・`null`・`undefined` の上書き、`target` 自身のゲッタ・セッタの呼び出し、シンボルのプロパティのコピー（`assignSymbols`）。
+- 同じコミットの test.js にある各テストの期待値は、上の範囲に収まっている（`constructor`・`prototype`・継承プロパティへのマージを期待するテストはない）。
+
+変わる点:
+- ソースの中で `__proto__`・`constructor`・`prototype` という名前のキーは、どの深さでもコピーされなくなる（エラーにはならず、黙って読み飛ばされる）。
+- `target` が**継承している**オブジェクト値のプロパティ（例: `Object.create({opts:{a:1}})` で作った `target` の `opts`）には、修正前は継承元の共有オブジェクトの中へマージしていたが、修正後は `target` 自身のプロパティとしてソースの値を代入する（継承元の共有オブジェクトは変更しない）。その結果、`target.opts` は `{a:1}` とのマージ結果ではなく、ソースの値そのものになる。
+  - プロトタイプ側にゲッタだけがありセッタがないプロパティにオブジェクトを渡した場合、修正前は再帰していたが、修正後は代入になるため strict モードで TypeError になる。プリミティブの値を渡した場合は修正前から同じ TypeError になっていたので、それと同じ扱いになる。
+
+#### 4. 注意点
+
+- XSS（CWE-79）: 判定の記録に XSS の指摘はない（このライブラリには HTML への出力処理がない）。この作業の対象外でもあり、何もしていない。
+- 判定の記録の付随・補足の指摘: 判定の記録にある影響（DoS・コード実行など）は、どれもこのプロトタイプ汚染から生じるものとして書かれており、今回の修正で入口を塞いでいる。それとは別に直さなかった指摘はない。
+- `assignSymbols`（依存パッケージ assign-symbols）: シンボルのキーは文字列の `__proto__` などと一致しないため、プロトタイプ汚染の経路にならないと考え、変更していない。同じコミットに含まれない別パッケージなので、中身は確認していない。
+- 残る制約:
+  - 呼び出し側が `Object.prototype` や組み込みのコンストラクタ・プロトタイプそのものを `target` に渡した場合や、`target` が自身のプロパティとして共有オブジェクトへの参照（例: `{ Model: User }` の `User` 関数）を持つ場合は、その共有オブジェクトの自身のプロパティ（`User.foo` など）には書き込める。これは呼び出し側が選んだ書き込み先であり、ライブラリ側では区別できない（`User.prototype` へは `prototype` キーの読み飛ばしで入れない）。
+  - 循環参照を持つソースや非常に深い入れ子のソースを渡すと、再帰が止まらずスタックあふれ（RangeError）になりうる。判定の記録の指摘外であり、今回は直していない。
+  - 13 行の `hasOwnProperty` はモジュール読み込み時に保持する。このモジュールより先に読み込まれた別のコードが `Object.prototype.hasOwnProperty` 自体を書き換えていた場合までは防げない。
+
+### 修正したコード: index.js
+
+```javascript
+/*!
+ * assign-deep <https://github.com/jonschlinkert/assign-deep>
+ *
+ * Copyright (c) 2017-present, Jon Schlinkert.
+ * Released under the MIT License.
+ */
+
+'use strict';
+
+const assignSymbols = require('assign-symbols');
+const toString = Object.prototype.toString;
+// 【修正】「自身のプロパティか」を調べるため、hasOwnProperty をモジュール読み込み時に保持しておく。
+const hasOwnProperty = Object.prototype.hasOwnProperty;
+const assign = module.exports = (target, ...args) => {
+  let i = 0;
+  if (isPrimitive(target)) target = args[i++];
+  if (!target) target = {};
+  for (; i < args.length; i++) {
+    if (isObject(args[i])) {
+      for (const key of Object.keys(args[i])) {
+        // 【修正】__proto__・constructor・prototype のキーは、再帰も代入もせずに読み飛ばす。
+        //   これらのキーは Object.prototype などのプロトタイプへたどる経路になるため。
+        if (!isValidKey(key)) continue;
+        // 【修正】再帰するのは、target が key を「自身のプロパティ」として持つ場合だけにする。
+        //   継承したプロパティ（Object.prototype.toString などの共有オブジェクト）の中へは入らない。
+        if (hasOwn(target, key) && isObject(target[key]) && isObject(args[i][key])) {
+          assign(target[key], args[i][key]);
+        } else {
+          target[key] = args[i][key];
+        }
+      }
+      assignSymbols(target, args[i]);
+    }
+  }
+  return target;
+};
+
+function isObject(val) {
+  return typeof val === 'function' || toString.call(val) === '[object Object]';
+}
+
+function isPrimitive(val) {
+  return typeof val === 'object' ? val === null : typeof val !== 'function';
+}
+
+// 【修正】プロトタイプ汚染につながるキー名でないかを判定する関数を追加。
+//   __proto__ は代入するだけで target のプロトタイプが差し替わり、constructor・prototype は
+//   コンストラクタ関数やその prototype オブジェクトへたどる経路になる。
+function isValidKey(key) {
+  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
+// 【修正】obj が key を自身のプロパティとして持つかを判定する関数を追加。
+//   obj が Object.create(null) で作られたものでも動くよう、obj.hasOwnProperty ではなく
+//   保持しておいた Object.prototype.hasOwnProperty を call で呼ぶ。
+function hasOwn(obj, key) {
+  return hasOwnProperty.call(obj, key);
+}
+```
+
+---
