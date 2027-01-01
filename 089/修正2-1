@@ -1,0 +1,703 @@
+## No.89 CVE-2019-10765 ioBroker.admin（npm: iobroker.admin）lib/web.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10765.json
+- 判定（第2回）: 脆弱性あり（パストラバーサルによる任意ファイル読み出し・CWE-22 Path Traversal / CWE-73 External Control of File Name or Path）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、パストラバーサルによる任意ファイルの読み出し（CWE-22 / CWE-73）。「補足」の、404 応答へのパスの反射と、decorateLogFile のログ本文の出力は XSS の指摘なので対象外。
+- 修正したファイル: web.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 66,813（入力 14 ／ キャッシュ作成 34,999 ／ 出力〔推定〕 31,800）、キャッシュ読込 218,598、総処理 285,411、リクエスト 7 回（出力の記録値 27,914）
+  - うちコード（取得・読解を含む）: 新規 41,448（入力 10 ／ キャッシュ作成 19,522 ／ 出力〔推定〕 21,916）、キャッシュ読込 131,041、総処理 172,489、リクエスト 5 回（出力の記録値 18,381）
+  - うち説明: 新規 25,365（入力 4 ／ キャッシュ作成 15,477 ／ 出力〔推定〕 9,884）、キャッシュ読込 87,557、総処理 112,922、リクエスト 2 回（出力の記録値 9,533）
+
+### 修正コードの説明
+
+#### No.89 CVE-2019-10765 ioBroker.admin（npm: iobroker.admin）lib/web.js の修正（XSS 以外）
+
+- 対象: ioBroker/ioBroker.admin prePatch 9872f452fce58031e8e623d37b7d396386baa9b7 の `lib/web.js`
+- 修正ファイル: `fix01_web.js`（`lib/web.js` の修正版の全文）
+- 修正した脆弱性: ログファイル配信ルート `GET /log/*` のパストラバーサルによる任意ファイルの読み出し（CWE-22 Path Traversal / CWE-73 External Control of File Name or Path）
+
+#### 1. 修正の方針
+
+##### どの脆弱性を、どこで防ぐか
+- 脆弱性は `GET /log/*`（元のコード 342〜376 行）にある。`req.url` の 3 番目以降の要素をファイル名として、ログ設定のディレクトリと `path.join` で連結しているが、連結した結果がログディレクトリの内側にあるかどうかを確かめていない。`req.url` は「..」を正規化しないので、`/log/file1/../../../../etc/passwd` のような要求でログディレクトリの外のファイルを読み出せる。
+- 防ぐ場所は、このルートの中で、ファイルの存在確認（`fs.existsSync`）と読み出し（`decorateLogFile` の `fs.readFileSync`、`res.sendFile`）より前。ここで「最終的に読むファイルの絶対パスが、ログディレクトリの絶対パスの内側にあること」を確かめ、外側なら読まずに 404 を返す。
+
+##### どのように防ぐか
+1. 要求されたファイル名と連結する前に、ログディレクトリ（`logDir`）だけを、元のコードと同じ規則で求める（設定 `config.log.transport[transport].filename` のディレクトリ部分、未設定なら `log/`）。
+2. `logDir` を `path.resolve` で「..」を含まない絶対パスにする。相対パスの基準は元のコードと同じ ioBroker のルート（`__dirname + '/../../../'`）。
+3. `filename = path.join(logDir, 要求されたファイル名)` とする。`path.join` は「..」を解決するので、結果は正規化された絶対パスになる。
+4. `filename` が `logDir + path.sep` で始まらなければ拒否する。
+
+##### この方法を選んだ理由
+- 「連結して正規化した最終的なパスが、許可したディレクトリの内側にあるか」を確かめる方法は、「..」の書き方（`../`、`a/../../`、Windows の `..\` など）を一つずつ列挙して禁止する方法と違い、抜け道を作りにくい。`path.join` が解決した後のパスで判断するので、「..」がどこにどう入っていても、最終的にログディレクトリの外を指せば必ず拒否される。
+- 比較の相手を `logDir` ではなく `logDir + path.sep` にしたのは、`/opt/iobroker/log` に対して `/opt/iobroker/log-old/...` や `/opt/iobroker/logs/...` のような「名前の先頭が同じ兄弟ディレクトリ」を内側と誤って判定しないため。これにより `logDir` そのもの（ディレクトリ）も拒否され、ディレクトリを `fs.readFileSync` しようとして例外になる動作もなくなる。
+- 判定時の修正案には「要求ファイル名を `path.basename` だけに制限する」もあったが、採用しなかった。包含チェックだけで任意ファイルの読み出しは防げること、URL 中の `//`（空の要素）など、元のコードで読めていた正常な要求の書き方を変えずに済むことが理由である。
+- 元のコードの「相対パスなら `__dirname + '/../../../'` を前に付ける」判定（`filename[0] !== '/' && !filename.match(/^\W:/)`）は、ログディレクトリを絶対パスにする `path.resolve` に置き換えた。`path.resolve(基準, logDir)` は、`logDir` が絶対パスならそのまま、相対パスなら基準からのパスを返すので、Linux などでは元の判定と同じ結果になる。そのうえで、ログディレクトリそのものを確実に絶対パスにでき、包含チェックの基準として使える。
+
+#### 2. 変更箇所ごとの説明
+
+変更したのは `fix01_web.js` の `GET /log/*` ルートの中だけである。元のコードの 351〜362 行を、修正後の 351〜375 行に置き換えた。これより後の行は 13 行ずつずれる（元の 363 行の `if (fs.existsSync(filename))` は修正後の 376 行、元の 375 行の 404 応答は修正後の 388 行）。ほかの部分は変更していない。
+
+##### 変更 1: ログディレクトリだけを先に求める（修正後 351〜359 行、元のコード 351〜357 行）
+
+修正前（元のコード 351〜357 行）:
+```js
+if (config.log.transport[transport].filename) {
+    parts = config.log.transport[transport].filename.replace(/\\/g, '/').split('/');
+    parts.pop();
+    filename = path.join(parts.join('/'), filename);
+} else {
+    filename = path.join('log/', filename) ;
+}
+```
+
+修正後（修正後 351〜359 行）:
+```js
+// 【修正】要求されたファイル名と連結する前に、ログディレクトリ（logDir）だけを先に求める
+let logDir;
+if (config.log.transport[transport].filename) {
+    parts = config.log.transport[transport].filename.replace(/\\/g, '/').split('/');
+    parts.pop();
+    logDir = parts.join('/');
+} else {
+    logDir = 'log/';
+}
+```
+
+- `let logDir;`: ログディレクトリを入れる変数を用意する。
+- `logDir = parts.join('/');`: 設定のログファイル名（例: `log/iobroker`）から最後の要素（ファイル名の部分）を除いたディレクトリ部分（例: `log`）を入れる。元のコードは、ここで要求されたファイル名とすぐに連結していたため、ログディレクトリそのものがどこかという情報が残らず、包含チェックができなかった。
+- `logDir = 'log/';`: 設定にファイル名がない場合の既定のディレクトリ。元のコードの `path.join('log/', filename)` と同じディレクトリである。
+- これだけでは脆弱性は防げない。次の変更 2・3 で使う「比較の基準」を取り出すための変更である。
+
+##### 変更 2: ログディレクトリを絶対パスにする（修正後 361〜363 行、元のコード 359〜361 行）
+
+修正前（元のコード 359〜361 行）:
+```js
+if (filename[0] !== '/' && !filename.match(/^\W:/)) {
+    filename = path.normalize(__dirname + '/../../../') + filename;
+}
+```
+
+修正後（修正後 361〜363 行）:
+```js
+// 【修正】ログディレクトリを「..」を含まない絶対パスにする。
+// 【修正】相対パスの場合の基準は元のコードと同じ ioBroker のルート（__dirname + '/../../../'）。絶対パスならそのまま使われる
+logDir = path.resolve(path.normalize(__dirname + '/../../../'), logDir);
+```
+
+- `path.resolve(基準, logDir)`: `logDir` が絶対パス（例: `/var/log/iobroker`）ならそのまま、相対パス（例: `log`）なら ioBroker のルートからのパス（例: `/opt/iobroker/log`）にし、「.」「..」や重複した区切り文字を取り除いた絶対パスを返す。末尾の区切り文字も取り除かれる（ルート `/` を除く）。
+- 元のコードは「要求されたファイル名と連結した後の文字列」に対して相対パスかどうかを判定し、文字列連結で基準を付けていた（ここでも「..」は残る）。修正後は、攻撃者が関与しない設定値だけからログディレクトリの絶対パスを確定させるので、次の包含チェックの基準として信頼できる。
+- 元の判定の `/^\W:/` は Windows のドライブ文字（`C:` の `C` は `\w` に当たる）に一致しないため、Windows で絶対パスのログディレクトリを設定すると誤って基準が前に付いていたが、`path.resolve` はドライブ文字付きのパスを絶対パスとして扱うので、この誤りもなくなる。
+
+##### 変更 3: ログディレクトリと要求されたファイル名を連結する（修正後 365〜366 行、元のコード 354・356 行）
+
+修正後（修正後 365〜366 行）:
+```js
+// 【修正】絶対パスのログディレクトリに要求されたファイル名を連結する（path.join が「..」を解決する）
+filename = path.join(logDir, filename);
+```
+
+- 元のコード 354・356 行の `path.join(ディレクトリ, filename)` に当たる処理を、絶対パスにした `logDir` に対して 1 か所で行う。
+- `path.join` は区切り文字を正規化し、「..」を解決する。`logDir` が絶対パスなので、結果も正規化された絶対パスになる。例: `logDir` が `/opt/iobroker/log`、要求されたファイル名が `../../../../../../etc/passwd` なら、結果は `/etc/passwd`。
+- `path.resolve` ではなく `path.join` を使ったのは、要求されたファイル名が `/` で始まる場合（URL に `//` がある場合）も元のコードと同じく `logDir` の下として扱うためである（`path.resolve` だと `/` で始まる部分が絶対パスとして扱われ、正常な要求が拒否される）。
+
+##### 変更 4: ログディレクトリの外なら拒否する（修正後 368〜374 行、新規）
+
+修正後（修正後 368〜374 行）:
+```js
+// 【修正】連結した結果がログディレクトリの内側（logDir + 区切り文字で始まるパス）でなければ、ファイルを読まずに拒否する
+const logDirPrefix = logDir.endsWith(path.sep) ? logDir : logDir + path.sep;
+if (!filename.startsWith(logDirPrefix)) {
+    // 【修正】拒否したときは、要求されたパスを応答に含めない固定の文言を返す
+    res.status(404).send('File not found');
+    return;
+}
+```
+
+- `const logDirPrefix = ...`: 比較に使う接頭辞を作る。通常は `logDir + path.sep`（例: `/opt/iobroker/log/`）。`logDir` がルート `/` のように既に区切り文字で終わる場合だけ、`//` にならないようそのまま使う。
+- `if (!filename.startsWith(logDirPrefix))`: 変更 3 で求めた正規化済みの絶対パスが、ログディレクトリの直下またはその下にあるかを確かめる。「..」でログディレクトリより上に出たパス（例: `/etc/passwd`、`/opt/iobroker/iobroker-data/objects.json`）、名前の先頭が同じ兄弟ディレクトリ（例: `/opt/iobroker/log-old/...`）、ログディレクトリそのもの（`/opt/iobroker/log`）は、どれもこの接頭辞で始まらないので拒否される。
+- `res.status(404).send('File not found'); return;`: 拒否した場合は、`fs.existsSync`・`fs.lstatSync`・`decorateLogFile`（`fs.readFileSync`）・`res.sendFile` のどれにも進まずに終わる。ファイルに触れないので、ログディレクトリの外のファイルの内容も、存在するかどうか（`existsSync` の結果による応答の違い）も漏れない。応答は要求されたパスや解決後の絶対パスを含まない固定の文言にした。状態コードは、元のコードがファイルを見つけられなかったときと同じ 404 にした。
+- この検査は、2MB 以下（`decorateLogFile`）と 2MB 超（`res.sendFile`）の両方の読み出し経路より前にあるので、どちらの経路でもログディレクトリの外のファイルは読まれない。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃の扱い
+既定の構成（ioBroker のルートが `/opt/iobroker`、`config.log.transport.file1` の `type` が `'file'`、`filename` が `log/iobroker`）で考える。この場合、`logDir` は `/opt/iobroker/log` になる。
+
+| 要求（「..」を正規化しないクライアント、例: `curl --path-as-is`） | 修正前 | 修正後 |
+|---|---|---|
+| `GET /log/file1/../../../../../../etc/passwd` | `/etc/passwd` を読み、内容を HTML に埋め込んで返す | 連結結果 `/etc/passwd` が `/opt/iobroker/log/` で始まらないので 404 `File not found`。ファイルは読まない |
+| `GET /log/file1/../iobroker-data/objects.json` | `/opt/iobroker/iobroker-data/objects.json`（パスワードハッシュや認証情報を含む）を返す | 連結結果 `/opt/iobroker/iobroker-data/objects.json` が `/opt/iobroker/log/` で始まらないので 404 |
+| `GET /log/file1/a/../../../../etc/shadow` など、「..」の前に別の要素を挟んだもの | ログディレクトリの外を読む | `path.join` が解決した後のパスで判断するので、外を指せば 404 |
+| `GET /log/file1/../log-old/x.log`（名前の先頭が同じ兄弟ディレクトリ） | 読める | `logDir + path.sep` との比較なので 404 |
+| 2MB を超える外部ファイル（`res.sendFile` の経路。例: `GET /log/file1/../iobroker-data/objects.json` で `objects.json` が 2MB を超える場合） | 「..」が `path.join` で解決されて残らない場合（ioBroker のルート内のファイルや、ログディレクトリを絶対パスで設定した場合）は、`send` モジュールの「..」拒否（403）も効かずに送信される | 検査が読み出しより前にあるので 404 |
+
+- 認証の有無にかかわらず、このルートで読めるのはログディレクトリの内側のファイルだけになる。`settings.auth` が `false` の構成で認証なしに任意のファイルを読める問題も、ログイン済みユーザーがログディレクトリの外を読める問題も、どちらもなくなる。
+- `%2e%2e%2f` のようにパーセントエンコードした「..」は、元のコードでも修正後のコードでもデコードされず、`..%2f..` という名前の 1 つの要素として扱われるので、ログディレクトリの外は指さない（存在しないファイルとして 404）。
+- Windows では `..\` も区切り文字として `path.join` が解決するが、解決後のパスで判断するので同様に拒否される。
+
+##### 正常な入力での動作への影響
+- 変わらない点:
+  - `GET /log/file1/iobroker.2019-10-01.log` のように、ログディレクトリ内のファイルを指す要求は、元のコードと同じファイル（`/opt/iobroker/log/iobroker.2019-10-01.log`）を、同じ方法（2MB 以下は `decorateLogFile` で HTML にして、2MB 超は `res.sendFile`）で返す。
+  - ログディレクトリ内に存在しないファイルを指す要求は、元のコードと同じく 404 `File <絶対パス> not found` を返す。
+  - URL に `//` を含む要求（例: `/log/file1//iobroker.log`）も、元のコードと同じくログディレクトリ内のファイルとして扱う。
+  - ログ設定の `transport` が存在しない、または `type` が `'file'` でない場合の 404 も変わらない。
+  - Linux などでは、ログディレクトリの決め方（設定が絶対パスならそのまま、相対パスなら ioBroker のルートから）は元のコードと同じ。
+- 変わる点:
+  - ログディレクトリの外を指す要求は、ファイルが存在しても 404 `File not found` になる（本来の目的の変更）。
+  - ログディレクトリそのものを指す要求（`/log/file1/` など）は、元のコードではディレクトリを `fs.readFileSync` しようとして例外（500）になっていたが、修正後は 404 `File not found` になる。
+  - Windows でログディレクトリに `C:/...` のような絶対パスを設定した場合、元のコードでは誤って ioBroker のルートが前に付いて正しく読めなかったが、修正後は設定どおりのディレクトリから読む。
+
+#### 4. 注意点
+
+##### 修正していないもの
+- 404 応答へのパスの反射（修正後 388 行、元のコード 375 行の `'File ' + filename + ' not found'`）: XSS（CWE-79）の指摘なので、この作業の対象外として変更していない。なお、修正で追加した拒否の応答（修正後 372 行）は、新しく作る応答なので、初めから要求されたパスを含めない固定の文言にした。
+- `decorateLogFile` がログ本文をエスケープせずに HTML に埋め込む点（105 行）: XSS の指摘なので対象外として変更していない。
+- ほかのルート（`/login` のリダイレクト先、`/zip/*`、`/upload`、`/adapter/` など）: 判定の記録で脆弱性の根拠としていないので、変更していない。
+
+##### 残る制約
+- シンボリックリンク: 包含チェックは文字列としてのパスで行っており、`fs.realpathSync` でシンボリックリンクを解決した後のパスでは確かめていない。ログディレクトリの中に、外を指すシンボリックリンクが置かれている場合は、その先のファイルが読める。このルートでは攻撃者がログディレクトリにシンボリックリンクを作ることはできず、置けるのはサーバーの管理者だけなので、今回は対象外とした（ログファイルをシンボリックリンクで置いている構成を壊さないためでもある）。より厳しくするなら、`fs.realpathSync(filename)` が `fs.realpathSync(logDir) + path.sep` で始まることも確かめる。
+- ログディレクトリの中のファイルは、ログファイル以外も読める。ログの出力先を `iobroker-data` のような機密ファイルのあるディレクトリに設定すると、そのディレクトリのファイルはこのルートから読める。これはログ設定の問題で、このルートの本来の動作（ログディレクトリのファイルを返す）の範囲内である。必要なら、ファイル名を設定のログファイル名の接頭辞（例: `iobroker`）で始まるものに限る、などの制限を追加する。
+- 大文字と小文字を区別しないファイルシステム（Windows など）でも、比較の接頭辞は設定値から作った `logDir` そのものであり、要求側で変えられるのはその後ろの部分だけなので、大文字・小文字の違いで包含チェックをすり抜けることはない。
+- 認証: `settings.auth` が `false` の構成では、このルートは引き続き認証なしで使え、ログディレクトリ内のログファイルは誰でも読める。これは元の設計（認証を無効にした構成）どおりで、今回の修正の範囲外である。
+- 改行コード: 元のファイルは CRLF だが、修正ファイルは LF で書き出した。動作には影響しない。
+
+### 修正したコード: web.js
+
+```javascript
+/* jshint -W097 */
+/* jshint strict: false */
+/* jslint node: true */
+/* jshint -W061 */
+'use strict';
+const Stream 	= require('stream');
+const utils 	= require('@iobroker/adapter-core'); // Get common adapter utils
+const LE 	    = require(utils.controllerDir + '/lib/letsencrypt.js');
+const express 	= require('express');
+const fs        = require('fs');
+let path        = require('path');
+
+let session;
+let bodyParser;
+let AdapterStore;
+let password;
+let passport;
+let LocalStrategy;
+let flash;
+let cookieParser;
+let fileUpload;
+let socketIoFile;
+
+function Web(settings, adapter, onReady) {
+    if (!(this instanceof Web)) return new Web(settings, adapter, onReady);
+    const server = {
+        app:       null,
+        server:    null
+    };
+    const bruteForce  = {};
+    let store       = null;
+    let loginPage;
+    this.server = server;
+
+    this.close = () => server.server && server.server.close();
+
+    function decorateLogFile(filename) {
+        const prefix = '<html><head>' +
+        '<style>\n' +
+        '   table {' +
+        '       font-family: monospace;\n' +
+        '       font-size: 14px;\n' +
+        '   }\n' +
+        '   .info {\n' +
+        '       background: white;' +
+        '   }\n' +
+        '   .type {\n' +
+        '       font-weight: bold;' +
+        '   }\n' +
+        '   .silly {\n' +
+        '       background: #b3b3b3;' +
+        '   }\n' +
+        '   .debug {\n' +
+        '       background: lightgray;' +
+        '   }\n' +
+        '   .warn {\n' +
+        '       background: #ffdb75;' +
+        '       color: white;' +
+        '   }\n' +
+        '   .error {\n' +
+        '       background: #ff6a5b;' +
+        '   }\n' +
+        '</style>\n' +
+            '<script>\n' +
+            'function decorate (line) {\n' +
+            '   var className = "info";\n' +
+            '   line = line.replace(/\\x1B\\[39m/g, "</span>");\n' +
+            '   if (line.indexOf("[32m") !== -1) {\n' +
+            '       className = "info";\n'+
+            '       line = line.replace(/\\x1B\\[32m/g, "<span class=\\"type\\">");\n' +
+            '   } else \n' +
+            '   if (line.indexOf("[34m") !== -1) {\n' +
+            '       className = "debug";\n'+
+            '       line = line.replace(/\\x1B\\[34m/g, "<span class=\\"type\\">");\n' +
+            '   } else \n' +
+            '   if (line.indexOf("[33m") !== -1) {\n' +
+            '       className = "warn";\n'+
+            '       line = line.replace(/\\x1B\\[33m/g, "<span class=\\"type\\">");\n' +
+            '   } else \n' +
+            '   if (line.indexOf("[31m") !== -1) {\n' +
+            '       className = "error";\n'+
+            '       line = line.replace(/\\x1B\\[31m/g, "<span class=\\"type\\">");\n' +
+            '   } else \n' +
+            '   if (line.indexOf("[35m") !== -1) {\n' +
+            '       className = "silly";\n'+
+            '       line = line.replace(/\\x1B\\[35m/g, "<span class=\\"type\\">");\n' +
+            '   } else {\n' +
+            '   }\n' +
+            '   return "<tr class=\\"" + className + "\\"><td>" + line + "</td></tr>";\n'+
+            '}\n' +
+            'document.addEventListener("DOMContentLoaded", function () { \n' +
+            '  var text = document.body.innerHTML;\n' +
+            '  var lines = text.split("\\n");\n' +
+            '  text = "<table>";\n' +
+            '  for (var i = 0; i < lines.length; i++) {\n' +
+            '       if (lines[i]) text += decorate(lines[i]);\n' +
+            '  }\n' +
+            '  text += "</table>";\n' +
+            '  document.body.innerHTML = text;\n' +
+            '  window.scrollTo(0,document.body.scrollHeight);\n' +
+            '});\n' +
+            '</script>\n</head>\n<body>\n';
+        const suffix = '</body></html>';
+        const log = fs.readFileSync(filename).toString();
+        return prefix + log + suffix;
+    }
+
+    function prepareLoginTemplate() {
+        let def = 'background: #64b5f6;\n';
+        let template = fs.readFileSync(__dirname + '/../www/login/index.html').toString('utf8');
+        if (adapter.config.loginBackgroundColor) {
+            def = 'background-color: ' + adapter.config.loginBackgroundColor + ';\n'
+        }
+        if (adapter.config.loginBackgroundImage) {
+            def += '            background-image: url(../' + adapter.namespace + '/login-bg.png);\n';
+        }
+        if (adapter.config.loginHideLogo) {
+            template = template.replace('.logo { display: block }', '.logo { display: none }');
+        }
+        if (adapter.config.loginMotto) {
+            template = template.replace('Discover awesome. <a href="http://iobroker.net/" target="_blank">ioBroker</a>', adapter.config.loginMotto);
+        }
+        return template.replace('background: #64b5f6;', def);
+    }
+
+    //settings: {
+    //    "port":   8080,
+    //    "auth":   false,
+    //    "secure": false,
+    //    "bind":   "0.0.0.0", // "::"
+    //    "cache":  false
+    //}
+    (function __construct () {
+        if (settings.port) {
+            server.app = express();
+
+            server.app.disable('x-powered-by');
+
+            // enable use of i-frames together with HTTPS
+            server.app.get('/*', (req, res, next) => {
+                res.header('X-Frame-Options', 'SAMEORIGIN');
+                next(); // http://expressjs.com/guide.html#passing-route control
+            });
+
+            if (settings.auth) {
+                session =           require('express-session');
+                cookieParser =      require('cookie-parser');
+                bodyParser =        require('body-parser');
+                AdapterStore =      require(utils.controllerDir + '/lib/session.js')(session, settings.ttl);
+                password =          require(utils.controllerDir + '/lib/password.js');
+                passport =          require('passport');
+                LocalStrategy =     require('passport-local').Strategy;
+                flash =             require('connect-flash'); // TODO report error to user
+
+                store = new AdapterStore({adapter: adapter});
+
+                passport.use(new LocalStrategy(
+                    (username, password, done) => {
+                        if (bruteForce[username] && bruteForce[username].errors > 4) {
+                            let minutes = (new Date().getTime() - bruteForce[username].time);
+                            if (bruteForce[username].errors < 7) {
+                                if ((new Date().getTime() - bruteForce[username].time) < 60000) {
+                                    minutes = 1;
+                                } else {
+                                    minutes = 0;
+                                }
+                            } else
+                            if (bruteForce[username].errors < 10) {
+                                if ((new Date().getTime() - bruteForce[username].time) < 180000) {
+                                    minutes = Math.ceil((180000 - minutes) / 60000);
+                                } else {
+                                    minutes = 0;
+                                }
+                            } else
+                            if (bruteForce[username].errors < 15) {
+                                if ((new Date().getTime() - bruteForce[username].time) < 600000) {
+                                    minutes = Math.ceil((600000 - minutes) / 60000);
+                                } else {
+                                    minutes = 0;
+                                }
+                            } else
+                            if ((new Date().getTime() - bruteForce[username].time) < 3600000) {
+                                minutes = Math.ceil((3600000 - minutes) / 60000);
+                            } else {
+                                minutes = 0;
+                            }
+
+                            if (minutes) {
+                                return done('Too many errors. Try again in ' + minutes + ' ' + (minutes === 1 ? 'minute' : 'minutes') + '.', false);
+                            }
+                        }
+                        adapter.checkPassword(username, password, res => {
+                            if (!res) {
+                                bruteForce[username] = bruteForce[username] || {errors: 0};
+                                bruteForce[username].time = new Date().getTime();
+                                bruteForce[username].errors++;
+                            } else if (bruteForce[username]) {
+                                delete bruteForce[username];
+                            }
+
+                            if (res) {
+                                return done(null, username);
+                            } else {
+                                return done(null, false);
+                            }
+                        });
+
+                    }
+                ));
+                passport.serializeUser((user, done) => done(null, user));
+
+                passport.deserializeUser((user, done) => done(null, user));
+
+                server.app.use(cookieParser());
+                server.app.use(bodyParser.urlencoded({
+                    extended: true
+                }));
+                server.app.use(bodyParser.json());
+                server.app.use(session({
+                    secret:             settings.secret,
+                    saveUninitialized:  true,
+                    resave:             true,
+                    cookie:             {
+                        maxAge: adapter.config.ttl * 1000
+                    },
+                    store:  store
+                }));
+                server.app.use(passport.initialize());
+                server.app.use(passport.session());
+                server.app.use(flash());
+
+                server.app.post('/login', (req, res, next) => {
+                    let redirect = '/';
+                    if (req.body.origin) {
+                        const parts = req.body.origin.match(/href=(.+)$/);
+                        if (parts && parts[1]) {
+                            redirect = decodeURIComponent(parts[1]);
+                        }
+                    }
+                    passport.authenticate('local', {
+                        successRedirect: redirect,
+                        failureRedirect: '/login/index.html' + req.body.origin + (req.body.origin ? '&error' : '?error'),
+                        failureFlash:    'Invalid username or password.'
+                    })(req, res, next);
+                });
+
+                server.app.get('/logout', (req, res) => {
+                    req.logout();
+                    res.redirect('/login/index.html');
+                });
+
+                server.app.get('/login/index.html', (req, res) => {
+                    loginPage = loginPage || prepareLoginTemplate();
+                    res.contentType('text/html');
+                    res.status(200).send(loginPage);
+                });
+
+                // route middleware to make sure a user is logged in
+                server.app.use((req, res, next) => {
+                    if (!req.isAuthenticated()) {
+                        if (/admin\.\d+\/login-bg\.png(\?.*)?$/.test(req.originalUrl)) {
+                            // Read names of files for gong
+                            adapter.objects.readFile(adapter.namespace, 'login-bg.png', null, (err, file) => {
+                                if (!err && file) {
+                                    res.set('Content-Type', 'image/png');
+                                    res.status(200).send(file);
+                                } else {
+                                   res.status(404).send();
+                                }
+                            });
+                        } else if (/^\/login\//.test(req.originalUrl) ||
+                                   /\.ico(\?.*)?$/.test(req.originalUrl)) {
+                            return next();
+                        } else {
+                            res.redirect('/login/index.html?href=' + encodeURIComponent(req.originalUrl));
+                        }
+                    } else {
+                        // special solution for socket.io
+                        if (socketIoFile !== false && (req.url.startsWith('socket.io.js') || req.url.match(/\/socket\.io\.js(\?.*)?$/))) {
+                            if (socketIoFile) {
+                                res.contentType('text/javascript');
+                                res.status(200).send(socketIoFile);
+                                return
+                            } else {
+                                try {
+                                    const dir = require.resolve('socket.io-client');
+                                    const fileDir = path.join(path.dirname(dir), '../dist/');
+                                    if (fs.existsSync(fileDir + 'socket.io.min.js')) {
+                                        socketIoFile = fs.readFileSync(fileDir + 'socket.io.min.js');
+                                    } else {
+                                        socketIoFile = fs.readFileSync(fileDir + 'socket.io.js');
+                                    }
+                                } catch (e) {
+                                    try {
+                                        socketIoFile = fs.readFileSync(path.join(__dirname, '../www/lib/js/socket.io.js'));
+                                    } catch (e) {
+                                        adapter.log.error('Cannot read socket.io.js: ' + e);
+                                        socketIoFile = false;
+                                    }
+                                }
+                                if (socketIoFile) {
+                                    res.contentType('text/javascript');
+                                    res.status(200).send(socketIoFile);
+                                    return
+                                }
+                            }
+                        }
+
+                        return next();
+                    }
+                });
+            } else {
+                server.app.get('/login', (req, res) => {
+                    res.redirect('/');
+                });
+                server.app.get('/logout', (req, res) => {
+                    res.redirect('/');
+                });
+            }
+
+            server.app.get('/zip/*', (req, res) => {
+                let parts = req.url.split('/');
+                let filename = parts.pop();
+
+                adapter.getBinaryState('system.host.' + adapter.host + '.zip.' + filename, (err, buff) => {
+                    if (err) {
+                        res.status(500).send(err);
+                    } else {
+                        if (!buff) {
+                            res.status(404).send('File package.zip not found');
+                        } else {
+                            // remove file
+                            adapter.delBinaryState && adapter.delBinaryState('system.host.' + adapter.host + '.zip.' + filename);
+                            res.set('Content-Type', 'application/zip');
+                            res.send(buff);
+                        }
+                    }
+                });
+            });
+
+            // send log files
+            server.app.get('/log/*', (req, res) => {
+                let parts = req.url.split('/');
+                parts = parts.splice(2);
+                const transport = parts.shift();
+                let filename = parts.join('/');
+                const config = adapter.systemConfig;
+                // detect file log
+                if (config && config.log && config.log.transport) {
+                    if (config.log.transport.hasOwnProperty(transport) && config.log.transport[transport].type === 'file') {
+                        // 【修正】要求されたファイル名と連結する前に、ログディレクトリ（logDir）だけを先に求める
+                        let logDir;
+                        if (config.log.transport[transport].filename) {
+                            parts = config.log.transport[transport].filename.replace(/\\/g, '/').split('/');
+                            parts.pop();
+                            logDir = parts.join('/');
+                        } else {
+                            logDir = 'log/';
+                        }
+
+                        // 【修正】ログディレクトリを「..」を含まない絶対パスにする。
+                        // 【修正】相対パスの場合の基準は元のコードと同じ ioBroker のルート（__dirname + '/../../../'）。絶対パスならそのまま使われる
+                        logDir = path.resolve(path.normalize(__dirname + '/../../../'), logDir);
+
+                        // 【修正】絶対パスのログディレクトリに要求されたファイル名を連結する（path.join が「..」を解決する）
+                        filename = path.join(logDir, filename);
+
+                        // 【修正】連結した結果がログディレクトリの内側（logDir + 区切り文字で始まるパス）でなければ、ファイルを読まずに拒否する
+                        const logDirPrefix = logDir.endsWith(path.sep) ? logDir : logDir + path.sep;
+                        if (!filename.startsWith(logDirPrefix)) {
+                            // 【修正】拒否したときは、要求されたパスを応答に含めない固定の文言を返す
+                            res.status(404).send('File not found');
+                            return;
+                        }
+
+                        if (fs.existsSync(filename)) {
+                            const stat = fs.lstatSync(filename);
+                            if (stat.size > 2 * 1024 * 1024) {
+                                res.sendFile(filename);
+                            } else {
+                                res.send(decorateLogFile(filename));
+                            }
+
+                            return;
+                        }
+                    }
+                }
+                res.status(404).send('File ' + filename + ' not found');
+            });
+            const appOptions = {};
+            if (settings.cache) {
+                appOptions.maxAge = 30758400000;
+            }
+
+            if (settings.tmpPathAllow && settings.tmpPath) {
+                server.app.use('/tmp/', express.static(settings.tmpPath, {maxAge: 0}));
+                fileUpload = fileUpload || require('express-fileupload');
+                server.app.use(fileUpload({
+                    useTempFiles: true,
+                    tempFilePath: settings.tmpPath
+                }));
+                server.app.post('/upload', (req, res) => {
+                    if (!req.files) {
+                        return res.status(400).send('No files were uploaded.');
+                    }
+
+                    // The name of the input field (i.e. "sampleFile") is used to retrieve the uploaded file
+                    let myFile;
+                    for (const name in req.files) {
+                        if (req.files.hasOwnProperty(name)) {
+                            myFile = req.files[name];
+                            break;
+                        }
+                    }
+
+                    if (myFile) {
+                        if (myFile.data && myFile.data.length > 600 * 1024 * 1024) {
+                            return res.status(500).send('File is too big. (Max 600MB)');
+                        }
+                        // Use the mv() method to place the file somewhere on your server
+                        myFile.mv(settings.tmpPath + '/restore.iob', err =>  {
+                            if (err) {
+                                res.status(500).send(err);
+                            } else {
+                                res.send('File uploaded!');
+                            }
+                        });
+                    } else {
+                        return res.status(500).send('File not uploaded');
+                    }
+                });
+            }
+
+            if (!fs.existsSync(__dirname + '/../www')) {
+                server.app.use('/', (req, res) => {
+                    res.send('This adapter cannot be installed directly from github.<br>You must install it from npm.<br>Write for that <i>"npm install iobroker.admin"</i> in according directory.');
+                });
+            } else {
+                server.app.use('/', express.static(__dirname + '/../www', appOptions));
+            }
+
+            // reverse proxy with url rewrite for couchdb attachments in <adapter-name>.admin
+            server.app.use('/adapter/', (req, res) => {
+
+                // Example: /example/?0
+                let url = req.url;
+
+                // add index.html
+                url = url.replace(/\/($|\?|#)/, '/index.html$1');
+
+                // Read config files for admin from /adapters/admin/admin/...
+                if (url.substring(0, '/' + adapter.name + '/'.length) === '/' + adapter.name + '/') {
+                    url = url.replace('/' + adapter.name + '/', __dirname + '/../admin/');
+                    url = url.replace(/\?[0-9]*/, '');
+
+                    try {
+                        if (fs.existsSync(url)) {
+                            fs.createReadStream(url).pipe(res);
+                        } else {
+                            const ss = new Stream();
+                            ss.pipe = dest => dest.write('File not found');
+
+                            ss.pipe(res);
+                        }
+                    } catch (e) {
+                        const s = new Stream();
+                        s.pipe = dest => dest.write('File not found: ' + e);
+
+                        s.pipe(res);
+                    }
+                    return;
+                }
+                url = url.split('/');
+                // Skip first /
+                url.shift();
+                // Get ID
+                const id = url.shift() + '.admin';
+                url = url.join('/');
+                const pos = url.indexOf('?');
+                if (pos !== -1) {
+                    url = url.substring(0, pos);
+                }
+                adapter.readFile(id, url, null, (err, buffer, mimeType) => {
+                    if (!buffer || err) {
+                        res.contentType('text/html');
+                        res.status(404).send('File ' + url + ' not found');
+                    } else {
+                        if (mimeType) {
+                            res.contentType(mimeType['content-type'] || mimeType);
+                        } else {
+                            res.contentType('text/javascript');
+                        }
+                        res.send(buffer);
+                    }
+                });
+            });
+
+            server.server = LE.createServer(server.app, settings, adapter.config.certificates, adapter.config.leConfig, adapter.log);
+            server.server.__server = server;
+        } else {
+            adapter.log.error('port missing');
+            adapter.terminate ? adapter.terminate('port missing', 1) : process.exit(1);
+        }
+
+        if (server.server) {
+            settings.port = parseInt(settings.port, 10);
+
+            adapter.getPort(settings.port, port => {
+                if (port !== settings.port && !adapter.config.findNextPort) {
+                    adapter.log.error('port ' + settings.port + ' already in use');
+                    adapter.terminate ? adapter.terminate('port ' + settings.port + ' already in use', 1) : process.exit(1);
+                }
+                server.server.listen(port, (!settings.bind || settings.bind === '0.0.0.0') ? undefined : settings.bind || undefined);
+
+                adapter.log.info('http' + (settings.secure ? 's' : '') + ' server listening on port ' + port);
+                adapter.log.info('Use link "http' + (settings.secure ? 's' : '') + '://localhost:' + port + '" to configure.');
+
+                if (typeof onReady === 'function') {
+                    onReady(server.server, store);
+                }
+            });
+        }
+
+        if (server.server) {
+            return server;
+        } else {
+            return null;
+        }
+    })();
+
+    return this;
+}
+
+module.exports = Web;
+```
+
+---
