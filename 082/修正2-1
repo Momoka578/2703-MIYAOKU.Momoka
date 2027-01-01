@@ -1,0 +1,536 @@
+## No.82 CVE-2019-10744 lodash 4.17.11（lodash.js、prePatch 1f8ea07）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10744.json
+- 判定（第2回）: 脆弱性あり（プロトタイプ汚染 CWE-1321／CWE-915。汚染を足がかりに _.template でコード注入 CWE-94 に至る。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にあるプロトタイプ汚染（CWE-1321 / CWE-915）と、それを足がかりにした _.template のコードインジェクション（CWE-94）。
+- 修正したファイル: lodash.js.patch
+- 使用トークン量（修正。コードと説明の合計）: 新規 170,341（入力 38 ／ キャッシュ作成 92,769 ／ 出力〔推定〕 77,534）、キャッシュ読込 1,021,711、総処理 1,192,052、リクエスト 19 回（出力の記録値 76,007）
+  - うちコード（取得・読解を含む）: 新規 132,996（入力 30 ／ キャッシュ作成 74,084 ／ 出力〔推定〕 58,882）、キャッシュ読込 614,716、総処理 747,712、リクエスト 15 回（出力の記録値 59,650）
+  - うち説明: 新規 37,345（入力 8 ／ キャッシュ作成 18,685 ／ 出力〔推定〕 18,652）、キャッシュ読込 406,995、総処理 444,340、リクエスト 4 回（出力の記録値 16,357）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後の書き換えまで）: 新規 41,987（入力 24 ／ キャッシュ作成 23,838 ／ 出力〔推定〕 18,125）、キャッシュ読込 1,576,946、総処理 1,618,933、リクエスト 12 回（出力の記録値 16,619）
+- 注記（親）: MARK END の時点のパッチは、Write ツールが正規表現の \u2028・\u2029・\uffff などのエスケープを実際の文字に変え、空白だけの文脈行の空白も消していたため、9 ハンク中 2 ハンク（2・6）が当たらなかった。エージェントが MARK END の後の確認（patch）で気づき、MARK REVISE を書いてから、Python でエスケープの表記と空白を戻した（説明の同じ箇所も）。直した後はずれ・ファジー一致なしで当たる。2 回目の MARK REVISE で、説明の「変わる点」の 1 文（プロトタイプ上のゲッターの場合）を訂正した。成果物に載せたのは直した後の版で、直した分のトークン量は参考として上に書いた（第1回の No.93 と同じ扱い）。
+
+### 修正コードの説明
+
+#### No.82 CVE-2019-10744 lodash 4.17.11（lodash.js、prePatch 1f8ea07）修正コードの説明
+
+- 修正ファイル: `fix01_lodash.js.patch`（元の `lodash.js` に対する unified diff。`patch lodash.js < fix01_lodash.js.patch` で当てる）
+- 行番号は「元の行 → 修正後の行」の形で書く。
+
+#### 1. 修正の方針
+
+判定の記録で「脆弱性あり」とした 3 点を、それぞれ書き込みが起きる場所で止める。
+
+| 脆弱性 | 防ぐ場所 | 防ぎ方 |
+|---|---|---|
+| (1) _.defaultsDeep／_.merge で、受け側が継承している組み込み関数（`Object.prototype.toString` など）の中へ書き込む（CWE-1321／CWE-915） | `safeGet`、`baseMergeDeep`、`customDefaultsMerge` | 受け側の値は**自前プロパティだけ**を使う。_.defaultsDeep は受け側の値が**関数のときは中へ再帰しない** |
+| (2) _.set／_.setWith／_.zipObjectDeep（`baseSet`）で `__proto__`／`constructor.prototype` のパスから `Object.prototype` に書き込む（CWE-1321／CWE-915） | `baseSet` | パスに `__proto__`・`constructor`・`prototype` があれば**何も書かずに返す**。途中のキーは**自前プロパティだけ**をたどる |
+| (3) 汚染された `sourceURL`・`variable`（と `imports` のキー名）が _.template の `Function(...)` に入り、任意のコードが実行される（CWE-94） | `template` | options／imports を**自前プロパティだけ**から作る。`sourceURL` の改行文字を空白に置き換える。`variable` に識別子に使えない文字があればエラーにする |
+
+方法を選んだ理由:
+
+- **汚染の根本（(1)(2)）を直す**: 判定の記録の攻撃はどちらも「受け側が持っていない（継承しているだけの）値や、`__proto__`／`prototype` の先にある全オブジェクト共有のオブジェクトを、受け側の一部だと思って中へ書き込む」ことが原因である。そこで、「中へたどって書き込む対象は、受け側が自分で持っているプロパティだけ」という規則を `safeGet`（merge 系）と `baseSet`（set 系）の両方に入れた。キー名の禁止リストだけでは、判定の記録の `toString` のような「禁止リストにない継承プロパティ」を防げないため、自前プロパティかどうかの確認を主にした。
+- **`baseSet` ではキー名でも止める**: `baseSet` は受け側に自前で入っている関数（例: `{ type: String }` の `String`）の `prototype` もたどれてしまう。自前プロパティの確認だけでは防げないため、`__proto__`・`constructor`・`prototype` をパスに含む書き込みは拒否する。途中まで書き込んでから止まると受け側が中途半端に変わるので、書き込みの前にパス全体を確認する。
+- **_.template は多層防御として直す（(3)）**: (1)(2) を直しても、アプリ自身のコードや別のライブラリで `Object.prototype` が汚染されることはありうる。その場合でも汚染がコード実行につながらないよう、テンプレートの関数を組み立てる部分で、継承プロパティを読まないことと、コードに連結される値（`sourceURL`・`variable`）を検査することの両方を行う。
+- **元のコードへの変更は最小限にする**: 関数の追加や構造の変更はせず、既存の関数の条件・引数・読み取り方だけを変えた。新しく足したのは、正規表現 2 つとエラー文 1 つだけである。
+
+#### 2. 変更箇所ごとの説明
+
+##### 2-1. エラー文の追加（lodash.js 22 行 → 22〜24 行）
+
+修正前:
+
+```js
+      FUNC_ERROR_TEXT = 'Expected a function';
+```
+
+修正後:
+
+```js
+      FUNC_ERROR_TEXT = 'Expected a function',
+      // 【修正】_.template の `variable` オプションに識別子として使えない文字があるときのエラー文。
+      INVALID_TEMPL_VAR_ERROR_TEXT = 'Invalid `variable` option passed into `_.template`';
+```
+
+- 既存のエラー文の並び（`var CORE_ERROR_TEXT = ..., FUNC_ERROR_TEXT = ...;`）に 1 つ足しただけ。2-10 で、不正な `variable` を受け取ったときに投げる `Error` の文言に使う。
+
+##### 2-2. 正規表現 2 つの追加（lodash.js 193 行の後 → 196〜204 行）
+
+修正後（追加部分）:
+
+```js
+  /** 【修正】`//` の行コメントを終わらせる改行文字（LF・CR・U+2028・U+2029）に一致する。 */
+  var reLineTerminator = /[\n\r\u2028\u2029]/g;
+
+  /**
+   * 【修正】_.template の `variable` に使えない文字（英数字・`_`・`$`・非 ASCII 文字以外の、
+   * 【修正】ASCII の記号・空白・改行・制御文字。括弧・カンマ・`=` など）に一致する。
+   */
+  var reInvalidVariableChar = /[^\w$\u0080-\uffff]/;
+```
+
+- `reLineTerminator`: JavaScript の `//` コメントは、この 4 種類の改行文字（仕様上の LineTerminator）のどれかで終わる。2-9 で `sourceURL` の中のこれらを空白に置き換えるのに使う。`g` 付きなので全部置き換わる。
+- `reInvalidVariableChar`: 英数字・`_`・`$`・U+0080 以上の文字「以外」の 1 文字に一致する。JavaScript の演算子・括弧・カンマ・`=`・コメント記号・文字列の引用符・`\`（Unicode エスケープ）はすべて ASCII なので、これらを 1 つでも含めば一致する。2-10 で `variable` の検査に使う。
+  - 非 ASCII 文字を許したのは、日本語などの識別子（例: `データ`）を使っている既存の利用を壊さないため。非 ASCII 文字には JavaScript の記号（演算子・括弧）として働くものがないので、引数部に入っても構文エラーになるだけで、コードの注入には使えない。
+
+##### 2-3. `baseMergeDeep` で受け側の値を自前プロパティに限る（lodash.js 3624 行 → 3635〜3637 行）
+
+修正前:
+
+```js
+      var objValue = safeGet(object, key),
+          srcValue = safeGet(source, key),
+```
+
+修正後:
+
+```js
+      // 【修正】受け側（object）は自前プロパティの値だけを使う。継承した組み込み関数
+      // 【修正】（Object.prototype.toString など）を objValue にして、その中へ書き込むのを防ぐ。
+      var objValue = safeGet(object, key, true),
+          srcValue = safeGet(source, key),
+```
+
+- 受け側 `object` から値を取る `safeGet` に、第 3 引数 `true`（自前プロパティだけ）を渡す（`safeGet` 側の変更は 2-7）。
+- 判定の記録の攻撃では、ここで `objValue` が `Object.prototype.toString`（受け側 `{}` が継承しているだけの、全オブジェクト共有の関数）になり、`customDefaultsMerge` → `baseMerge(objValue, srcValue, …)` でその関数に攻撃者の JSON の中身が書き込まれていた。修正後は `{}` が `toString` を自前で持っていないので `objValue` は `undefined` になり、組み込み関数は書き込み先にならない。`objValue` が `undefined` のときは、元のコードの「受け側に値がない」場合と同じ流れ（`initCloneObject(srcValue)` で新しいオブジェクトを作ってそこへマージし、受け側の自前プロパティとして代入）になる。
+- 送り側 `source` の読み取り（`srcValue`）は変えていない。_.merge／_.defaultsDeep は送り側の継承プロパティ（列挙可能なもの）もマージする仕様であり、送り側から読むだけでは共有オブジェクトへの書き込みは起きないため。
+- `baseMerge` の 3597 行（値がオブジェクトでないときの `customizer(safeGet(object, key), …)`）も変えていない。そこでは受け側の値の中へ再帰しないので汚染は起きず、変えると _.defaultsDeep の「継承した値があれば既定値を入れない」という動作が変わってしまうため。
+
+##### 2-4. `baseSet` でパスの危険なキーを拒否する（lodash.js 3964 行の後 → 3978〜3988 行）
+
+修正前（3961〜3966 行）:
+
+```js
+      var index = -1,
+          length = path.length,
+          lastIndex = length - 1,
+          nested = object;
+
+      while (nested != null && ++index < length) {
+```
+
+修正後（3974〜3990 行）:
+
+```js
+      var index = -1,
+          length = path.length,
+          lastIndex = length - 1,
+          nested = object;
+
+      // 【修正】パスに "__proto__"・"constructor"・"prototype" のキーが一つでもあれば、
+      // 【修正】何も書き込まずに返す。途中まで書き込んでから止まらないよう、書き込みの前に
+      // 【修正】パス全体を確認する（Object.prototype や関数の prototype への到達を防ぐ）。
+      while (++index < length) {
+        var pathKey = toKey(path[index]);
+        if (pathKey === '__proto__' || pathKey === 'constructor' || pathKey === 'prototype') {
+          return object;
+        }
+      }
+      index = -1;
+
+      while (nested != null && ++index < length) {
+```
+
+- `while (++index < length)`: 書き込みを始める前に、パスの全要素を 1 回ずつ見る。
+- `var pathKey = toKey(path[index]);`: 元のループと同じ `toKey` でキーに直してから比べる。パスが配列で渡されたとき（例: `['__proto__', 'x']` や数値・入れ子の配列）も、実際に使われるキーで判定するため。
+- `if (pathKey === '__proto__' || ... ) { return object; }`: 3 つの名前のどれかがあれば、受け側を変えずにそのまま返す。`_.set` の「受け側を返す」という戻り値の形は変えない（例外は投げない）。
+  - `__proto__`: 途中にあると `nested['__proto__']` が `Object.prototype` を返し、そこへ書き込まれていた。
+  - `constructor`: 途中にあると `{}.constructor` が `Object` 関数を返し、次の `prototype` で `Object.prototype` に届いていた。`Object` 関数そのもの（`Object.assign` など）を書き換える経路にもなる。
+  - `prototype`: 受け側に自前で入っている関数（`{ type: String }` など）から `String.prototype` などに届く。2-5 の自前プロパティの確認だけでは防げないので、名前で止める。
+- `index = -1;`: 確認に使った `index` を元に戻し、元の書き込みのループをそのまま動かす。
+- 書き込みの前に確認するので、`'a.b.__proto__.x'` のようなパスで `a.b` だけが作られて途中で止まる、ということも起きない。
+
+##### 2-5. `baseSet` で途中のキーは自前プロパティだけたどる（lodash.js 3971 行 → 3995〜3997 行）
+
+修正前:
+
+```js
+          var objValue = nested[key];
+```
+
+修正後:
+
+```js
+          // 【修正】継承プロパティ（Object.prototype.toString など）はたどらない。自前プロパティが
+          // 【修正】なければ、元のコードで値がないときと同じく新しいオブジェクト／配列を作る。
+          var objValue = hasOwnProperty.call(nested, key) ? nested[key] : undefined;
+```
+
+- `hasOwnProperty.call(nested, key)`: lodash が冒頭で保存した `Object.prototype.hasOwnProperty`（1422 行の `hasOwnProperty`）を使い、`nested` が `key` を自前で持つかを確かめる。持っていれば元どおり `nested[key]`、持っていなければ `undefined` とする。
+- 元のコードでは `_.set({}, 'toString.x', 1)` や `_.set({}, 'hasOwnProperty.call', 1)` のように、禁止リストにない継承プロパティを途中のキーにすると、`objValue` が全オブジェクト共有の組み込み関数になり（`isObject` は関数でも真）、その関数のプロパティを書き換えていた（`hasOwnProperty.call` を壊せばプロセス全体の DoS になる）。修正後は `objValue` が `undefined` なので、元のコードの「値がない」ときと同じく、次のキーに応じて `[]` か `{}` を新しく作り、受け側の自前プロパティとして置く。
+- `customizer`（_.setWith）にも、継承値ではなく `undefined` が渡る。
+
+##### 2-6. `customDefaultsMerge` で関数の中へ再帰しない（lodash.js 5568 行 → 5594〜5597 行）
+
+修正前:
+
+```js
+      if (isObject(objValue) && isObject(srcValue)) {
+```
+
+修正後:
+
+```js
+      // 【修正】受け側の値が関数（クラスや String などの組み込みコンストラクタ）のときは、
+      // 【修正】中へ再帰しない（関数の prototype や静的プロパティへの書き込みを防ぐ）。
+      // 【修正】_.merge（baseMergeDeep）が関数の中へたどらないのと同じ扱いにそろえる。
+      if (isObject(objValue) && !isFunction(objValue) && isObject(srcValue)) {
+```
+
+- `!isFunction(objValue)` を条件に足した。`isObject` は関数でも真になるため、元のコードでは受け側の値が関数のときにもその中へ `baseMerge` していた。
+- 2-3 で継承値は来なくなったが、受け側に自前で入っている関数（例: スキーマ定義の `{ name: { type: String } }`）は残る。この場合、元のコードでは `_.defaultsDeep(schema, {"name":{"type":{"prototype":{"x":1}}}})` で `String` の中へ再帰し、さらに `String.prototype`（`String` の自前プロパティ）の中へ再帰して、`String.prototype.x` が生えてしまう。修正後は関数の中へ入らないので、この経路が閉じる。
+- 関数のときは `objValue`（関数そのもの）を返すので、呼び出し元では「既に値がある」扱いになり、受け側の関数は置き換えられずにそのまま残る（既定値で上書きしないという _.defaultsDeep の意味は保たれる）。
+- _.merge のほう（`baseMergeDeep`）は元から `isFunction(objValue)` のときに中へ入らず新しいオブジェクトで置き換えるので、両者の扱いがそろう。
+
+##### 2-7. `safeGet` に「自前プロパティだけ」の指定を足す（lodash.js 6591〜6609 行 → 6620〜6646 行）
+
+修正前:
+
+```js
+    function safeGet(object, key) {
+      if (key === 'constructor' && typeof object[key] === 'function') {
+        return;
+      }
+      
+      if (key == '__proto__') {
+        return;
+      }
+
+      return object[key];
+    }
+```
+
+修正後:
+
+```js
+     * 【修正】`ownOnly` が真なら、継承プロパティ（Object.prototype.toString など）も返さない。
+     ...
+     * @param {boolean} [ownOnly] 【修正】自前プロパティだけを返すかどうか。
+     ...
+    function safeGet(object, key, ownOnly) {
+      if (key === 'constructor' && typeof object[key] === 'function') {
+        return;
+      }
+      
+      if (key == '__proto__') {
+        return;
+      }
+
+      // 【修正】受け側のオブジェクトについては自前プロパティだけを返す。継承した値
+      // 【修正】（Object.prototype の組み込み関数など、全オブジェクトで共有されるもの）を返すと、
+      // 【修正】呼び出し元（baseMergeDeep → customDefaultsMerge）がその中へ書き込んでしまう。
+      if (ownOnly && !hasOwnProperty.call(object, key)) {
+        return;
+      }
+      return object[key];
+    }
+```
+
+- 引数 `ownOnly` を足し、真のときは `hasOwnProperty.call(object, key)` が偽（継承しているだけ）なら `undefined` を返す。ベンチマークが示す 6608 行 `return object[key];` が継承値を返していた問題を、受け側の読み取りについて閉じる。
+- 既存の `constructor`（値が関数）と `__proto__` の確認はそのまま残した。`ownOnly` を渡さない呼び出し（送り側の読み取りと `baseMerge` の 3597 行）の動作は元と同じ。
+- 引数を足す形にしたのは、`safeGet` が受け側と送り側の両方で使われており、送り側では継承プロパティを読む仕様を保つ必要があるため。
+
+##### 2-8. _.template の options／imports を自前プロパティだけから作る（lodash.js 14766・14768 行 → 14803〜14808 行）
+
+修正前:
+
+```js
+      options = assignInWith({}, options, settings, customDefaultsAssignIn);
+
+      var imports = assignInWith({}, options.imports, settings.imports, customDefaultsAssignIn),
+```
+
+修正後:
+
+```js
+      // 【修正】options と imports は自前プロパティだけから作る（assignInWith → assignWith）。
+      // 【修正】Object.prototype が汚染されていても、汚染されたキー（sourceURL・variable や
+      // 【修正】imports のキー名）が、テンプレートの関数を作るコードに入り込まないようにする。
+      options = assignWith({}, options, settings, customDefaultsAssignIn);
+
+      var imports = assignWith({}, options.imports, settings.imports, customDefaultsAssignIn),
+```
+
+- `assignInWith` は `keysIn`（継承した列挙可能なプロパティも含む）でキーを集めるため、`Object.prototype.sourceURL` などが汚染されていると、それが `options` の自前プロパティとしてコピーされていた。`assignWith`（同じ lodash 内の関数。`keys` で自前のキーだけを集める）に変えて、汚染されたキーを取り込まないようにした。
+- imports も同じ理由で変えた。imports のキー名は `Function(importsKeys, …)` で**関数の引数名**になる。元のコードでは、`Object.prototype['{a=式}']` のような汚染されたキー名が引数名に入り、分割代入の既定値の式としてテンプレート関数の生成時に実行されうる。自前のキーだけにすれば、引数名になるのは利用者が渡した imports と `_.templateSettings.imports`（既定では `_` だけ）のキーだけになる。
+- `customDefaultsAssignIn` はそのまま使う。受け側 `{}` の継承値が `Object.prototype` の値と同じなら「値がない」とみなす関数なので、汚染された `Object.prototype.variable` があっても、`_.templateSettings.variable`（既定は `''`）が自前プロパティとして入る。
+
+##### 2-9. _.template の sourceURL を自前プロパティに限り、改行を消す（lodash.js 14787〜14791 行 → 14826〜14834 行）
+
+修正前:
+
+```js
+      var sourceURL = '//# sourceURL=' +
+        ('sourceURL' in options
+          ? options.sourceURL
+          : ('lodash.templateSources[' + (++templateCounter) + ']')
+        ) + '\n';
+```
+
+修正後:
+
+```js
+      // 【修正】sourceURL は options の自前プロパティだけを使い（`in` は継承プロパティでも真になる）、
+      // 【修正】改行文字（LF・CR・U+2028・U+2029）を空白に置き換える。`//# sourceURL=` の行コメントから
+      // 【修正】抜け出して、その後ろに任意の JavaScript を書けないようにする。
+      var sourceURL = '//# sourceURL=' +
+        (hasOwnProperty.call(options, 'sourceURL')
+          ? (options.sourceURL + '').replace(reLineTerminator, ' ')
+          : ('lodash.templateSources[' + (++templateCounter) + ']')
+        ) + '\n';
+```
+
+- `'sourceURL' in options` は継承プロパティでも真になる。判定の記録の連鎖（`_.set({}, '__proto__.sourceURL', …)` の後の `_.template('hello')()`）はこれで汚染値を拾っていた。`hasOwnProperty.call(options, 'sourceURL')` に変え、2-8 と合わせて、利用者が options に自分で書いた `sourceURL` だけを使う。
+- `(options.sourceURL + '')`: 元のコードの文字列連結と同じ方法で文字列にする（数値などでも元と同じ結果）。
+- `.replace(reLineTerminator, ' ')`: 改行文字をすべて空白に置き換える。`sourceURL` は `Function` に渡す本体の先頭の `//# sourceURL=…` という行コメントに入るので、改行がなければ値は最後までコメントの中にとどまり、後ろに書いた JavaScript は実行されない。これで、利用者が外部の値をそのまま `sourceURL` に渡した場合も安全になる。
+
+##### 2-10. _.template の variable を自前プロパティに限り、文字を検査する（lodash.js 14822 行 → 14865〜14876 行）
+
+修正前:
+
+```js
+      var variable = options.variable;
+      if (!variable) {
+```
+
+修正後:
+
+```js
+      // 【修正】variable も options の自前プロパティだけを使う。
+      var variable = hasOwnProperty.call(options, 'variable') && options.variable;
+      // 【修正】variable は生成する関数の引数名として `function(` と `)` の間にそのまま連結される。
+      // 【修正】一度だけ文字列に変換し、識別子に使えない文字（括弧・カンマ・`=`・改行など）を
+      // 【修正】含む場合はエラーにする（`)` で引数部を閉じたり、引数の既定値の式を書いたりして
+      // 【修正】任意のコードを実行させることを防ぐ）。
+      if (variable) {
+        variable = toString(variable);
+        if (reInvalidVariableChar.test(variable)) {
+          throw new Error(INVALID_TEMPL_VAR_ERROR_TEXT);
+        }
+      }
+      if (!variable) {
+```
+
+- `hasOwnProperty.call(options, 'variable') && options.variable`: 2-9 と同じく、継承した `variable` は読まない（自前でなければ `false` になり、元の「variable なし」と同じ `with (obj)` の形になる）。
+- `variable = toString(variable);`: 検査と連結で同じ文字列を使うため、先に一度だけ文字列にする（配列などが渡されても、検査した文字列と連結される文字列が食い違わない）。
+- `reInvalidVariableChar.test(variable)` が真なら `Error` を投げる。`variable` は元の 14832 行（修正後 14886 行）の `'function(' + (variable || 'obj') + ') {\n'` で引数部にそのまま入るため、元のコードでは `x) { 任意の文 } (function(` のような値や、`a = 任意の式` のような既定値付きの引数で、任意のコードを実行できた。括弧・カンマ・`=`・空白・改行などの ASCII 記号を含めなくすれば、引数部に入るのは識別子（か構文エラーになる文字列）だけになり、コードを注入できない。
+- 不正な値を黙って `obj` に置き換えず例外にしたのは、利用者の設定ミスにも気づけるようにするため。例外は `attempt` の外で投げるので、`_.template` の呼び出し元にそのまま届く。
+
+#### 3. 修正の結果
+
+##### 3-1. 判定の記録にある攻撃（入力例）
+
+| 入力例 | 修正前 | 修正後 |
+|---|---|---|
+| `_.defaultsDeep({}, JSON.parse('{"toString":{"x":"yes"}}'))` | `Object.prototype.toString.x === 'yes'`（全オブジェクト共有の組み込み関数が改変される） | `Object.prototype.toString` は変わらない。戻り値の `{}` に自前の `toString: { x: 'yes' }` が入るだけ（同じ入力を _.merge に渡したときと同じ結果） |
+| `_.merge({}, …)`／`_.defaultsDeep({}, …)` に `{"constructor":{"prototype":{…}}}`・`{"__proto__":{…}}` | 元から汚染されない | 引き続き汚染されない（既存の確認を残している） |
+| `_.set({}, '__proto__.polluted', 'yes')` | `({}).polluted === 'yes'` | 何も書き込まずに `{}` を返す。`({}).polluted` は `undefined` |
+| `_.set({}, 'constructor.prototype.polluted', 'yes')` | `({}).polluted === 'yes'` | 何も書き込まない。汚染されない |
+| `_.zipObjectDeep(['__proto__.polluted'], ['yes'])` | `({}).polluted === 'yes'` | 空のオブジェクト `{}` を返す。汚染されない |
+| `_.set({}, '__proto__.sourceURL', '\n任意の JS')` の後に `_.template('hello')()` | 注入した JS が実行される | `_.set` の段階で拒否される。仮に別の経路で `Object.prototype.sourceURL` が汚染されていても、`options` は自前プロパティだけから作り `hasOwnProperty` で確認するので、既定の `lodash.templateSources[n]` が使われ、注入した JS は実行されない |
+| （記録の補足）`options.variable` への注入（汚染または直接指定） | 引数部に連結されて実行される | 汚染された値は読まれない（`_.templateSettings.variable` の `''` が入る）。直接 `{ variable: 'a = 式' }` などを渡すと `Error('Invalid \`variable\` option passed into \`_.template\`')` になる |
+
+このほか、記録の根拠と同じ仕組みで起きていた次の書き込みも止まる。
+
+- `_.set({}, 'toString.x', 1)`・`_.set({}, 'hasOwnProperty.call', 1)`: 継承した組み込み関数への書き込み → 受け側の自前プロパティ `toString: { x: 1 }` などが作られるだけになる。
+- `_.defaultsDeep({ type: String }, {"type":{"prototype":{"x":1}}})`: `String.prototype.x` が生える → `String` の中へ再帰せず、何も変わらない。
+- 汚染された `Object.prototype['{a=式}']` が _.template の imports のキー名（関数の引数名）に入る → 入らない。
+
+##### 3-2. 正常な入力での動作への影響
+
+変わらない点:
+
+- _.merge／_.defaultsDeep で、受け側が自前で持つオブジェクト・配列へのマージ（例: `_.defaultsDeep({ 'a': { 'b': 2 } }, { 'a': { 'b': 1, 'c': 3 } })` → `{ 'a': { 'b': 2, 'c': 3 } }`、`_.merge` のドキュメントの例など）。
+- 送り側の継承プロパティ（列挙可能なもの）もマージされること。値がオブジェクトでない場合の _.defaultsDeep の「継承した値があれば既定値を入れない」動作。
+- _.set／_.setWith／_.zipObjectDeep／_.update／_.pick で、上の 3 つ以外のキーのパス（`'a[0].b.c'`、`['x', '0', 'y']` など）の動作と戻り値。
+- _.template の通常の使い方（`<%= %>`・`<%- %>`・`<% %>`・`${}`、`imports`、`sourceURL: '/basic/greeting.jst'`、`variable: 'data'` など。ドキュメントの例はすべて従来どおり）。生成されるテンプレート関数の本体（`source`）も変わらない。
+
+変わる点:
+
+- _.set などで、パスに `__proto__`・`constructor`・`prototype` という名前のキーを含むと、何も書き込まれなくなる（例: `_.set({}, 'constructor', 'x')` は `{}` のまま）。データのキー名としてこれらを使っている場合は、_.set ではなく通常の代入を使う必要がある。
+- _.set などの途中のキーが継承プロパティ（プロトタイプ上の値）を指す場合、そこをたどらずに受け側の自前プロパティとして新しいオブジェクト／配列を作る（例: `Object.create({ cfg: { a: 1 } })` に `'cfg.b'` を設定すると、プロトタイプ側の `cfg` は変わらず、自前の `cfg: { b: 2 }` ができる）。プロトタイプ上のアクセサ（ゲッター／セッター）の場合は、新しいオブジェクトの代入がセッターに渡される（ゲッターだけなら代入は無視され、ゲッターが返すオブジェクトに書き込まれる）。
+- _.merge／_.defaultsDeep で、値がオブジェクトのキーについて、受け側の値が継承しているだけ（例: `Object.create({ opts: { a: 1 } })` の `opts`）なら、その継承オブジェクトにはマージせず、受け側の自前プロパティとして新しいオブジェクトを作る。元のコードでは継承元（プロトタイプ側）のオブジェクトを書き換えて、同じプロトタイプを持つすべてのオブジェクトに影響していた。修正後の新しいオブジェクトには、継承元の中身（上の例の `a: 1`）は入らない。
+- _.defaultsDeep で受け側の値が関数のとき、送り側のオブジェクトの中身を関数のプロパティとして足さなくなる（関数はそのまま残る）。
+- _.template で、options や imports に渡したオブジェクトの継承プロパティは使われなくなる（自前プロパティだけ使う）。`sourceURL` の改行文字は空白になる。`variable` に ASCII の記号・空白・改行を含む値（分割代入の `{ a, b }` など）を渡すと例外になる。
+
+#### 4. 注意点
+
+- **XSS について**: 判定の記録のとおり、この番号の指摘は XSS（CWE-79）ではない。_.template の HTML エスケープ（`<%- %>`）などには手を入れていない。
+- **判定の記録の「修正案」との違い**: 修正案は「`safeGet` で `constructor`／`prototype` を値の型によらず除外」としていたが、`safeGet` ではそうしなかった。継承値を返さない確認（2-7）で `{}.constructor` のような継承した `Object` 関数はすでに返らなくなり、関数の中への再帰は 2-6 で止めたため、型によらず除外しても安全性は増えない。一方で、データのキー名として `constructor`／`prototype` を持つ普通のオブジェクト同士のマージが「深いマージ」から「置き換え」に変わってしまうので、既存の確認（値が関数の `constructor`、`__proto__`）を残す形にした。`baseSet` では、自前の関数の `prototype` をたどる経路を自前プロパティの確認だけでは防げないため、修正案どおり 3 つの名前を拒否した。
+- **直していないもの（判定の記録の範囲外）**:
+  - `_.unset`（`baseUnset` → `parent` → `baseGet`）も途中のキーで継承値をたどるため、コードを読む限り `_.unset({}, '__proto__.toString')` で `Object.prototype.toString` を削除できる（プロトタイプの改変）。判定の記録の根拠に含まれていないため、この作業の決め方に従って直していない。直す場合は、2-4・2-5 と同じ確認を `baseUnset` に入れればよい。
+  - 同じく `baseGet` を使う読み取り系の関数（_.get・_.invoke など）は、継承値を「読む」だけなので直していない（_.invoke は継承した関数を呼べるが、判定の記録の範囲外）。
+- **残る制約**:
+  - _.merge／_.defaultsDeep の**受け側そのもの**に関数を渡した場合（`_.merge(SomeClass, 外部の JSON)` など）は、その関数の自前の `prototype` に書き込みうる。受け側に関数を渡すのは呼び出し側の選択なので、直していない。
+  - _.set などで、受け側に自前で入っている関数の、`prototype` 以外のプロパティ（`{ type: String }` に対する `'type.raw.x'` など）には、これまでどおり書き込める。関数のプロパティを _.set で設定する正当な使い方を壊さないため、関数の中へたどること自体は止めていない。
+  - `baseSet` の事前確認と書き込みのループは、それぞれ `toKey` でキーを求める。パスの要素に、呼ぶたびに違う文字列を返す `toString` を持つオブジェクトを渡すと食い違いうるが、そのようなオブジェクトは JSON やクエリ文字列からは作れず、アプリ自身のコードでしか作れない。
+  - _.template の `escape`・`evaluate`・`interpolate` は、`_.templateSettings` に自前で入っている値を使う。利用者が `_.templateSettings` からこれらのキーを削除した場合だけ、継承値を読みうる。
+  - _.template のテンプレート文字列そのもの（`<% %>` の中身）は仕様上 JavaScript として実行される。テンプレート文字列に外部の入力を使わないことは、これまでどおり利用者の責任である。
+  - アプリのコードや別のライブラリが `Object.prototype` を汚染すること自体は、この修正では防げない。_.template の修正（2-8〜2-10）は、そうなった場合でもコード実行に連鎖させないための多層防御である。
+
+### 修正したコード: lodash.js.patch
+
+```diff
+--- a/lodash.js
++++ b/lodash.js
+@@ -19,7 +19,9 @@
+ 
+   /** Error message constants. */
+   var CORE_ERROR_TEXT = 'Unsupported core-js use. Try https://npms.io/search?q=ponyfill.',
+-      FUNC_ERROR_TEXT = 'Expected a function';
++      FUNC_ERROR_TEXT = 'Expected a function',
++      // 【修正】_.template の `variable` オプションに識別子として使えない文字があるときのエラー文。
++      INVALID_TEMPL_VAR_ERROR_TEXT = 'Invalid `variable` option passed into `_.template`';
+ 
+   /** Used to stand-in for `undefined` hash values. */
+   var HASH_UNDEFINED = '__lodash_hash_undefined__';
+@@ -191,6 +193,15 @@
+ 
+   /** Used to match unescaped characters in compiled string literals. */
+   var reUnescapedString = /['\n\r\u2028\u2029\\]/g;
++
++  /** 【修正】`//` の行コメントを終わらせる改行文字（LF・CR・U+2028・U+2029）に一致する。 */
++  var reLineTerminator = /[\n\r\u2028\u2029]/g;
++
++  /**
++   * 【修正】_.template の `variable` に使えない文字（英数字・`_`・`$`・非 ASCII 文字以外の、
++   * 【修正】ASCII の記号・空白・改行・制御文字。括弧・カンマ・`=` など）に一致する。
++   */
++  var reInvalidVariableChar = /[^\w$\u0080-\uffff]/;
+ 
+   /** Used to compose unicode character classes. */
+   var rsAstralRange = '\\ud800-\\udfff',
+@@ -3621,7 +3632,9 @@
+      *  counterparts.
+      */
+     function baseMergeDeep(object, source, key, srcIndex, mergeFunc, customizer, stack) {
+-      var objValue = safeGet(object, key),
++      // 【修正】受け側（object）は自前プロパティの値だけを使う。継承した組み込み関数
++      // 【修正】（Object.prototype.toString など）を objValue にして、その中へ書き込むのを防ぐ。
++      var objValue = safeGet(object, key, true),
+           srcValue = safeGet(source, key),
+           stacked = stack.get(srcValue);
+ 
+@@ -3962,13 +3975,26 @@
+           length = path.length,
+           lastIndex = length - 1,
+           nested = object;
++
++      // 【修正】パスに "__proto__"・"constructor"・"prototype" のキーが一つでもあれば、
++      // 【修正】何も書き込まずに返す。途中まで書き込んでから止まらないよう、書き込みの前に
++      // 【修正】パス全体を確認する（Object.prototype や関数の prototype への到達を防ぐ）。
++      while (++index < length) {
++        var pathKey = toKey(path[index]);
++        if (pathKey === '__proto__' || pathKey === 'constructor' || pathKey === 'prototype') {
++          return object;
++        }
++      }
++      index = -1;
+ 
+       while (nested != null && ++index < length) {
+         var key = toKey(path[index]),
+             newValue = value;
+ 
+         if (index != lastIndex) {
+-          var objValue = nested[key];
++          // 【修正】継承プロパティ（Object.prototype.toString など）はたどらない。自前プロパティが
++          // 【修正】なければ、元のコードで値がないときと同じく新しいオブジェクト／配列を作る。
++          var objValue = hasOwnProperty.call(nested, key) ? nested[key] : undefined;
+           newValue = customizer ? customizer(objValue, key, nested) : undefined;
+           if (newValue === undefined) {
+             newValue = isObject(objValue)
+@@ -5565,7 +5591,10 @@
+      * @returns {*} Returns the value to assign.
+      */
+     function customDefaultsMerge(objValue, srcValue, key, object, source, stack) {
+-      if (isObject(objValue) && isObject(srcValue)) {
++      // 【修正】受け側の値が関数（クラスや String などの組み込みコンストラクタ）のときは、
++      // 【修正】中へ再帰しない（関数の prototype や静的プロパティへの書き込みを防ぐ）。
++      // 【修正】_.merge（baseMergeDeep）が関数の中へたどらないのと同じ扱いにそろえる。
++      if (isObject(objValue) && !isFunction(objValue) && isObject(srcValue)) {
+         // Recursively merge objects and arrays (susceptible to call stack limits).
+         stack.set(srcValue, objValue);
+         baseMerge(objValue, srcValue, undefined, customDefaultsMerge, stack);
+@@ -6590,21 +6619,29 @@
+ 
+     /**
+      * Gets the value at `key`, unless `key` is "__proto__" or "constructor".
++     * 【修正】`ownOnly` が真なら、継承プロパティ（Object.prototype.toString など）も返さない。
+      *
+      * @private
+      * @param {Object} object The object to query.
+      * @param {string} key The key of the property to get.
++     * @param {boolean} [ownOnly] 【修正】自前プロパティだけを返すかどうか。
+      * @returns {*} Returns the property value.
+      */
+-    function safeGet(object, key) {
++    function safeGet(object, key, ownOnly) {
+       if (key === 'constructor' && typeof object[key] === 'function') {
+         return;
+       }
+       
+       if (key == '__proto__') {
+         return;
+       }
+ 
++      // 【修正】受け側のオブジェクトについては自前プロパティだけを返す。継承した値
++      // 【修正】（Object.prototype の組み込み関数など、全オブジェクトで共有されるもの）を返すと、
++      // 【修正】呼び出し元（baseMergeDeep → customDefaultsMerge）がその中へ書き込んでしまう。
++      if (ownOnly && !hasOwnProperty.call(object, key)) {
++        return;
++      }
+       return object[key];
+     }
+ 
+@@ -14763,9 +14800,12 @@
+         options = undefined;
+       }
+       string = toString(string);
+-      options = assignInWith({}, options, settings, customDefaultsAssignIn);
++      // 【修正】options と imports は自前プロパティだけから作る（assignInWith → assignWith）。
++      // 【修正】Object.prototype が汚染されていても、汚染されたキー（sourceURL・variable や
++      // 【修正】imports のキー名）が、テンプレートの関数を作るコードに入り込まないようにする。
++      options = assignWith({}, options, settings, customDefaultsAssignIn);
+ 
+-      var imports = assignInWith({}, options.imports, settings.imports, customDefaultsAssignIn),
++      var imports = assignWith({}, options.imports, settings.imports, customDefaultsAssignIn),
+           importsKeys = keys(imports),
+           importsValues = baseValues(imports, importsKeys);
+ 
+@@ -14784,9 +14824,12 @@
+       , 'g');
+ 
+       // Use a sourceURL for easier debugging.
++      // 【修正】sourceURL は options の自前プロパティだけを使い（`in` は継承プロパティでも真になる）、
++      // 【修正】改行文字（LF・CR・U+2028・U+2029）を空白に置き換える。`//# sourceURL=` の行コメントから
++      // 【修正】抜け出して、その後ろに任意の JavaScript を書けないようにする。
+       var sourceURL = '//# sourceURL=' +
+-        ('sourceURL' in options
+-          ? options.sourceURL
++        (hasOwnProperty.call(options, 'sourceURL')
++          ? (options.sourceURL + '').replace(reLineTerminator, ' ')
+           : ('lodash.templateSources[' + (++templateCounter) + ']')
+         ) + '\n';
+ 
+@@ -14819,7 +14862,18 @@
+ 
+       // If `variable` is not specified wrap a with-statement around the generated
+       // code to add the data object to the top of the scope chain.
+-      var variable = options.variable;
++      // 【修正】variable も options の自前プロパティだけを使う。
++      var variable = hasOwnProperty.call(options, 'variable') && options.variable;
++      // 【修正】variable は生成する関数の引数名として `function(` と `)` の間にそのまま連結される。
++      // 【修正】一度だけ文字列に変換し、識別子に使えない文字（括弧・カンマ・`=`・改行など）を
++      // 【修正】含む場合はエラーにする（`)` で引数部を閉じたり、引数の既定値の式を書いたりして
++      // 【修正】任意のコードを実行させることを防ぐ）。
++      if (variable) {
++        variable = toString(variable);
++        if (reInvalidVariableChar.test(variable)) {
++          throw new Error(INVALID_TEMPL_VAR_ERROR_TEXT);
++        }
++      }
+       if (!variable) {
+         source = 'with (obj) {\n' + source + '\n}\n';
+       }
+```
+
+---
