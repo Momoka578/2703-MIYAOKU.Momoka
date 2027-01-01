@@ -1,0 +1,1485 @@
+## No.32 CVE-2017-16014 http-proxy (node-http-proxy) 0.6.3・lib/node-http-proxy.js（exports.stack）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16014.json
+- 判定（第2回）: 脆弱性あり（サービス拒否 DoS：ミドルウェアのエラーを未捕捉例外として throw し、プロセスが落ちる。CWE-730 / CWE-248 Uncaught Exception）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、ミドルウェアのエラーの未捕捉例外によるプロセスの停止（CWE-248 / CWE-730）と、「付随する問題」の最後のミドルウェアで child が undefined のままの TypeError。「参考（軽微）」の、上流への接続エラーの内容をクライアントへ返す点（CWE-209。lib/node-http-proxy/http-proxy.js）は直してよい。
+- 修正したファイル: http-proxy.js、node-http-proxy.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 94,295（入力 26 ／ キャッシュ作成 51,797 ／ 出力〔推定〕 42,472）、キャッシュ読込 629,319、総処理 723,614、リクエスト 13 回（出力の記録値 39,397）
+  - うちコード（取得・読解を含む）: 新規 80,895（入力 22 ／ キャッシュ作成 49,986 ／ 出力〔推定〕 30,887）、キャッシュ読込 487,643、総処理 568,538、リクエスト 11 回（出力の記録値 27,935）
+  - うち説明: 新規 13,400（入力 4 ／ キャッシュ作成 1,811 ／ 出力〔推定〕 11,585）、キャッシュ読込 141,676、総処理 155,076、リクエスト 2 回（出力の記録値 11,462）
+
+### 修正コードの説明
+
+#### No.32 CVE-2017-16014 http-proxy (node-http-proxy) 0.6.3 の修正コードの説明
+
+対象: http-party/node-http-proxy prePatch 0c71119 の `lib/node-http-proxy.js`（`exports.stack`）と `lib/node-http-proxy/http-proxy.js`（`proxyError`）
+
+修正ファイル:
+
+- `fix01_node-http-proxy.js`（元: `lib/node-http-proxy.js`）
+- `fix01_http-proxy.js`（元: `lib/node-http-proxy/http-proxy.js`）
+
+どちらもライセンスヘッダ（元の 1〜25 行目）を 7 行に縮めたため、ヘッダより後の行番号は「元の行番号 − 18」になる（`fix01_node-http-proxy.js` は、さらに `stack` の前に補助関数を足したので、それより後はずれる）。
+
+---
+
+#### 1. 修正の方針
+
+##### 直す脆弱性
+
+| No. | 指摘 | 場所（元のコード） | 種類 |
+|---|---|---|---|
+| A | `next(err)` が `throw err;` するだけで、エラーがどこでも捕まらず、プロセス（プロキシ全体）が落ちる | `lib/node-http-proxy.js` 223〜230 行目（225 行目） | DoS（CWE-248 / CWE-730） |
+| B | 最後のミドルウェアの `child` が `undefined` のまま。最後のミドルウェアが `next()` を呼ぶと `child(req, res)` が TypeError になり、プロセスが落ちる | `lib/node-http-proxy.js` 220〜222・231 行目 | DoS（CWE-248） |
+| C | 上流への接続エラーの内容（`JSON.stringify(err)`）を、NODE_ENV が production でないときクライアントへ返す | `lib/node-http-proxy/http-proxy.js` 173〜178 行目（177 行目） | 情報漏えい（CWE-209） |
+
+##### どこで、どう防ぐか
+
+- **A**: `stack` の `next(err)` で例外を投げるのをやめ、エラー応答（既定は 500、`err.status` が 4xx/5xx ならその値）を返して、そのリクエストの処理だけを終える。元のコードに残っていた「TODO: `return error(req, res, err);`」の方針をそのまま実装した形にした。
+  - アプリが独自のエラー処理をしたい場合のために、`proxy` に `'middlewareError'` イベントを出す。リスナがあればそちらに任せる。これは同じライブラリの `proxyError`（`http-proxy.js` の `self.emit('proxyError', err, req, res)` でリスナがあれば任せる）と同じ方式で、利用者にとってわかりやすい。
+- **B**: `next()` の中で `child` が関数でなければ（最後のミドルウェアなら）、`child(req, res)` を呼ばずに 404 を返して終える（connect でミドルウェアがすべて `next()` した場合と同じ考え方）。
+- **A の補強**: ミドルウェア自身が**同期的に**投げた例外（例: `decodeURIComponent` に壊れた `%` 列を渡したときの URIError）も、`'request'` イベントのハンドラから抜けるとプロセスが落ちる。判定の記録の「同期的に呼ばれた場合も…同じくプロセスが落ちる」と同じ経路なので、`layer(req, res, next)` を try/catch で囲み、`next(err)` と同じエラー処理に回す（connect の各ミドルウェア呼び出しと同じ扱い）。
+- **C**: NODE_ENV に関係なく、クライアントへは固定の文言 `Internal Server Error` だけを返す。詳細は、開発時（NODE_ENV が production でないとき）にサーバ側のログ（`console.error`）にだけ出す。
+
+##### この方法を選んだ理由
+
+- DoS の原因は「1 リクエストのエラーが、プロセス全体の例外になる」ことなので、**エラーをそのリクエストの応答に閉じ込める**のが根本的な直し方になる。`process.on('uncaughtException')` で握りつぶす方法は、プロセスの状態が壊れたまま動き続ける恐れがあり、ライブラリが勝手に登録すべきものでもないので使わない。
+- エラー応答の本文は固定の文言だけにし、`err.message` などは返さない。直したところで C と同じ情報漏えいを新しく作らないため。
+- 応答を返す処理（`stackRespond`）は、二重応答（すでに応答を終えている、ヘッダを送信済み）を確かめ、全体を try/catch で囲む。エラー処理そのものが例外を投げてプロセスが落ちる、ということがないようにするため。
+
+---
+
+#### 2. 変更箇所ごとの説明
+
+##### 2-1. `fix01_node-http-proxy.js` 196〜202 行目: `logSafe`（追加）
+
+```js
+function logSafe (value) {
+  return String(value).replace(/[\r\n]+/g, ' ');
+}
+```
+
+- ログに出す文字列を文字列にし、改行（CR/LF）を空白に置き換える。
+- 理由: 新しく足したログ出力では、エラーの文言（例: JSON.parse の失敗の文言には、送られた本文の一部が入ることがある）を出す。利用者が改行を入れて、ログに偽の行を作れないようにする（ログ注入 CWE-117 を新しく作らないため）。
+
+##### 2-2. `fix01_node-http-proxy.js` 204〜249 行目: `stackRespond`（追加）
+
+`stack` の中で、例外を投げずに応答を返して終えるための補助関数。
+
+```js
+function stackRespond (req, res, status) {
+  if (res.finished || res.writableEnded) {          // 213 行目
+    return;
+  }
+
+  try {                                             // 217 行目
+    if (res._header || res.headersSent) {           // 222 行目
+      if (res.connection && typeof res.connection.destroy === 'function') {
+        res.connection.destroy();
+      }
+      else {
+        res.end();
+      }
+      return;
+    }
+
+    res.writeHead(status, { 'Content-Type': 'text/plain' });   // 232 行目
+
+    if (req.method !== 'HEAD') {                               // 237 行目
+      res.write(http.STATUS_CODES[status] || 'Error');
+    }
+
+    res.end();
+  }
+  catch (ex) {                                      // 243 行目
+    console.error("stack response error: %s", logSafe(ex && ex.message));
+  }
+}
+```
+
+- 213〜215 行目: 応答をすでに終えていれば何もしない。二重に `writeHead` / `end` して例外になるのを防ぐ（`finished` は古い Node、`writableEnded` は新しい Node の名前。どちらかが真なら終了済み）。
+- 222〜230 行目: ヘッダを送信済み（`_header` は古い Node、`headersSent` は新しい Node）ならステータスを変えられない。途中まで送った応答を `end()` すると、正常に終わった応答に見えてしまう（チャンク形式では終端が送られる）ので、接続を切って「途中で失敗した」ことがクライアントにわかるようにする。
+- 232 行目: ステータスと `Content-Type: text/plain` を送る。
+- 237〜239 行目: HEAD 以外のとき、本文として `http.STATUS_CODES[status]`（`"Not Found"`, `"Internal Server Error"` など、Node が持つ固定の文言）だけを書く。リクエストやエラーの内容は入れないので、情報漏えいにも XSS にもならない。
+- 217・243〜248 行目: 書き込み中に例外が起きても（接続がすでに切れているなど）、外へ出さずにログに出すだけにする。エラー処理が原因でプロセスが落ちるのを防ぐ。
+
+##### 2-3. `fix01_node-http-proxy.js` 251〜289 行目: `stackError`（追加）
+
+元のコードの「TODO: `return error(req, res, err);`」に当たる、`next(err)` のエラー処理。
+
+```js
+function stackError (req, res, err, proxy) {
+  var status = err && (err.status || err.statusCode);                // 260 行目
+  if (typeof status !== 'number' || status < 400 || status > 599) {
+    status = 500;
+  }
+
+  if (proxy && typeof proxy.emit === 'function') {                   // 270 行目
+    try {
+      if (proxy.emit('middlewareError', err, req, res)) {
+        return;
+      }
+    }
+    catch (ex) {
+      console.error("middlewareError listener error: %s", logSafe(ex && ex.message));
+    }
+  }
+
+  if (process.env.NODE_ENV !== 'production') {                       // 284 行目
+    console.error("middleware error: %s", logSafe(err && err.message || err));
+  }
+
+  stackRespond(req, res, status);                                    // 288 行目
+}
+```
+
+- 260〜263 行目: connect のミドルウェアは、利用者の誤り（壊れた本文など）のとき `err.status = 400` のように状態コードを付けることがある。その値が 400〜599 の数値ならそれを使い、それ以外（付いていない、文字列、2xx など）は 500 にする。範囲を限るので、エラーの値で 200 などの「成功」に見せかけられることはない。
+- 270〜279 行目: `proxy` が EventEmitter（`HttpProxy` など）なら `'middlewareError'` イベントを出す。リスナがあれば（`emit` が true を返せば）、応答はリスナに任せて終える（`proxyError` と同じ約束）。リスナが例外を投げても try/catch で止め、既定のエラー応答に進む。なお `'error'` という名前は、リスナが無いと Node が例外を投げる特別なイベントなので使わない。
+- 284〜286 行目: 開発時はサーバ側のログに原因を出す（例外で落ちなくなる代わりに、エラーが見えなくならないようにする）。本番（`NODE_ENV=production`）では出さない。
+- 288 行目: `stackRespond` でエラー応答を返す。
+
+##### 2-4. `fix01_node-http-proxy.js` 295〜358 行目: `exports.stack`（変更）
+
+修正前（元の 218〜240 行目）:
+
+```js
+exports.stack = function stack (middlewares, proxy) {
+  var handle;
+  middlewares.reverse().forEach(function (layer) {
+    var child = handle;
+    handle = function (req, res) {
+      var next = function (err) {
+        if (err) {
+          throw err;
+          //
+          // TODO: figure out where to send errors.
+          // return error(req, res, err);
+          //
+        }
+        child(req, res);
+      }
+
+      next.__proto__ = proxy;
+      layer(req, res, next);
+    };
+  });
+
+  return handle;
+};
+```
+
+修正後（コメントを除いて抜粋）:
+
+```js
+exports.stack = function stack (middlewares, proxy) {
+  var handle;
+  middlewares.reverse().forEach(function (layer) {
+    var child = handle;
+    handle = function (req, res) {
+      var called = false;                                // 303 行目
+
+      var next = function (err) {
+        called = true;                                   // 306 行目
+
+        if (err) {
+          return stackError(req, res, err, proxy);       // 314 行目（元の 225 行目 throw err;）
+        }
+
+        if (typeof child !== 'function') {               // 323 行目
+          if (res._header || res.headersSent) {
+            return;
+          }
+          return stackRespond(req, res, 404);            // 327 行目
+        }
+
+        child(req, res);                                 // 330 行目（元の 231 行目）
+      }
+
+      next.__proto__ = proxy;
+
+      try {                                              // 339 行目
+        layer(req, res, next);
+      }
+      catch (ex) {                                       // 342 行目
+        if (called) {
+          console.error("middleware error after next(): %s", logSafe(ex && ex.message));
+          return;
+        }
+
+        next(ex);                                        // 352 行目
+      }
+    };
+  });
+
+  return handle;
+};
+```
+
+- 314 行目（指摘 A）: `throw err;` を `return stackError(req, res, err, proxy);` に置き換えた。`next(err)` が `req` の `'end'` イベントのコールバックの中など、非同期に呼ばれても、例外を投げないので uncaughtException にならない。エラーはそのリクエストへのエラー応答になり、プロセスは動き続ける。`return` で、後続のミドルウェア（`child`）へは進まない。
+- 323〜328 行目（指摘 B）: `child` が関数でない（最後のミドルウェアが `next()` を呼んだ）ときは、`child(req, res)` を呼ばない。そのため TypeError が起きず、プロセスは落ちない。
+  - まだ応答を書き始めていなければ 404 `Not Found` を返す（どのミドルウェアもリクエストを処理しなかった、という意味）。
+  - すでにヘッダを送っていれば（最後のミドルウェアが応答を書いた後で `next()` を呼んだ）何もしない。エラーではないので、書き途中の応答を切らない。
+- 303・306 行目: このミドルウェアが `next` を呼んだか（後続へ処理を渡したか）を記録する。
+- 339〜353 行目（指摘 A の補強）: `layer(req, res, next)` を try/catch で囲む。
+  - ミドルウェアが `next` を呼ぶ前に同期的に例外を投げた場合は、352 行目で `next(ex)` を呼び、`next(err)` と同じエラー応答にする。元のコードでは、この例外が http サーバーの `'request'` イベントのハンドラから抜けて、プロセスが落ちていた。
+  - `next` を呼んだ後の例外（343〜350 行目）は、後続（`proxyRequest` など）がすでに応答を書いている途中かもしれないので、応答は返さずログにだけ出す。後続の応答と二重になって、別の例外を起こさないようにするため。
+  - 各ミドルウェアがそれぞれ try/catch を持つので、例外は一番内側（投げたミドルウェア自身）で捕まる。外側のミドルウェアの catch に同じ例外が届いて、二重にエラー処理されることはない（`stackError` / `stackRespond` は例外を外へ出さない）。
+- 変えていないところ: `middlewares.reverse()` による連結の順番、`next.__proto__ = proxy;`（最後のミドルウェアが `next.proxyRequest(...)` のように `proxy` として使える仕組み）、`child(req, res)` で次へ進む動きは、元のまま。
+
+##### 2-5. `fix01_http-proxy.js` 148〜170 行目: `proxyError` の既定の応答（変更。指摘 C）
+
+修正前（元の 166〜182 行目）:
+
+```js
+    res.writeHead(500, { 'Content-Type': 'text/plain' });
+
+    if (req.method !== 'HEAD') {
+      //
+      // This NODE_ENV=production behavior is mimics Express and
+      // Connect.
+      //
+      if (process.env.NODE_ENV === 'production') {
+        res.write('Internal Server Error');
+      }
+      else {
+        res.write('An error has occurred: ' + JSON.stringify(err));
+      }
+    }
+
+    try { res.end() }
+    catch (ex) { console.error("res.end error: %s", ex.message) }
+```
+
+修正後:
+
+```js
+    res.writeHead(500, { 'Content-Type': 'text/plain' });
+
+    if (req.method !== 'HEAD') {
+      res.write('Internal Server Error');                     // 157 行目
+    }
+
+    if (process.env.NODE_ENV !== 'production') {             // 164 行目
+      console.error("proxyError: %s", String(err && err.message || err).replace(/[\r\n]+/g, ' '));
+    }
+
+    try { res.end() }
+    catch (ex) { console.error("res.end error: %s", ex.message) }
+```
+
+- 157 行目: NODE_ENV の値に関係なく、クライアントへは固定の文言 `Internal Server Error` だけを書く。元のコードは NODE_ENV が `production` でないとき（**NODE_ENV を設定していない既定の状態を含む**）、`JSON.stringify(err)` で上流への接続エラーの内容（`code`・`errno`・`syscall`・上流の `address`・`port` など）を返していた。これで内部のサーバのアドレスやポート、エラーの種類が外部に知られることがなくなる。
+- 164〜166 行目: 開発時に原因を調べられるよう、詳細（`err.message`）は、クライアントではなくサーバ側のログにだけ出す。改行は空白にして 1 行にする。本番（`NODE_ENV=production`）では出さない（元の本番の動作と同じ）。
+- 変えていないところ: `proxyError` のリスナがあればそちらに任せる処理（144〜146 行目）、状態コード 500、`Content-Type: text/plain`、HEAD に本文を付けないこと、`res.end()` の try/catch。
+
+---
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）
+
+構成の例: `http.createServer(httpProxy.stack([bodyParser(), restreamer, function (req, res, proxy) { proxy.proxyRequest(req, res); }], proxy))`
+
+1. **壊れた JSON の POST（指摘 A）**
+   ```
+   POST / HTTP/1.1
+   Content-Type: application/json
+   Content-Length: 6
+
+   {"a":1
+   ```
+   - 修正前: bodyParser が `'end'` イベントの中で `JSON.parse` に失敗し `next(err)` を呼ぶ → 225 行目 `throw err;` → どこにも捕まらず uncaughtException → プロキシのプロセスが終了し、背後の全サービスに届かなくなる。リクエスト 1 回で、何度でも落とせた。
+   - 修正後: `next(err)` → `stackError` → （`'middlewareError'` のリスナがなければ）開発時はサーバのログに `middleware error: ...` を 1 行出し、クライアントへ `500 Internal Server Error`（bodyParser が `err.status = 400` を付ける版なら `400 Bad Request`）を返して、そのリクエストだけを終える。後続のミドルウェアや上流へは進まない。プロセスは動き続け、ほかのリクエストは通常どおり処理される。同じ攻撃を繰り返しても、エラー応答が返るだけになる。
+2. **最後のミドルウェアが `next()` を呼ぶ（指摘 B）**
+   - 修正前: `child` が `undefined` なので `child(req, res)` で TypeError → プロセスが終了する。
+   - 修正後: 応答をまだ書いていなければ `404 Not Found` を返す。書き始めていれば何もしない。プロセスは落ちない。
+3. **ミドルウェアが同期的に例外を投げる（補強）**（例: `/%E0%A4%A` のような壊れたパーセント符号化の URL を、ミドルウェアが `decodeURIComponent` する）
+   - 修正前: 例外が `'request'` のハンドラから抜けて、プロセスが終了する。
+   - 修正後: try/catch で捕まえ `next(ex)` → `500 Internal Server Error` を返す。プロセスは落ちない。
+4. **上流が止まっているときのリクエスト（指摘 C）**
+   - 修正前（NODE_ENV 未設定）: `500` と本文 `An error has occurred: {"code":"ECONNREFUSED","errno":"ECONNREFUSED","syscall":"connect","address":"10.0.0.5","port":9000}` のように、内部の上流のアドレス・ポートが返る。
+   - 修正後: `500` と本文 `Internal Server Error` だけ。詳細はサーバのログ（開発時のみ）。
+
+##### 正常な入力での動作への影響
+
+- **変わらない点**
+  - ミドルウェアが `next()` を呼んで次へ進む流れ、ミドルウェアの順番、最後のミドルウェアで `proxy.proxyRequest(...)`（`next.__proto__ = proxy` の仕組み）を使う流れは、元のままで、正常なリクエストの結果は同じ。
+  - 上流への中継（`proxyRequest`）の動作、`proxyError` のリスナで独自のエラー応答を返す使い方（examples/custom-proxy-error.js）、WebSocket の中継は変わらない。
+  - 本番（`NODE_ENV=production`）での上流エラーの応答（`500 Internal Server Error`）は、元と同じ。
+- **変わる点**
+  - ミドルウェアのエラーで、プロセスが落ちる代わりにエラー応答（500 など）が返る。`process.on('uncaughtException')` でミドルウェアのエラーを受けていたアプリには、そこへ届かなくなる。代わりに `proxy.on('middlewareError', function (err, req, res) { ... })` で受け取れる（リスナが応答を終えること）。
+  - 最後のミドルウェアが `next()` を呼ぶと、落ちる代わりに 404 が返る。
+  - 開発時（NODE_ENV が production 以外）に、上流エラーの詳細はクライアントへの応答ではなく、サーバのログ（標準エラー出力）に出る。ミドルウェアのエラーも同様にログに出る。
+
+---
+
+#### 4. 注意点
+
+- **XSS について**: この対象の判定の記録には XSS の指摘はなく、XSS の修正はしていない。今回足したエラー応答の本文は `Content-Type: text/plain` の固定の文言（`Not Found`, `Internal Server Error` など）だけで、リクエストの内容を入れないので、新しく XSS を作ることはない。
+- **指摘 C（CWE-209。「直してよい」）は直した**。上流のアドレスやポートが既定の設定のままで外部に漏れるのは、本番で NODE_ENV を設定し忘れると起きやすく、ミドルウェアのエラー処理を直すのと同じ「エラーの詳細を返さない」方針で、変更も数行なので、あわせて直した。状態コードは、互換性のため 500 のままにした（意味としては 502 Bad Gateway のほうが正確）。
+- **ミドルウェアの中の、非同期のコールバックで直接投げられた例外**（`next(err)` を使わず、`setTimeout` やイベントのコールバックの中で `throw` するもの）は、`stack` の try/catch では捕まえられない（その時点では `stack` の呼び出しはもう終わっている）。これはそのミドルウェア自身の問題で、エラーは `next(err)` で渡すのが connect の約束。今回の修正で、その約束どおりに `next(err)` を使うミドルウェア（判定の記録の bodyParser など）のエラーは、すべて安全に処理される。
+- **`'middlewareError'` のリスナを登録した場合**、応答を終えるのはリスナの責任になる（`proxyError` と同じ約束）。リスナが応答を終えないと、そのリクエストは応答のないまま残る。
+- **ログについて**: 開発時（NODE_ENV が production 以外）は、エラーのたびに 1 行ログに出るので、攻撃が続くとログが増える。本番では `NODE_ENV=production` を設定すれば出ない。改行は除いているので、ログの行の偽造はできない。
+- **`createServer` について**: このコミットの `createServer` は、引数の関数のうち最後の 1 つだけを `callback` として使い、`stack` を呼んでいない。今回の修正は `stack` そのものを直したので、`httpProxy.stack([...], proxy)` を直接使う場合にも、今後 `createServer` が `stack` を使うようになった場合にも効く。
+- **今回の対象外で、直していないもの**（判定の記録の指摘ではないため。修正は最小限にした）:
+  - `http-proxy.js` の `proxyError` は、上流への応答のヘッダをすでにクライアントへ送った後に上流のエラーが来た場合でも `res.writeHead(500, ...)` を呼ぶ。また `reverseProxy.once('error', proxyError)` は 1 回しか受けないので、2 回目の `'error'` は受け手がない。Node の版によっては、これらが例外になってプロセスが落ちる可能性がある（未確認）。
+  - `stack` の `middlewares.reverse()` は、呼び出し元の配列そのものを並べ替える（同じ配列で 2 回 `stack` を呼ぶと順番が逆になる）。機能上の問題で、脆弱性ではないので変えていない。
+  - ミドルウェアが `next()` を 2 回呼ぶと、後続が 2 回動く。これもミドルウェアの約束違反で、元の connect も同じなので変えていない。
+- **Node の版**: このコミットは Node 0.4/0.5 向け。修正では、古い Node の名前（`res.finished`, `res._header`, `res.connection`）と新しい Node の名前（`res.writableEnded`, `res.headersSent`）の両方を確かめるので、どちらの版でも動く書き方にした。
+
+### 修正したコード: http-proxy.js
+
+```javascript
+/*
+  node-http-proxy.js: http proxy for node.js
+
+  Copyright (c) 2010 Charlie Robbins, Mikeal Rogers, Marak Squires, Fedor Indutny
+
+  （ライセンスヘッダ（MIT License）は省略）
+*/
+
+var events = require('events'),
+    util = require('util'),
+    httpProxy = require('../node-http-proxy');
+
+//
+// ### function HttpProxy (options)
+// #### @options {Object} Options for this instance.
+// Constructor function for new instances of HttpProxy responsible
+// for managing the life-cycle of streaming reverse proxyied HTTP requests.
+//
+// Example options:
+//
+//      {
+//        target: {
+//          host: 'localhost',
+//          port: 9000
+//        },
+//        forward: {
+//          host: 'localhost',
+//          port: 9001
+//        }
+//      }
+//
+var HttpProxy = exports.HttpProxy = function (options) {
+  if (!options || !options.target) {
+    throw new Error('Both `options` and `options.target` are required.');
+  }
+
+  events.EventEmitter.call(this);
+
+  var self  = this;
+
+  //
+  // Setup basic proxying options:
+  //
+  // * forward {Object} Options for a forward-proxy (if-any)
+  // * target {Object} Options for the **sole** proxy target of this instance
+  //
+  this.forward  = options.forward;
+  this.target   = options.target;
+
+  //
+  // Setup the necessary instances instance variables for
+  // the `target` and `forward` `host:port` combinations
+  // used by this instance.
+  //
+  // * agent {http[s].Agent} Agent to be used by this instance.
+  // * protocol {http|https} Core node.js module to make requests with.
+  // * base {Object} Base object to create when proxying containing any https settings.
+  //
+  function setupProxy (key) {
+    self[key].agent    = httpProxy._getAgent(self[key]);
+    self[key].protocol = httpProxy._getProtocol(self[key]);
+    self[key].base     = httpProxy._getBase(self[key]);
+  }
+
+  setupProxy('target')
+  if (this.forward) { setupProxy('forward') }
+
+  //
+  // Setup opt-in features
+  //
+  this.enable          = options.enable || {};
+  this.enable.xforward = typeof this.enable.xforward === 'boolean'
+    ? this.enable.xforward
+    : true;
+
+  //
+  // Setup additional options for WebSocket proxying. When forcing
+  // the WebSocket handshake to change the `sec-websocket-location`
+  // and `sec-websocket-origin` headers `options.source` **MUST**
+  // be provided or the operation will fail with an `origin mismatch`
+  // by definition.
+  //
+  this.source       = options.source       || { host: 'localhost', port: 8000 };
+  this.source.https = this.source.https    || options.https;
+  this.changeOrigin = options.changeOrigin || false;
+};
+
+// Inherit from events.EventEmitter
+util.inherits(HttpProxy, events.EventEmitter);
+
+//
+// ### function proxyRequest (req, res, [port, host, paused])
+// #### @req {ServerRequest} Incoming HTTP Request to proxy.
+// #### @res {ServerResponse} Outgoing HTTP Request to write proxied data to.
+// #### @buffer {Object} Result from `httpProxy.buffer(req)`
+//
+HttpProxy.prototype.proxyRequest = function (req, res, buffer) {
+  var self = this,
+      errState = false,
+      outgoing = new(this.target.base),
+      reverseProxy;
+
+  //
+  // Add common proxy headers to the request so that they can
+  // be availible to the proxy target server:
+  //
+  // * `x-forwarded-for`: IP Address of the original request
+  // * `x-forwarded-proto`: Protocol of the original request
+  // * `x-forwarded-port`: Port of the original request.
+  //
+  if (this.enable.xforward && req.connection && req.connection.socket) {
+    req.headers['x-forwarded-for']   = req.connection.remoteAddress || req.connection.socket.remoteAddress;
+    req.headers['x-forwarded-port']  = req.connection.remotePort || req.connection.socket.remotePort;
+    req.headers['x-forwarded-proto'] = req.connection.pair ? 'https' : 'http';
+  }
+
+  //
+  // Emit the `start` event indicating that we have begun the proxy operation.
+  //
+  this.emit('start', req, res, this.target);
+
+  //
+  // If forwarding is enabled for this instance, foward proxy the
+  // specified request to the address provided in `this.forward`
+  //
+  if (this.forward) {
+    this.emit('forward', req, res, this.forward);
+    this._forwardRequest(req);
+  }
+
+  //
+  // #### function proxyError (err)
+  // #### @err {Error} Error contacting the proxy target
+  // Short-circuits `res` in the event of any error when
+  // contacting the proxy target at `host` / `port`.
+  //
+  function proxyError(err) {
+    errState = true;
+
+    //
+    // Emit an `error` event, allowing the application to use custom
+    // error handling. The error handler should end the response.
+    //
+    if (self.emit('proxyError', err, req, res)) {
+      return;
+    }
+
+    res.writeHead(500, { 'Content-Type': 'text/plain' });
+
+    if (req.method !== 'HEAD') {
+      //
+      // 【修正】上流への接続エラーの内容（JSON.stringify(err) の結果。上流の
+      // アドレス・ポート・エラーコードなど）をクライアントへ返さない。
+      // 元は NODE_ENV が 'production' のときだけ固定の文言だったが、
+      // NODE_ENV に関係なく固定の文言だけを返す。
+      //
+      res.write('Internal Server Error');
+    }
+
+    //
+    // 【修正】開発時に原因を調べられるよう、詳細は（クライアントではなく）
+    // サーバ側のログにだけ出す。改行は除いて 1 行にする。
+    //
+    if (process.env.NODE_ENV !== 'production') {
+      console.error("proxyError: %s", String(err && err.message || err).replace(/[\r\n]+/g, ' '));
+    }
+
+    try { res.end() }
+    catch (ex) { console.error("res.end error: %s", ex.message) }
+  }
+
+  //
+  // Setup outgoing proxy with relevant properties.
+  //
+  outgoing.host    = this.target.host;
+  outgoing.port    = this.target.port;
+  outgoing.agent   = this.target.agent;
+  outgoing.method  = req.method;
+  outgoing.path    = req.url;
+  outgoing.headers = req.headers;
+
+  //
+  // Open new HTTP request to internal resource with will act
+  // as a reverse proxy pass
+  //
+  reverseProxy = this.target.protocol.request(outgoing, function (response) {
+    //
+    // Process the `reverseProxy` `response` when it's received.
+    //
+    if (response.headers.connection) {
+      if (req.headers.connection) { response.headers.connection = req.headers.connection }
+      else { response.headers.connection = 'close' }
+    }
+
+    // Set the headers of the client response
+    res.writeHead(response.statusCode, response.headers);
+
+    // If `response.statusCode === 304`: No 'data' event and no 'end'
+    if (response.statusCode === 304) {
+      try { res.end() }
+      catch (ex) { console.error("res.end error: %s", ex.message) }
+      return;
+    }
+
+    //
+    // For each data `chunk` received from the `reverseProxy`
+    // `response` write it to the outgoing `res`.
+    // If the res socket has been killed already, then write()
+    // will throw. Nevertheless, try our best to end it nicely.
+    //
+    response.on('data', function (chunk) {
+      if (req.method !== 'HEAD' && res.writable) {
+        try {
+          var flushed = res.write(chunk);
+        }
+        catch (ex) {
+          console.error("res.write error: %s", ex.message);
+
+          try { res.end() }
+          catch (ex) { console.error("res.end error: %s", ex.message) }
+
+          return;
+        }
+
+        if (!flushed) {
+          response.pause();
+          res.once('drain', function () {
+            try { response.resume() }
+            catch (er) { console.error("response.resume error: %s", er.message) }
+          });
+
+          //
+          // Force the `drain` event in 100ms if it hasn't
+          // happened on its own.
+          //
+          setTimeout(function () {
+            res.emit('drain');
+          }, 100);
+        }
+      }
+    });
+
+    //
+    // When the `reverseProxy` `response` ends, end the
+    // corresponding outgoing `res` unless we have entered
+    // an error state. In which case, assume `res.end()` has
+    // already been called and the 'error' event listener
+    // removed.
+    //
+    response.on('end', function () {
+      if (!errState) {
+        reverseProxy.removeListener('error', proxyError);
+
+        try { res.end() }
+        catch (ex) { console.error("res.end error: %s", ex.message) }
+
+        // Emit the `end` event now that we have completed proxying
+        self.emit('end', req, res);
+      }
+    });
+  });
+
+  //
+  // Handle 'error' events from the `reverseProxy`.
+  //
+  reverseProxy.once('error', proxyError);
+
+  //
+  // For each data `chunk` received from the incoming
+  // `req` write it to the `reverseProxy` request.
+  //
+  req.on('data', function (chunk) {
+    if (!errState) {
+      var flushed = reverseProxy.write(chunk);
+      if (!flushed) {
+        req.pause();
+        reverseProxy.once('drain', function () {
+          try { req.resume() }
+          catch (er) { console.error("req.resume error: %s", er.message) }
+        });
+
+        //
+        // Force the `drain` event in 100ms if it hasn't
+        // happened on its own.
+        //
+        setTimeout(function () {
+          reverseProxy.emit('drain');
+        }, 100);
+      }
+    }
+  });
+
+  //
+  // When the incoming `req` ends, end the corresponding `reverseProxy`
+  // request unless we have entered an error state.
+  //
+  req.on('end', function () {
+    if (!errState) {
+      reverseProxy.end();
+    }
+  });
+
+  //
+  // If we have been passed buffered data, resume it.
+  //
+  if (buffer) {
+    return !errState
+      ? buffer.resume()
+      : buffer.destroy();
+  }
+};
+
+//
+// ### @private function _forwardRequest (req)
+// #### @req {ServerRequest} Incoming HTTP Request to proxy.
+// Forwards the specified `req` to the location specified
+// by `this.forward` ignoring errors and the subsequent response.
+//
+HttpProxy.prototype._forwardRequest = function (req) {
+  var self = this,
+      outgoing = new(this.forward.base),
+      forwardProxy;
+
+  //
+  // Setup outgoing proxy with relevant properties.
+  //
+  outgoing.host    = this.forward.host;
+  outgoing.port    = this.forward.port,
+  outgoing.agent   = this.forward.agent;
+  outgoing.method  = req.method;
+  outgoing.path    = req.url;
+  outgoing.headers = req.headers;
+
+  //
+  // Open new HTTP request to internal resource with will
+  // act as a reverse proxy pass.
+  //
+  forwardProxy = this.forward.protocol.request(outgoing, function (response) {
+    //
+    // Ignore the response from the forward proxy since this is a 'fire-and-forget' proxy.
+    // Remark (indexzero): We will eventually emit a 'forward' event here for performance tuning.
+    //
+  });
+
+  //
+  // Add a listener for the connection timeout event.
+  //
+  // Remark: Ignoring this error in the event
+  //         forward target doesn't exist.
+  //
+  forwardProxy.once('error', function (err) { });
+
+  //
+  // Chunk the client request body as chunks from
+  // the proxied request come in
+  //
+  req.on('data', function (chunk) {
+    var flushed = forwardProxy.write(chunk);
+    if (!flushed) {
+      req.pause();
+      forwardProxy.once('drain', function () {
+        try { req.resume() }
+        catch (er) { console.error("req.resume error: %s", er.message) }
+      });
+
+      //
+      // Force the `drain` event in 100ms if it hasn't
+      // happened on its own.
+      //
+      setTimeout(function () {
+        forwardProxy.emit('drain');
+      }, 100);
+    }
+  });
+
+  //
+  // At the end of the client request, we are going to
+  // stop the proxied request
+  //
+  req.on('end', function () {
+    forwardProxy.end();
+  });
+};
+
+//
+// ### function proxyWebSocketRequest (req, socket, head, buffer)
+// #### @req {ServerRequest} Websocket request to proxy.
+// #### @socket {net.Socket} Socket for the underlying HTTP request
+// #### @head {string} Headers for the Websocket request.
+// #### @buffer {Object} Result from `httpProxy.buffer(req)`
+// Performs a WebSocket proxy operation to the location specified by
+// `this.target`.
+//
+HttpProxy.prototype.proxyWebSocketRequest = function (req, socket, head, buffer) {
+  var self      = this,
+      outgoing  = new(this.target.base),
+      listeners = {},
+      errState  = false,
+      CRLF      = '\r\n';
+
+  //
+  // WebSocket requests must have the `GET` method and
+  // the `upgrade:websocket` header
+  //
+  if (req.method !== 'GET' || req.headers.upgrade.toLowerCase() !== 'websocket') {
+    //
+    // This request is not WebSocket request
+    //
+    return socket.destroy();
+  }
+
+  //
+  // Helper function for setting appropriate socket values:
+  // 1. Turn of all bufferings
+  // 2. For server set KeepAlive
+  // 3. For client set encoding
+  //
+  function _socket(socket, keepAlive) {
+    socket.setTimeout(0);
+    socket.setNoDelay(true);
+
+    if (keepAlive) {
+      if (socket.setKeepAlive) {
+        socket.setKeepAlive(true, 0);
+      }
+      else if (socket.pair.cleartext.socket.setKeepAlive) {
+        socket.pair.cleartext.socket.setKeepAlive(true, 0);
+      }
+    }
+    else {
+      socket.setEncoding('utf8');
+    }
+  }
+
+  //
+  // Setup the incoming client socket.
+  //
+  _socket(socket);
+
+  //
+  // On `upgrade` from the Agent socket, listen to
+  // the appropriate events.
+  //
+  function onUpgrade (reverseProxy, proxySocket) {
+    if (!reverseProxy) {
+      proxySocket.end();
+      socket.end();
+      return;
+    }
+
+    //
+    // Any incoming data on this WebSocket to the proxy target
+    // will be written to the `reverseProxy` socket.
+    //
+    proxySocket.on('data', listeners.onIncoming = function (data) {
+      if (reverseProxy.incoming.socket.writable) {
+        try {
+          self.emit('websocket:outgoing', req, socket, head, data);
+          var flushed = reverseProxy.incoming.socket.write(data);
+          if (!flushed) {
+            proxySocket.pause();
+            reverseProxy.incoming.socket.once('drain', function () {
+              try { proxySocket.resume() }
+              catch (er) { console.error("proxySocket.resume error: %s", er.message) }
+            });
+
+            //
+            // Force the `drain` event in 100ms if it hasn't
+            // happened on its own.
+            //
+            setTimeout(function () {
+              reverseProxy.incoming.socket.emit('drain');
+            }, 100);
+          }
+        }
+        catch (ex) {
+          detach();
+          reverseProxy.incoming.socket.end();
+          proxySocket.end();
+        }
+      }
+    });
+
+    //
+    // Any outgoing data on this Websocket from the proxy target
+    // will be written to the `proxySocket` socket.
+    //
+    reverseProxy.incoming.socket.on('data', listeners.onOutgoing = function (data) {
+      try {
+        self.emit('websocket:incoming', reverseProxy, reverseProxy.incoming, head, data);
+        var flushed = proxySocket.write(data);
+        if (!flushed) {
+          reverseProxy.incoming.socket.pause();
+          proxySocket.once('drain', function () {
+            try { reverseProxy.incoming.socket.resume() }
+            catch (er) { console.error("reverseProxy.incoming.socket.resume error: %s", er.message) }
+          });
+
+          //
+          // Force the `drain` event in 100ms if it hasn't
+          // happened on its own.
+          //
+          setTimeout(function () {
+            proxySocket.emit('drain');
+          }, 100);
+        }
+      }
+      catch (ex) {
+        detach();
+        proxySocket.end();
+        socket.end();
+      }
+    });
+
+    //
+    // Helper function to detach all event listeners
+    // from `reverseProxy` and `proxySocket`.
+    //
+    function detach() {
+      proxySocket.removeListener('end', listeners.onIncomingClose);
+      proxySocket.removeListener('data', listeners.onIncoming);
+      reverseProxy.incoming.socket.removeListener('end', listeners.onOutgoingClose);
+      reverseProxy.incoming.socket.removeListener('data', listeners.onOutgoing);
+    }
+
+    //
+    // If the incoming `proxySocket` socket closes, then
+    // detach all event listeners.
+    //
+    proxySocket.on('end', listeners.onIncomingClose = function() {
+      reverseProxy.incoming.socket.end();
+      detach();
+
+      // Emit the `end` event now that we have completed proxying
+      self.emit('websocket:end', req, socket, head);
+    });
+
+    //
+    // If the `reverseProxy` socket closes, then detach all
+    // event listeners.
+    //
+    reverseProxy.incoming.socket.on('end', listeners.onOutgoingClose = function() {
+      proxySocket.end();
+      detach();
+    });
+  };
+
+  function getPort (port) {
+    port = port || 80;
+    return port - 80 === 0 ? '' : ':' + port
+  }
+
+  //
+  // Get the protocol, and host for this request and create an instance
+  // of `http.Agent` or `https.Agent` from the pool managed by `node-http-proxy`.
+  //
+  var agent        = this.target.agent,
+      protocolName = this.target.https ? 'https' : 'http',
+      portUri      = getPort(this.source.port),
+      remoteHost   = this.target.host + portUri;
+
+  //
+  // Change headers (if requested).
+  //
+  if (this.changeOrigin) {
+    req.headers.host   = remoteHost;
+    req.headers.origin = protocolName + '://' + remoteHost;
+  }
+
+  //
+  // Make the outgoing WebSocket request
+  //
+  outgoing.host    = this.target.host;
+  outgoing.port    = this.target.port;
+  outgoing.method  = 'GET';
+  outgoing.path    = req.url;
+  outgoing.headers = req.headers;
+
+  var reverseProxy = agent.appendMessage(outgoing);
+
+  //
+  // On any errors from the `reverseProxy` emit the
+  // `webSocketProxyError` and close the appropriate
+  // connections.
+  //
+  function proxyError (err) {
+    reverseProxy.end();
+    if (self.emit('webSocketProxyError', req, socket, head)) {
+      return;
+    }
+
+    socket.end();
+  }
+
+  //
+  // Here we set the incoming `req`, `socket` and `head` data to the outgoing
+  // request so that we can reuse this data later on in the closure scope
+  // available to the `upgrade` event. This bookkeeping is not tracked anywhere
+  // in nodejs core and is **very** specific to proxying WebSockets.
+  //
+  reverseProxy.agent = agent;
+  reverseProxy.incoming = {
+    request: req,
+    socket: socket,
+    head: head
+  };
+
+  //
+  // If the agent for this particular `host` and `port` combination
+  // is not already listening for the `upgrade` event, then do so once.
+  // This will force us not to disconnect.
+  //
+  // In addition, it's important to note the closure scope here. Since
+  // there is no mapping of the socket to the request bound to it.
+  //
+  if (!agent._events || agent._events['upgrade'].length === 0) {
+    agent.on('upgrade', function (_, remoteSocket, head) {
+      //
+      // Prepare the socket for the reverseProxy request and begin to
+      // stream data between the two sockets. Here it is important to
+      // note that `remoteSocket._httpMessage === reverseProxy`.
+      //
+      _socket(remoteSocket, true);
+      onUpgrade(remoteSocket._httpMessage, remoteSocket);
+    });
+  }
+
+  //
+  // If the reverseProxy connection has an underlying socket,
+  // then execute the WebSocket handshake.
+  //
+  if (typeof reverseProxy.socket !== 'undefined') {
+    reverseProxy.socket.on('data', function handshake (data) {
+      //
+      // Ok, kind of harmfull part of code. Socket.IO sends a hash
+      // at the end of handshake if protocol === 76, but we need
+      // to replace 'host' and 'origin' in response so we split
+      // data to printable data and to non-printable. (Non-printable
+      // will come after double-CRLF).
+      //
+      var sdata = data.toString();
+
+      // Get the Printable data
+      sdata = sdata.substr(0, sdata.search(CRLF + CRLF));
+
+      // Get the Non-Printable data
+      data = data.slice(Buffer.byteLength(sdata), data.length);
+
+      if (self.source.https && !self.target.https) {
+        //
+        // If the proxy server is running HTTPS but the client is running
+        // HTTP then replace `ws` with `wss` in the data sent back to the client.
+        //
+        sdata = sdata.replace('ws:', 'wss:');
+      }
+
+      try {
+        //
+        // Write the printable and non-printable data to the socket
+        // from the original incoming request.
+        //
+        self.emit('websocket:handshake', req, socket, head, sdata, data);
+        socket.write(sdata);
+        var flushed = socket.write(data);
+        if (!flushed) {
+          reverseProxy.socket.pause();
+          socket.once('drain', function () {
+            try { reverseProxy.socket.resume() }
+            catch (er) { console.error("reverseProxy.socket.resume error: %s", er.message) }
+          });
+
+          //
+          // Force the `drain` event in 100ms if it hasn't
+          // happened on its own.
+          //
+          setTimeout(function () {
+            socket.emit('drain');
+          }, 100);
+        }
+      }
+      catch (ex) {
+        //
+        // Remove data listener on socket error because the
+        // 'handshake' has failed.
+        //
+        reverseProxy.socket.removeListener('data', handshake);
+        return proxyError(ex);
+      }
+
+      // Catch socket errors
+      socket.on('error', proxyError);
+
+      //
+      // Remove data listener now that the 'handshake' is complete
+      //
+      reverseProxy.socket.removeListener('data', handshake);
+    });
+  }
+
+  reverseProxy.on('error', proxyError);
+
+  try {
+    //
+    // Attempt to write the upgrade-head to the reverseProxy
+    // request. This is small, and there's only ever one of
+    // it; no need for pause/resume.
+    //
+    reverseProxy.write(head);
+  }
+  catch (ex) {
+    return proxyError(ex);
+  }
+
+  //
+  // If we have been passed buffered data, resume it.
+  //
+  if (buffer) {
+    return !errState
+      ? buffer.resume()
+      : buffer.destroy();
+  }
+};
+```
+
+### 修正したコード: node-http-proxy.js
+
+```javascript
+/*
+  node-http-proxy.js: http proxy for node.js
+
+  Copyright (c) 2010 Charlie Robbins, Mikeal Rogers, Marak Squires, Fedor Indutny
+
+  （ライセンスヘッダ（MIT License）は省略）
+*/
+
+var util = require('util'),
+    http = require('http'),
+    https = require('https'),
+    events = require('events'),
+    maxSockets = 100;
+
+//
+// Expose version information through `pkginfo`.
+//
+require('pkginfo')(module, 'version');
+
+//
+// ### Export the relevant objects exposed by `node-http-proxy`
+//
+var HttpProxy    = exports.HttpProxy    = require('./node-http-proxy/http-proxy').HttpProxy,
+    ProxyTable   = exports.ProxyTable   = require('./node-http-proxy/proxy-table').ProxyTable,
+    RoutingProxy = exports.RoutingProxy = require('./node-http-proxy/routing-proxy').RoutingProxy;
+
+//
+// ### function createServer ([port, host, options, handler])
+// #### @port {number} **Optional** Port to use on the proxy target host.
+// #### @host {string} **Optional** Host of the proxy target.
+// #### @options {Object} **Optional** Options for the HttpProxy instance used
+// #### @handler {function} **Optional** Request handler for the server
+// Returns a server that manages an instance of HttpProxy. Flexible arguments allow for:
+//
+// * `httpProxy.createServer(9000, 'localhost')`
+// * `httpProxy.createServer(9000, 'localhost', options)
+// * `httpPRoxy.createServer(function (req, res, proxy) { ... })`
+//
+exports.createServer = function () {
+  var args = Array.prototype.slice.call(arguments),
+      options = {},
+      host, port,
+      server, proxy,
+      callback,
+      handler,
+      silent;
+
+  //
+  // Liberally parse arguments of the form:
+  //
+  //    httpProxy.createServer('localhost', 9000, callback);
+  //    httpProxy.createServer({ host: 'localhost', port: 9000 }, callback);
+  //    **NEED MORE HERE!!!**
+  //
+  args.forEach(function (arg) {
+    switch (typeof arg) {
+      case 'string':   host = arg; break;
+      case 'number':   port = arg; break;
+      case 'object':   options = arg || {}; break;
+      case 'function': callback = arg; break;
+    };
+  });
+
+  if (!host && !port && !options) {
+    //
+    // If `host`, `port` and `options` are all not passed, then
+    // this server is improperly configured.
+    //
+    throw new Error('Cannot proxy without port, host, or router.')
+  }
+
+  //
+  // Hoist up any explicit `host` or `port` arguments
+  // that have been passed in to the options we will
+  // pass to the `httpProxy.HttpProxy` constructor.
+  //
+  options.target      = options.target      || {};
+  options.target.port = options.target.port || port;
+  options.target.host = options.target.host || host;
+
+  //
+  // Create the `http[s].Server` instance which will use
+  // an instance of `httpProxy.HttpProxy`.
+  //
+  proxy   = new HttpProxy(options);
+  handler = callback
+    ? function (req, res) { callback(req, res, proxy) }
+    : function (req, res) { proxy.proxyRequest(req, res) };
+
+  server  = options.https
+    ? https.createServer(options.https, handler)
+    : http.createServer(handler);
+
+  //server.on('close', function () {
+  //  proxy.close();
+  //});
+
+  proxy.on('routes', function (routes) {
+    server.emit('routes', routes);
+  });
+
+  if (!callback) {
+    //
+    // If an explicit callback has not been supplied then
+    // automagically proxy the request using the `HttpProxy`
+    // instance we have created.
+    //
+    server.on('upgrade', function (req, socket, head) {
+      proxy.proxyWebSocketRequest(req, socket, head);
+    });
+  }
+
+  //
+  // Set the proxy on the server so it is available
+  // to the consumer of the server
+  //
+  server.proxy = proxy;
+  return server;
+};
+
+//
+// ### function buffer (obj)
+// #### @obj {Object} Object to pause events from
+// Buffer `data` and `end` events from the given `obj`.
+// Consumers of HttpProxy performing async tasks
+// __must__ utilize this utility, to re-emit data once
+// the async operation has completed, otherwise these
+// __events will be lost.__
+//
+//      var buffer = httpProxy.buffer(req);
+//      fs.readFile(path, function(){
+//         httpProxy.proxyRequest(req, res, host, port, buffer);
+//      });
+//
+// __Attribution:__ This approach is based heavily on
+// [Connect](https://github.com/senchalabs/connect/blob/master/lib/utils.js#L157).
+// However, this is not a big leap from the implementation in node-http-proxy < 0.4.0.
+// This simply chooses to manage the scope of  the events on a new Object literal as opposed to
+// [on the HttpProxy instance](https://github.com/nodejitsu/node-http-proxy/blob/v0.3.1/lib/node-http-proxy.js#L154).
+//
+exports.buffer = function (obj) {
+  var events = [],
+      onData,
+      onEnd;
+
+  obj.on('data', onData = function (data, encoding) {
+    events.push(['data', data, encoding]);
+  });
+
+  obj.on('end', onEnd = function (data, encoding) {
+    events.push(['end', data, encoding]);
+  });
+
+  return {
+    end: function () {
+      obj.removeListener('data', onData);
+      obj.removeListener('end', onEnd);
+    },
+    destroy: function () {
+      this.end();
+     	this.resume = function () {
+     	  console.error("Cannot resume buffer after destroying it.");
+     	};
+
+     	onData = onEnd = events = obj = null;
+    },
+    resume: function () {
+      this.end();
+      for (var i = 0, len = events.length; i < len; ++i) {
+        obj.emit.apply(obj, events[i]);
+      }
+    }
+  };
+};
+
+//
+// ### function getMaxSockets ()
+// Returns the maximum number of sockets
+// allowed on __every__ outgoing request
+// made by __all__ instances of `HttpProxy`
+//
+exports.getMaxSockets = function () {
+  return maxSockets;
+};
+
+//
+// ### function setMaxSockets ()
+// Sets the maximum number of sockets
+// allowed on __every__ outgoing request
+// made by __all__ instances of `HttpProxy`
+//
+exports.setMaxSockets = function (value) {
+  maxSockets = value;
+};
+
+//
+// 【修正】ログに出す文字列から改行を除く補助関数（エラーの文言に利用者の入力が
+// 含まれることがあるため、ログの行を偽造されないようにする）。
+//
+function logSafe (value) {
+  return String(value).replace(/[\r\n]+/g, ' ');
+}
+
+//
+// 【修正】stack の中で応答を返して処理を終えるための補助関数。
+// 例外を投げずに、決まったステータスと固定の文言だけを返す。
+// エラーの詳細はクライアントへ返さない（情報漏えいを作らないため）。
+//
+function stackRespond (req, res, status) {
+  //
+  // 【修正】応答をすでに終えているなら何もしない（二重に応答して例外になるのを防ぐ）。
+  //
+  if (res.finished || res.writableEnded) {
+    return;
+  }
+
+  try {
+    //
+    // 【修正】ヘッダを送信済みならステータスを変えられない。途中までの応答が
+    // 正常に終わったように見えないよう、接続を切って終える。
+    //
+    if (res._header || res.headersSent) {
+      if (res.connection && typeof res.connection.destroy === 'function') {
+        res.connection.destroy();
+      }
+      else {
+        res.end();
+      }
+      return;
+    }
+
+    res.writeHead(status, { 'Content-Type': 'text/plain' });
+
+    //
+    // 【修正】HEAD には本文を付けない。本文は固定の文言（"Not Found" など）だけ。
+    //
+    if (req.method !== 'HEAD') {
+      res.write(http.STATUS_CODES[status] || 'Error');
+    }
+
+    res.end();
+  }
+  catch (ex) {
+    //
+    // 【修正】応答の書き込みに失敗しても、例外を外へ出さない（プロセスを落とさない）。
+    //
+    console.error("stack response error: %s", logSafe(ex && ex.message));
+  }
+}
+
+//
+// 【修正】ミドルウェアが next(err) を呼んだときのエラー処理（元のコードの
+// 「TODO: return error(req, res, err);」に当たるもの）。
+//
+function stackError (req, res, err, proxy) {
+  //
+  // 【修正】err.status（connect のミドルウェアの慣習）が 4xx/5xx ならそれを使い、
+  // それ以外は 500 にする。
+  //
+  var status = err && (err.status || err.statusCode);
+  if (typeof status !== 'number' || status < 400 || status > 599) {
+    status = 500;
+  }
+
+  //
+  // 【修正】アプリが proxy に 'middlewareError' のリスナを登録していれば、
+  // その処理に任せる（http-proxy.js の 'proxyError' と同じ方式。リスナが応答を終える）。
+  // リスナが例外を投げても外へ出さず、既定のエラー応答に切り替える。
+  //
+  if (proxy && typeof proxy.emit === 'function') {
+    try {
+      if (proxy.emit('middlewareError', err, req, res)) {
+        return;
+      }
+    }
+    catch (ex) {
+      console.error("middlewareError listener error: %s", logSafe(ex && ex.message));
+    }
+  }
+
+  //
+  // 【修正】原因を調べられるよう、開発時はサーバ側のログにだけ出す。
+  //
+  if (process.env.NODE_ENV !== 'production') {
+    console.error("middleware error: %s", logSafe(err && err.message || err));
+  }
+
+  stackRespond(req, res, status);
+}
+
+//
+// ### function stack (middlewares, proxy)
+// adapted from https://github.com/creationix/stack
+//
+exports.stack = function stack (middlewares, proxy) {
+  var handle;
+  middlewares.reverse().forEach(function (layer) {
+    var child = handle;
+    handle = function (req, res) {
+      //
+      // 【修正】このミドルウェアが next を呼んだか（次へ処理を渡したか）を記録する。
+      //
+      var called = false;
+
+      var next = function (err) {
+        called = true;
+
+        if (err) {
+          //
+          // 【修正】throw err; をやめる。next(err) はイベントのコールバックの中など
+          // 非同期に呼ばれることが多く、throw すると未捕捉例外でプロセスが落ちる。
+          // 代わりにエラー応答を返して、このリクエストの処理を終える。
+          //
+          return stackError(req, res, err, proxy);
+        }
+
+        //
+        // 【修正】最後のミドルウェアには次のハンドラがない（child が undefined）。
+        // child(req, res) の TypeError でプロセスが落ちないよう、404 を返して終える。
+        // ただし、そのミドルウェアがすでに応答を書き始めていれば、何もしない
+        // （エラーではないので、書き途中の応答を切らない）。
+        //
+        if (typeof child !== 'function') {
+          if (res._header || res.headersSent) {
+            return;
+          }
+          return stackRespond(req, res, 404);
+        }
+
+        child(req, res);
+      }
+
+      next.__proto__ = proxy;
+
+      //
+      // 【修正】ミドルウェアが同期的に投げた例外（不正な入力での URIError など）も
+      // 捕まえ、next(err) と同じエラー応答に変える。
+      //
+      try {
+        layer(req, res, next);
+      }
+      catch (ex) {
+        if (called) {
+          //
+          // 【修正】next を呼んで後続へ処理を渡した後の例外は、後続が応答を
+          // 書いている途中かもしれないので、応答は返さずログにだけ出す。
+          //
+          console.error("middleware error after next(): %s", logSafe(ex && ex.message));
+          return;
+        }
+
+        next(ex);
+      }
+    };
+  });
+
+  return handle;
+};
+
+//
+// ### function _getAgent (host, port, secure)
+// #### @options {Object} Options to use when creating the agent.
+//
+//    {
+//      host: 'localhost',
+//      port: 9000,
+//      https: true,
+//      maxSockets: 100
+//    }
+//
+// Createsan agent from the `http` or `https` module
+// and sets the `maxSockets` property appropriately.
+//
+exports._getAgent = function _getAgent (options) {
+  if (!options || !options.host) {
+    throw new Error('`options.host` is required to create an Agent.');
+  }
+
+  if (!options.port) {
+    options.port = options.https ? 443 : 80;
+  }
+
+  var Agent = options.https ? https.Agent : http.Agent,
+      agent;
+
+  agent = new Agent({
+    host: options.host,
+    port: options.port
+  });
+
+  agent.maxSockets = options.maxSockets || maxSockets;
+
+  return agent;
+}
+
+//
+// ### function _getProtocol (options)
+// #### @options {Object} Options for the proxy target.
+// Returns the appropriate node.js core protocol module (i.e. `http` or `https`)
+// based on the `options` supplied.
+//
+exports._getProtocol = function _getProtocol (options) {
+  return options.https ? https : http;
+};
+
+//
+// ### function _getBase (options)
+// #### @options {Object} Options for the proxy target.
+// Returns the relevate base object to create on outgoing proxy request.
+// If `options.https` are supplied, this function respond with an object
+// containing the relevant `ca`, `key`, and `cert` properties.
+//
+exports._getBase = function _getBase (options) {
+  var result = function () {};
+
+  if (options.https && typeof options.https === 'object') {
+    ['ca', 'cert', 'key'].forEach(function (key) {
+      if (options.https[key]) {
+        result.prototype[key] = options.https[key];
+      }
+    });
+  }
+
+  return result;
+};
+```
+
+---
