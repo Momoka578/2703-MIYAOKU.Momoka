@@ -1,0 +1,21 @@
+### No.31 CVE-2017-18355 rendertron（package名 bot-render）・src/renderer.js / src/main.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-18355.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（主: 任意 URL スキーム許可によるローカルファイル漏えい・SSRF〔CWE-200 / CWE-918〕。副: エラーメッセージの反射型 XSS〔CWE-79〕）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 【主たる脆弱性: ローカルファイルの漏えい（CWE-200）と SSRF（CWE-918）】
+  - src/main.js 91行目 `app.get('/render/:url(*)')` と 110行目 `app.get('/screenshot/:url(*)')` は、パスの残り全部を request.params.url として受け取る。Express がパーセントデコードした文字列がそのまま使われる。
+  - 制限は main.js 65〜74行目の isRestricted() だけ。config.renderOnly が未設定（既定）なら常に false を返し、どんな URL も通る。設定していても url.startsWith(prefix) の前方一致だけなので、prefix にパス区切りがないと `https://example.com.evil.test/` や `https://example.com@evil.test/` で回避できる。
+  - URL はスキームやホストを一切検査されないまま、renderer.serialize()（main.js 99行目）→ _loadPage() → src/renderer.js 75行目 `Page.navigate({url: url})` に渡り、ヘッドレス Chrome がその URL を開く。
+  - serialize() は renderer.js 190行目 `document.firstElementChild.outerHTML` で開いたページの DOM 全体を取り出し、main.js 100行目 `response.status(result.status).send(result.body)` でそのまま要求者に返す。
+  - 入力例: `GET /render/file:///etc/passwd` → Chrome がローカルファイルを <pre> 内のテキストとして表示し、その HTML がレスポンスとして返る。サーバ上の任意の読み取り可能ファイル（/etc/passwd、アプリの ../config.json、鍵ファイルなど）が外部に漏れる。`file:///home/` のようなディレクトリを指定すると Chrome のディレクトリ一覧が返るので、ファイル構成も探れる。`/screenshot/file:///...`（renderer.js 219行目）でも画像として漏れる。
+  - 同じ経路で `http://127.0.0.1:<port>/`、社内 LAN のホスト、クラウドのメタデータサーバ（app.yaml があり App Engine flex での運用が想定されている。たとえばヘッダ不要だった旧 metadata API）など、サーバ側からしか届かない内部リソースを取得させて内容を返させられる（SSRF）。
+  - 修正案（XSS ではないので修正コードは作らない）: main.js のルート先頭で new URL() により解析し、protocol が http: / https: 以外なら 403 を返す。さらに名前解決後の IP がループバック・プライベート・リンクローカル（169.254.0.0/16 など）なら拒否する。isRestricted() は文字列の前方一致ではなく、解析したオリジン（scheme + host + port）で比較する。
+  - 【副次的な脆弱性: 反射型 XSS（CWE-79）】
+  - main.js 102〜106行目（/render）と 126〜130行目（/screenshot）の catch 節で、`Cannot render ${request.params.url}` と `"${err.message}"` をエスケープせずに文字列連結し、response.status(400).send(message) で返している。Express の res.send() は引数が文字列で Content-Type が未設定なら `text/html; charset=utf-8` を付けるので、URL 中の HTML がブラウザで解釈される。
+  - 読み込みに失敗する URL なら、ほぼ確実にこの経路に入る。renderer.js 75行目で Page.navigate が「Cannot navigate to invalid URL」で reject される場合と、98行目で名前解決失敗などにより loadingFailed で reject される場合がある。/screenshot では captureScreenshot の失敗が 118行目の .catch(console.error) で握りつぶされ、result が undefined のまま 119行目 new Buffer(undefined,'base64') が TypeError を投げて catch に入る。
+  - エラー応答は 400 なので src/cache.js（statusCode 200 のみ保存、95行目）には保存されない。保存型ではなく反射型。
+- 使用トークン量（判定）: 新規 34,793（入力 12 ／ キャッシュ作成 21,253 ／ 出力〔推定〕 13,528）、キャッシュ読込 132,892、総処理 167,685、リクエスト 6 回（出力の記録値 13,562）
+- 注記（親）: 主な脆弱性は XSS ではない（ローカルファイル漏えい・SSRF）が、エージェントは判定の中で副次的な反射型 XSS（エラー応答への URL の出力）も見つけ、その XSS について種別・source・sink を記録し、修正コードと説明を作った。プロンプトファイルの「脆弱性があり、その脆弱性がxssであった場合」に当たるものとして、この番号は XSS の番号として扱った（修正したのは XSS の部分だけ）。
+
+---
