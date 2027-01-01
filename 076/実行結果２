@@ -1,0 +1,16 @@
+### No.76 SARD 501360 dspace-jspui/src/main/webapp/tools/eperson-list.jsp（関連: EPersonListServlet.java〔上流〕, dspace-admin/eperson-edit.jsp, EPersonAdminServlet.java）
+- 対象: https://samate.nist.gov/SARD/test-cases/501360/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（クロスサイトスクリプティング XSS・CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - /tools/eperson-list（web.xml 226-227行, 565-566行 → org.dspace.app.webui.servlet.admin.EPersonListServlet）は、リクエストパラメータ search を request.getParameter("search") で受け取り（上流 DSpace 6.2 EPersonListServlet.java 90行）、何も加工せずに request.setAttribute("search", search) で JSP に渡す（同 107行）。
+  - eperson-list.jsp 44行で search を取り出し、187行 `<input ... name="search" value="<%= search %>"/>` で HTML 属性値へエスケープなしで出力している。
+  - さらに 117行で search をそのまま連結して jumpLink を作り、200-205行と 329-334行の `<a href="<%= jumpLink %>...">` にもエスケープなしで出力している。
+  - 214行の検索結果見出しだけは Utils.addEntities(search)（Coverity Escape.html。< > & " ' を実体参照化）で正しくエスケープされており、同じ値なのに 187行・href だけ漏れている。
+  - search に二重引用符を含む値を入れると value 属性／href 属性を閉じて、イベントハンドラ属性や <script> 要素を差し込める。検索結果が 0 件でも（last=-1 でループに入らないだけで）187行と 200-205行・329-334行は必ず出力されるので、攻撃は成立する。
+  - /tools/* は registered-only フィルタ（web.xml 83-86行）でログイン済みユーザーが対象。ログイン中の利用者（管理者・コレクション管理者など、eperson を選ぶ画面を使う人）に細工した URL を踏ませると、DSpace のオリジンでスクリプトが実行され、セッション操作や管理操作の代行（ユーザー作成・権限変更など）につながる。
+  - その他の確認: eperson-edit.jsp の email/lastname/firstname/netid/phone は Utils.addEntities でエスケープ済み（86, 105, 113, 121, 129, 138行）、216行のグループ名リンクも全体を addEntities しており（表示はリンクにならないが）XSS にはならない。eperson-list.jsp 305行の onclick は escapeJavaScript→escapeXml の順で適切、307-315行も addEntities 済み。EPersonAdminServlet.java は値を保存するだけで直接出力しない。
+- 使用トークン量（判定）: 新規 34,843（入力 18 ／ キャッシュ作成 28,629 ／ 出力〔推定〕 6,196）、キャッシュ読込 290,893、総処理 325,736、リクエスト 9 回（出力の記録値 5,771）
+
+---
