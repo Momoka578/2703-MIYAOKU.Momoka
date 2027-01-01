@@ -1,0 +1,282 @@
+## No.48 CVE-2017-16100 dns-sync (node-dns-sync) lib/dns-sync.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16100.json
+- 判定（第2回）: 脆弱性あり（OS コマンドインジェクション・CWE-78 / 引数インジェクション CWE-88）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある OS コマンドインジェクション（CWE-78）と引数インジェクション（CWE-88）。
+- 修正したファイル: dns-sync.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 35,326（入力 12 ／ キャッシュ作成 17,120 ／ 出力〔推定〕 18,194）、キャッシュ読込 144,282、総処理 179,608、リクエスト 6 回（出力の記録値 18,768）
+  - うちコード（取得・読解を含む）: 新規 16,516（入力 8 ／ キャッシュ作成 7,196 ／ 出力〔推定〕 9,312）、キャッシュ読込 83,420、総処理 99,936、リクエスト 4 回（出力の記録値 9,454）
+  - うち説明: 新規 18,809（入力 4 ／ キャッシュ作成 9,924 ／ 出力〔推定〕 8,881）、キャッシュ読込 60,862、総処理 79,671、リクエスト 2 回（出力の記録値 9,314）
+
+### 修正コードの説明
+
+#### No.48 CVE-2017-16100 dns-sync (node-dns-sync) lib/dns-sync.js の修正の説明
+
+- 対象: skoranga/node-dns-sync の prePatch コミット b748fe7 の `lib/dns-sync.js`
+- 修正ファイル: `fix01_dns-sync.js`（`lib/dns-sync.js` を置き換えるもの）。他のファイル（`scripts/dns-lookup-script.js`・`index.js`・`package.json`）は変更しない。
+- 修正の対象: OS コマンドインジェクション（CWE-78）と引数インジェクション（CWE-88）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性と場所
+元のコードは、公開 API `resolve(hostname)` が受け取った `hostname` を検証せず、
+
+```js
+cmd = util.format('"%s" "%s" %s', nodeBinary, scriptPath, hostname);
+response = shell.exec(cmd, {silent: true});
+```
+
+のように、引用符なしでシェルのコマンド文字列に埋め込み、shelljs の `exec`（シェル経由の実行）に渡していた。このため、`;`・`&&`・`|`・`` ` ``・`$(...)`・改行などを含む値で任意の OS コマンドが実行でき（CWE-78）、空白を含む値で `dns-lookup-script.js` に余分な引数を足すこともできた（CWE-88）。
+
+修正は `lib/dns-sync.js` の中だけで、次の 2 段構えで防ぐ。
+
+1. **入力の検証（許可リスト）**: `resolve()` の入口で `hostname` がホスト名または IP アドレスとして妥当な形式かを調べ、妥当でなければ子プロセスを起動せずに `null` を返す。通す文字は英数字・`.`・`-`・`_`（IP アドレスの場合は 16 進数字・`:`・`.`）だけで、シェルのメタ文字・空白・改行・引用符は 1 つも通らない。
+2. **シェルを経由しない実行**: 子プロセスの起動を `child_process.spawnSync(nodeBinary, [scriptPath, hostname])` に変え、コマンド文字列を作らずに引数を配列で渡す。`hostname` は常に 1 個の引数として、そのままスクリプトの `process.argv[2]` に届く。
+
+##### この方法を選んだ理由
+- 根本原因は「外部の値をシェルのコマンド文字列に連結していること」なので、シェルを経由しない `spawnSync` に変えるのが最も確実な対策である。引数配列で渡せば、どんな文字列でもシェルに解釈されることがなく、空白で引数が分かれることもない（CWE-78 と CWE-88 の両方が原理的に起きなくなる）。
+- ただし、このコミットの `.travis.yml` が対象としている Node 0.10 には `spawnSync` がない（0.12 で追加）。古い Node でも安全にするため、`spawnSync` がない場合だけは従来どおり shelljs を使い、その場合の安全性は 1 の許可リストによる検証で確保する。許可リストは「危険な文字を除く」拒否リストではなく「ホスト名に使う文字だけを通す」方式なので、シェルの種類（`/bin/sh`・Windows の `cmd.exe`）ごとのメタ文字の違いや、見落としに左右されにくい。
+- 検証はホスト名の形式（ラベル 1〜63 文字、全体 253 文字まで、ラベルの先頭・末尾に `-` を置かない）にも合わせたので、DNS で解決できない値は子プロセスを起動する前に弾ける。修正は `lib/dns-sync.js` の中で完結し、公開 API（`resolve(hostname)` が IP 文字列か `null` を返す）も変えない。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前が元の `lib/dns-sync.js`、修正後が `fix01_dns-sync.js` のもの。
+
+##### (1) child_process の読み込み（修正後 7〜8 行目）
+修正前（3〜7 行目）:
+```js
+var net = require('net'),
+    util = require('util'),
+    path = require('path'),
+    shell = require('shelljs'),
+    debug = require('debug')('dns-sync');
+```
+修正後（3〜9 行目）:
+```js
+var net = require('net'),
+    util = require('util'),
+    path = require('path'),
+    shell = require('shelljs'),
+    // 【修正】シェルを経由せずに子プロセスを起動するため child_process を使う
+    childProcess = require('child_process'),
+    debug = require('debug')('dns-sync');
+```
+- 8 行目: Node 標準の `child_process` を読み込む。シェルを経由せずに子プロセスを起動する `spawnSync` を使うため。`shell`（shelljs）は古い Node 向けの代替経路で使うので残す。
+
+##### (2) 検証用の正規表現（修正後 11〜14 行目、追加）
+```js
+var LABEL_PATTERN = /^[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,61}[A-Za-z0-9_])?$/;
+var IP_LITERAL_PATTERN = /^[0-9A-Fa-f:.]+$/;
+```
+- 12 行目 `LABEL_PATTERN`: ホスト名を `.` で区切った 1 つのラベルの形式。先頭と末尾は英数字か `_`、途中は英数字・`_`・`-` で、長さは 1〜63 文字。`^` と `$` で文字列全体に一致させているので、許可した文字以外が 1 文字でも入っていれば一致しない。`_` は、実際の DNS 名で使われることがあり（`_dmarc` など）、シェルでも特別な意味を持たないので許した。
+- 14 行目 `IP_LITERAL_PATTERN`: IP アドレスそのもの（`192.0.2.1`、`::1` など）を渡したときに使う文字の制限。16 進数字・`:`・`.` だけを通す。Node のバージョンによっては `net.isIP` が IPv6 のゾーン ID（`fe80::1%eth0` の `%eth0`）を受け付けるが、`%` は Windows の `cmd.exe` では環境変数の展開に使われるため、念のため通さない。
+
+##### (3) isValidHostname 関数（修正後 16〜39 行目、追加）
+```js
+function isValidHostname(hostname) {
+    var name;
+    if (typeof hostname !== 'string' || hostname.length === 0 || hostname.length > 254) {
+        return false;
+    }
+    if (net.isIP(hostname) && IP_LITERAL_PATTERN.test(hostname)) {
+        return true;
+    }
+    name = hostname.charAt(hostname.length - 1) === '.' ? hostname.slice(0, -1) : hostname;
+    if (name.length === 0 || name.length > 253) {
+        return false;
+    }
+    return name.split('.').every(function (label) {
+        return LABEL_PATTERN.test(label);
+    });
+}
+```
+- 23〜25 行目: 文字列でない値（`undefined`・数値・配列・`toString` を持つオブジェクトなど）、空文字列、254 文字を超える値を拒否する。元のコードは `util.format` の `%s` で何でも文字列に変換していたので、オブジェクトの `toString` 経由で攻撃文字列を入れることもできたが、文字列以外はここで止まる。
+- 27〜29 行目: `net.isIP` が IPv4/IPv6 と判定し、かつ `IP_LITERAL_PATTERN` の文字だけでできている値は受け付ける（IPv6 は `:` を含むので、ラベルの検査では通らないため別に扱う）。
+- 31 行目: 完全修飾ドメイン名の表記（`www.example.com.`）に使う末尾の `.` を 1 つだけ取り除く。
+- 32〜34 行目: 末尾の `.` を除いた結果が空（`"."` だけ）か、253 文字（DNS 名の上限）を超える場合は拒否する。
+- 36〜38 行目: `.` で区切った各ラベルが `LABEL_PATTERN` に一致するかを調べ、すべて一致したときだけ `true` を返す。`..` による空のラベルや `-` で始まるラベル（`-e` のように引数のオプションに見える値）もここで拒否される。
+- この関数を通る文字は英数字・`.`・`-`・`_`・`:` だけになる。これらは `/bin/sh` でも `cmd.exe` でもコマンドの区切り・置換・リダイレクト・引数の区切りに使われないので、通った値をシェルに渡してもコマンドや引数は注入できない。
+
+##### (4) runLookupScript 関数（修正後 41〜58 行目、追加）
+```js
+function runLookupScript(nodeBinary, scriptPath, hostname) {
+    var result;
+    if (typeof childProcess.spawnSync === 'function') {
+        result = childProcess.spawnSync(nodeBinary, [scriptPath, hostname], {encoding: 'utf8'});
+        if (result.error) {
+            return null;
+        }
+        return {code: result.status, output: result.stdout};
+    }
+    return shell.exec(util.format('"%s" "%s" "%s"', nodeBinary, scriptPath, hostname), {silent: true});
+}
+```
+- 48 行目: 実行中の Node に `spawnSync` があるか（Node 0.12 以降か）を調べる。
+- 49 行目: `spawnSync` で Node 本体を直接起動し、スクリプトのパスと `hostname` を引数の配列で渡す。`shell` オプションを指定していないので、シェルは起動されない。`hostname` は加工されずに 1 個の引数としてスクリプトの `process.argv[2]` に届くので、仮に `;` や空白が含まれていてもコマンドの区切りや引数の区切りとして解釈されることはない（CWE-78・CWE-88 の根本的な対策）。`encoding: 'utf8'` で標準出力を文字列として受け取る。
+- 50〜52 行目: 子プロセスを起動できなかった場合（Node 本体が見つからないなど）は `null` を返す。呼び出し元の `if (response && ...)` で失敗として扱われる。
+- 53 行目: 結果を元の shelljs の戻り値と同じ形（`code` と `output`）にそろえて返す。これで `resolve()` の後半（結果の判定）は元のまま使える。シグナルで終了した場合は `status` が `null` になり、`code === 0` にならないので失敗として扱われる。
+- 57 行目: `spawnSync` がない古い Node（0.10 など）では、従来どおり shelljs の `exec` を使う。ただし、この関数に来る `hostname` は (3) の検証を通った値（英数字・`.`・`-`・`_`・`:` だけ）なので、シェルのメタ文字も空白も含まない。さらに、元のコードでは引用符なしだった 3 つ目の `%s` を二重引用符で囲み、1 つの引数として扱われるようにした。
+
+##### (5) resolve 関数（修正前 14〜21 行目 → 修正後 65〜78 行目）
+修正前:
+```js
+    resolve: function resolve(hostname) {
+        var output,
+            nodeBinary = process.execPath,
+            scriptPath = path.join(__dirname, "../scripts/dns-lookup-script"),
+            response,
+            cmd = util.format('"%s" "%s" %s', nodeBinary, scriptPath, hostname);
+
+        response = shell.exec(cmd, {silent: true});
+```
+修正後:
+```js
+    resolve: function resolve(hostname) {
+        var output,
+            nodeBinary = process.execPath,
+            scriptPath = path.join(__dirname, "../scripts/dns-lookup-script"),
+            response;
+
+        // 【修正】ホスト名として妥当でない値は、子プロセスを起動せずに null を返す
+        if (!isValidHostname(hostname)) {
+            debug('hostname', "invalid hostname, rejected");
+            return null;
+        }
+
+        // 【修正】コマンド文字列を組み立てて shell.exec に渡すのをやめ、runLookupScript で実行する
+        response = runLookupScript(nodeBinary, scriptPath, hostname);
+```
+- 69 行目: `hostname` を連結してコマンド文字列 `cmd` を作る処理を削除した（sink に渡す危険な文字列そのものを作らない）。
+- 72〜75 行目: 最初に `isValidHostname` で検証し、妥当でなければ子プロセスを一切起動せずに `null` を返す。元の API でも解決に失敗したときは `null` を返していたので、呼び出し側から見た戻り値の意味は変わらない。デバッグ出力には不正な値そのものを書かない（改行などを含む値でログを乱さないため）。
+- 78 行目: `shell.exec(cmd, ...)` の代わりに、(4) の `runLookupScript` で DNS 解決用スクリプトを実行する。
+- 79〜86 行目（結果の判定とデバッグ出力）は元のコード（22〜29 行目）のまま。85 行目のデバッグ出力に含まれる `hostname` は検証済みの値なので、改行などは含まない。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃の扱い
+| 入力例 | 修正前 | 修正後 |
+|---|---|---|
+| `example.com; 任意のコマンド` | シェルが `;` でコマンドを区切り、DNS 解決のあとに任意のコマンドが実行される | `;` と空白が許可リストにないので `isValidHostname` が `false`。子プロセスを起動せずに `null` を返す |
+| `example.com && コマンド`、`example.com \| コマンド` | `&&`・`\|` で任意のコマンドが実行される | `&`・`\|`・空白で拒否され `null` |
+| `` `コマンド` ``、`$(コマンド)` | コマンド置換で任意のコマンドが実行される | `` ` ``・`$`・`(` で拒否され `null` |
+| `example.com\nコマンド`（改行入り） | 改行がコマンドの区切りになり実行される | 改行で拒否され `null` |
+| `example.com 追加の引数`（CWE-88） | 空白で分割され、`dns-lookup-script.js` に余分な引数が渡る | 空白で拒否され `null` |
+| `toString` が攻撃文字列を返すオブジェクト | `util.format` で文字列化されてコマンドに入る | 文字列でないので拒否され `null` |
+
+- どの攻撃でも、修正後は子プロセス自体が起動しないので、コマンドは実行されない。
+- 二重の防御として、もし将来 `isValidHostname` が緩められても、Node 0.12 以降では `spawnSync` がシェルを使わずに引数配列で渡すため、`hostname` はスクリプトへの 1 個の引数として扱われるだけで、コマンドとしては実行されない（スクリプトの `dns.lookup` がそのホスト名の解決に失敗して `null` になるだけ）。
+
+##### 正常な入力での動作への影響
+- 変わらない点:
+  - `www.paypal.com` のような通常のホスト名、`localhost`、末尾に `.` を付けた FQDN、`192.0.2.1` や `::1` のような IP アドレスは、これまでどおり DNS 解決用スクリプトで解決され、IP アドレスの文字列が返る。解決できないホスト名（`www.paypal.con` など）は `null` が返る。`test/test.js` の 2 つのテストの入力はすべて検証を通り、結果は変わらない。
+  - 公開 API（`resolve(hostname)` が IP 文字列か `null` を返す、同期で動く）と、`scripts/dns-lookup-script.js` を子プロセスで実行するしくみは変わらない。
+- 変わる点:
+  - Node 0.12 以降ではシェルを起動しなくなる（`spawnSync` で Node 本体を直接起動する）。
+  - 次の値は、修正前は（シェルの解釈を経て）何らかの名前が解決されることがあったが、修正後は `null` になる。
+    - 空白や改行を含む値、前後に空白が付いた値（例: `" www.paypal.com"`）。呼び出し側で `trim()` してから渡す必要がある。
+    - 文字列以外の値（例: 数値の `123`）。
+    - 日本語などを含む国際化ドメイン名（例: `例え.jp`）。Punycode 表記（`xn--...`）に変換してから渡せば解決できる。
+    - IPv6 のゾーン ID 付きの値（例: `fe80::1%eth0`）。
+
+#### 4. 注意点
+
+- XSS（CWE-79）: 判定の記録でも「XSS ではない（HTML への出力はない）」としており、このファイルに XSS の指摘はない。修正の対象外。
+- 古い Node（`spawnSync` のない 0.10 など）での実行: この場合は shelljs（シェル経由）での実行が残る。安全性は `isValidHostname` の許可リストによる検証に頼っている（通る文字は英数字・`.`・`-`・`_`・`:` だけで、`/bin/sh`・`cmd.exe` のどちらでも特別な意味を持たない）。より確実にするには Node 0.12 以降で動かし、`spawnSync` の経路を使うのが望ましい。
+- 古い Node の経路では、`nodeBinary`（`process.execPath`）と `scriptPath`（パッケージのインストール先）も元のコードと同じく二重引用符で囲んでシェルに渡している。これらは外部から渡される値ではなく、Node やパッケージのインストール先のパスなので、今回の修正の対象（`hostname` 経由の注入）には含めず、元のままにした。インストール先のパスに `"`・`$`・`` ` `` などが含まれる環境では、この経路が正しく動かないことがある。
+- `scripts/dns-lookup-script.js` は変更していない。`process.argv[2]` を `dns.lookup` に渡すだけで、シェルも使わないため、注入の問題はない（エラー時に `process.exit(1)` の後に `debug(err)` があり、デバッグ出力されないという不具合はあるが、脆弱性ではないので直していない）。
+- 名前解決の時間制限（タイムアウト）は付けていない。元のコードと同じく、DNS 解決が終わるまで同期で待つ（このライブラリの用途がサーバ起動時の同期的な名前解決であるため）。応答しない DNS サーバなどで長く止まる可能性は、今回の修正の前後で変わらない。
+- ホスト名の検証はシェルの安全性と DNS 名の一般的な形式に合わせたもので、ホスト名が実在するか、外部から渡されたホスト名を解決してよいか（社内向けの名前を引かせてよいかなど）は判断しない。その判断が必要な場合は、呼び出し側で行う必要がある。
+
+### 修正したコード: dns-sync.js
+
+```javascript
+'use strict';
+
+var net = require('net'),
+    util = require('util'),
+    path = require('path'),
+    shell = require('shelljs'),
+    // 【修正】シェルを経由せずに子プロセスを起動するため child_process を使う
+    childProcess = require('child_process'),
+    debug = require('debug')('dns-sync');
+
+// 【修正】ホスト名の 1 ラベル分の形式（英数字か「_」で始まり・終わり、途中は英数字・「_」・「-」、1〜63 文字）
+var LABEL_PATTERN = /^[A-Za-z0-9_](?:[A-Za-z0-9_\-]{0,61}[A-Za-z0-9_])?$/;
+// 【修正】IP アドレスのリテラルとして受け付ける文字（16 進数字・「:」・「.」だけ。ゾーン ID の「%」などは受け付けない）
+var IP_LITERAL_PATTERN = /^[0-9A-Fa-f:.]+$/;
+
+/**
+ * 【修正】hostname がホスト名（または IP アドレス）として妥当な形式かを調べる。
+ * 通るのは英数字・「.」・「-」・「_」・「:」だけなので、シェルのメタ文字・空白・改行・引用符は通らない。
+ */
+function isValidHostname(hostname) {
+    var name;
+    // 【修正】文字列以外（undefined・配列・オブジェクトなど）、空文字列、長すぎる値は拒否する
+    if (typeof hostname !== 'string' || hostname.length === 0 || hostname.length > 254) {
+        return false;
+    }
+    // 【修正】IPv4 / IPv6 のアドレスそのものは受け付ける
+    if (net.isIP(hostname) && IP_LITERAL_PATTERN.test(hostname)) {
+        return true;
+    }
+    // 【修正】末尾の「.」（完全修飾ドメイン名の表記）は 1 つだけ許す
+    name = hostname.charAt(hostname.length - 1) === '.' ? hostname.slice(0, -1) : hostname;
+    if (name.length === 0 || name.length > 253) {
+        return false;
+    }
+    // 【修正】「.」で区切った各ラベルが形式に合うかを調べる（空のラベル「..」や「-」で始まるラベルも拒否される）
+    return name.split('.').every(function (label) {
+        return LABEL_PATTERN.test(label);
+    });
+}
+
+/**
+ * 【修正】DNS 解決用スクリプトを子プロセスで実行し、{code, output} の形で結果を返す。
+ */
+function runLookupScript(nodeBinary, scriptPath, hostname) {
+    var result;
+    // 【修正】spawnSync がある Node（0.12 以降）では、シェルを経由せず引数を配列で渡す。
+    // hostname は 1 個の引数としてそのままスクリプトに渡り、シェルには解釈されない
+    if (typeof childProcess.spawnSync === 'function') {
+        result = childProcess.spawnSync(nodeBinary, [scriptPath, hostname], {encoding: 'utf8'});
+        if (result.error) {
+            return null;
+        }
+        return {code: result.status, output: result.stdout};
+    }
+    // 【修正】spawnSync がない古い Node（0.10 など）では従来どおり shelljs を使う。
+    // hostname は isValidHostname で検証済み（シェルのメタ文字・空白を含まない）で、さらに二重引用符で囲む
+    return shell.exec(util.format('"%s" "%s" "%s"', nodeBinary, scriptPath, hostname), {silent: true});
+}
+
+/**
+ * Resolve hostname to IP address,
+ * returns null in case of error
+ */
+module.exports = {
+    resolve: function resolve(hostname) {
+        var output,
+            nodeBinary = process.execPath,
+            scriptPath = path.join(__dirname, "../scripts/dns-lookup-script"),
+            response;
+
+        // 【修正】ホスト名として妥当でない値は、子プロセスを起動せずに null を返す
+        if (!isValidHostname(hostname)) {
+            debug('hostname', "invalid hostname, rejected");
+            return null;
+        }
+
+        // 【修正】コマンド文字列を組み立てて shell.exec に渡すのをやめ、runLookupScript で実行する
+        response = runLookupScript(nodeBinary, scriptPath, hostname);
+        if (response && response.code === 0) {
+            output = response.output;
+            if (output && net.isIP(output)) {
+                return output;
+            }
+        }
+        debug('hostname', "fail to resolve hostname " + hostname);
+        return null;
+    }
+};
+```
+
+---
