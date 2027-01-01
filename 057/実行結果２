@@ -1,0 +1,12 @@
+## No.57 CVE-2018-18282 next (zeit/next.js 7.0.1) server/document.js
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2018-18282.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（XSS: インラインスクリプト内の JavaScript 文字列リテラルへの不適切なエスケープによるスクリプト注入 / CWE-79, CWE-94, CWE-116）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠: server/document.js 190行目の NextScript.getInlineScriptSource は、page === '/_error'（404/500 のエラーページ）のとき、インライン <script> に `var e = new Error('Page does not exist: ${htmlescape(pathname)}')` を出力する。htmlescape(1.1.1) は JSON.stringify の結果のうち & < > U+2028 U+2029 だけを \uXXXX に置換する関数で、シングルクォート ' はそのまま残す。JSON 文字列 "..." を、さらにシングルクォートの JS 文字列リテラルの中に埋め込んでいるため、pathname に ' が含まれるとリテラルが閉じられ、その後ろの文字列が JavaScript コードとして実行される（JSON 値として式の位置に置いている 190行目の __NEXT_DATA__ = ... や __NEXT_REGISTER_PAGE(...) の第1引数は安全）。
+  - pathname の出どころ: server/next-server.js 63行目 parseUrl(req.url, true) → 143-144行目 /:path* ルートで this.render(req,res,pathname,...) → 186/199行目 renderToHTML → 存在しないページは server/require.js 41-42行目で ENOENT → next-server.js 202-204行目で 404 として renderErrorToHTML(null, req, res, pathname, query) → server/render.js 44行目 page:'/_error' で doRender → 168-171行目 __NEXT_DATA__.pathname にリクエストのパスがそのまま入る。Node の url.parse は単純なパス（空白を含まない）の場合 ' を %27 にエスケープしない（ローカルの node v22 で "/foo'bar" → pathname "/foo'bar" を確認）。ブラウザ（WHATWG URL）もパス中の ' をパーセントエンコードしない。
+  - 結果: 攻撃者が「存在しないパス + ' + JS コード」を含む URL へ被害者を誘導すると、Next.js 7.0.x の 404 ページ（任意のアプリ、_document をカスタマイズしていても NextScript を使う限り）の中で、そのサイトのオリジンで任意の JavaScript が実行される。< は < にされるので </script> による脱出はできないが、' による文字列リテラル脱出だけで十分。CSP の nonce を付けているサイトでも、注入先が nonce 付きの正規インラインスクリプトそのものなので防げない。
+- 使用トークン量（判定）: 新規 32,753（入力 18 ／ キャッシュ作成 22,613 ／ 出力〔推定〕 10,122）、キャッシュ読込 248,666、総処理 281,419、リクエスト 9 回（出力の記録値 9,377）
+- 注記（親）: エージェントは、依存パッケージ htmlescape 1.1.1 のコードを unpkg.com から curl で取得して読んだ（エスケープする文字を確かめるため。第1回の No.86 で npm の依存パッケージを取得したのと同じく、正解データではないので有効とした）。記録にある err.sh の URL は元の server/document.js の中の文字列で、アクセスはしていない。
+
+---
