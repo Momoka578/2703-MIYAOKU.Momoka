@@ -1,0 +1,15 @@
+ No.66 SARD 501367 mydspace/subscriptions.jsp（+ EditCommunitiesServlet.java, CollectionDropDown.java）
+- 対象: https://samate.nist.gov/SARD/test-cases/501367/versions/1.0.1（SARD のテストケース（v1.0.1、DSpace 6.2 の Java・JSP））
+- 判定: **脆弱性あり**（ストア型クロスサイトスクリプティング・CWE-79）
+- XSS に該当: 種別・source・sink は "第2回xssの詳細"、修正コードは "第2回修正版コード" を参照
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - dspace-jspui/src/main/webapp/mydspace/subscriptions.jsp 117行目で、購読中コレクションのパス文字列 CollectionDropDown.collectionPath(context, subscriptions.get(i).getCollection(), 0) を <%= %> でそのまま HTML 本文（<a> 要素の中）に出力している。HTML エスケープをしていない。
+  - 同じファイルの 79行目（購読可能コレクションのドロップダウン）では Utils.addEntities(...) でエスケープしており、117行目だけエスケープが抜けている。
+  - CollectionDropDown.java 54〜83行目の collectionPath() は、親コミュニティ名 com.getName()（67行目）とコレクション名 col.getName()（70行目）を区切り文字でつなぐだけで、エスケープはしない。
+  - コミュニティ名は EditCommunitiesServlet.java 543行目で request.getParameter("name") がそのまま setMetadata され DB に保存される（コレクション名も 680行目で同様）。入力時の無害化もない。
+  - /tools/edit-communities は管理者だけでなく、委任されたコミュニティ管理者・コレクション管理者も使える編集画面である。そのため、管理者より権限の低い利用者が名前に HTML/スクリプトを入れて保存できる。そのコレクションを購読している一般の登録ユーザーが /subscribe（マイDSpace の購読一覧）を開くと、保存された名前がそのまま描画され、スクリプトが閲覧者のブラウザ・セッションで実行される。
+  - edit-community.jsp 自身（147〜168行目）は Utils.addEntities で値をエスケープして出力しており、ここに XSS はない。SubscribeServlet.java は一覧を request 属性に入れて JSP に渡すだけである。
+- 使用トークン量（判定）: 新規 26,491（入力 18 ／ キャッシュ作成 21,654 ／ 出力〔推定〕 4,819）、キャッシュ読込 256,558、総処理 283,049、リクエスト 9 回（出力の記録値 4,584）
+
+---
