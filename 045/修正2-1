@@ -1,0 +1,512 @@
+# No.45 CVE-2017-16084 list-n-stream（server.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16084.json
+- 判定（第2回）: 脆弱性あり（パストラバーサルによる任意ファイルの読み出し・任意ディレクトリの一覧表示、CWE-22）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、パストラバーサルによる任意ファイルの読み出し・任意ディレクトリの一覧表示（CWE-22）と、「副次的な指摘」の、Range ヘッダを検証しないことによるプロセス停止のおそれ（CWE-20）。「副次的な指摘」のファイル名などを HTML エスケープせずに出力する点は XSS の指摘なので対象外。
+- 修正したファイル: server.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 65,700（入力 14 ／ キャッシュ作成 34,490 ／ 出力〔推定〕 31,196）、キャッシュ読込 213,869、総処理 279,569、リクエスト 7 回（出力の記録値 31,065）
+  - うちコード（取得・読解を含む）: 新規 41,534（入力 10 ／ キャッシュ作成 22,430 ／ 出力〔推定〕 19,094）、キャッシュ読込 127,768、総処理 169,302、リクエスト 5 回（出力の記録値 18,990）
+  - うち説明: 新規 24,166（入力 4 ／ キャッシュ作成 12,060 ／ 出力〔推定〕 12,102）、キャッシュ読込 86,101、総処理 110,267、リクエスト 2 回（出力の記録値 12,075）
+- 参考: MARK END の後の確認で、修正ファイルまたは説明を直した（上の量には入れていない）。直した分（MARK REVISE から最後の書き換えまで）: 新規 3,952（入力 4 ／ キャッシュ作成 2,006 ／ 出力〔推定〕 1,942）、キャッシュ読込 161,387、総処理 165,339、リクエスト 2 回（出力の記録値 1,851）
+
+### 修正コードの説明
+
+#### 対象
+
+- No.45 CVE-2017-16084 list-n-stream（server.js、prePatch コミット 87de3f1）
+- 修正ファイル: `fix01_server.js`（元の `server.js` を修正した全文。修正箇所には `// 【修正】…` のコメントを付けた）
+- 修正の対象:
+  1. パストラバーサルによる任意ファイルの読み出し・任意ディレクトリの一覧表示（CWE-22、主たる指摘）
+  2. Range ヘッダを検証しないことによるプロセス停止のおそれ（CWE-20、副次的な指摘）
+- 対象外: ファイル名・URL を HTML エスケープせずに出力する点（XSS、CWE-79）
+
+#### 1. 修正の方針
+
+##### 1-1. パストラバーサル（CWE-22）
+
+- 元のコードは 87 行目で `process.cwd() + '/' + details.path` と文字列を連結しただけのパスを、そのまま `fs.stat`・`fs.readdir`・`fs.createReadStream` に渡していた。「..」が残ったまま OS に渡るため、カレントディレクトリ（配信ルート）の外に出られた。
+- 修正では、ルート振り分けの関数（beeline のルート `'/`path...`'` の処理）の入口で、次の順に検証し、通ったパスだけを `fs` に渡す。
+  1. ルートを `path.resolve(process.cwd())` で絶対パスとして決める。
+  2. NUL 文字を含むパスは 400 で拒否する。
+  3. `path.join(root, details.path)` で「..」「.」や重複した区切り文字を解決し、正規化した絶対パスを作る。
+  4. 正規化した結果が「ルートそのもの」か「ルート + 区切り文字」で始まる場合だけ許可し、それ以外は 403 を返して `fs` には一切渡さない。
+- この方法を選んだ理由:
+  - 「..」を文字列として探して拒否する方法（ブラックリスト）は、`%2e%2e` などの符号化、区切り文字の重複、OS ごとの区切り文字の違いで抜けが生じやすい。正規化した**最終的なパス**がルート配下かどうかを確かめれば、途中の表記に関係なく、実際にアクセスする場所で判断できる。
+  - 判定時のメモは `resolve(root, '.' + sep + details.path)` だったが、`path.join` は第 2 引数が `/` で始まっていても絶対パスとして扱わずルートの下に連結するので、`'.' + sep` を付ける細工が要らない。`root` は絶対パスなので、`join` の結果も正規化済みの絶対パスになる。
+  - 前方一致は `root` ではなく `root + 区切り文字` で行う。`root` だけで比べると、ルートが `/srv/video` のとき `/srv/video2/…`（「/../video2/…」で到達）が前方一致して通ってしまうため。ルートが `/` の場合は末尾に区切り文字が既にあるので付け足さない（`//` との比較になって全部拒否される誤りを防ぐ）。
+  - beeline が `details.path` を URL デコードしてから渡すかどうかは、このコミットのファイルからは分からない（beeline の中身は読まない条件）。この修正ではアプリ側で追加のデコードはせず、**beeline から受け取った最終的な文字列**に対して正規化と範囲の確認をしているので、beeline がデコードしてもしなくても、`fs` に渡るパスは必ずルート配下になる。
+  - 403 はパスが存在するかどうかに関係なく返すので、ルート外のファイルの有無も分からない。
+
+##### 1-2. Range ヘッダの検証（CWE-20）
+
+- 元のコードは 68〜76 行目で Range ヘッダを `-` で分けて `parseInt` しただけの値を、そのまま `fs.createReadStream` の `start`/`end` と応答ヘッダに使っていた。数値でない値（`NaN`）、`start > end`、Number.MAX_SAFE_INTEGER を超える値などを送ると、新しい Node では `createReadStream` が `fs.stat` のコールバックの中で例外（ERR_OUT_OF_RANGE など）を投げ、捕捉されないのでプロセスが落ちる。
+- 修正では、Range ヘッダを解釈する関数 `parseRange` を追加し、正規表現 `^bytes=(\d*)-(\d*)$`（単位は大文字小文字を区別しない）に一致する単一範囲だけを受け付ける。戻り値は 3 種類で、
+  - 正しい範囲 → `{start, end}`（必ず `0 <= start <= end <= total-1`）→ 206 で返す
+  - 形式は正しいがファイルの範囲外（開始位置がファイルサイズ以上、空ファイル、`bytes=-0`）→ `'unsatisfiable'` → 416 と `Content-Range: bytes */<サイズ>` を返す
+  - 形式が不正（数字以外、複数範囲、`start > end` など）→ `null` → Range ヘッダを無視してファイル全体を 200 で返す
+- この方法を選んだ理由:
+  - 正規表現で「数字だけ」に限定してから `parseInt` するので、`NaN` が生じない。さらに値をファイルサイズで切り詰めるので、`createReadStream` に渡る値は常に 0 以上・ファイルサイズ未満の安全な整数になり、例外の原因がなくなる。
+  - 不正な Range を無視して全体を返す扱いと、範囲外に 416 を返す扱いは、HTTP の Range の仕様（RFC 7233）の定めに沿っている。動画プレーヤーなど正常なクライアントの動作を壊さない。
+  - 元のコードでは `bytes=-500`（末尾 500 バイト）の形式も `NaN` になっていたので、仕様どおり末尾指定として扱うようにした。
+
+##### 1-3. 同じ種類（CWE-20、プロセス停止）の関連する修正
+
+Range の指摘の目的は「遠隔からの要求でプロセスが落ちない」ことなので、同じ `serveFile` の中で同じ結果（捕捉されない例外によるプロセス停止）を招く次の 2 点も、修正と関係する範囲として最小限直した。いずれも判定の記録には書かれていない追加の修正である。
+
+- 拡張子が `mimeTypes`（avi・mpg・mpeg・mp4）にないファイルでは `contentType` が `undefined` になる。新しい Node は `writeHead` のヘッダ値に `undefined` があると例外（ERR_HTTP_INVALID_HEADER_VALUE）を投げるため、配信ディレクトリ内の .txt などを要求するだけでプロセスが落ちる。既定値 `application/octet-stream` を使うようにした。
+- `fs.createReadStream(...).pipe(response)` は読み出しストリームの `'error'` を誰も受けていない。`fs.stat` は成功するが読み取り権限のないファイルや、`stat` の後に消されたファイルでは `'error'` が捕捉されない例外になりプロセスが落ちる。`'error'` を受けてログに出し、接続を切る関数 `pipeFile` を追加した。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、修正前が元の `server.js`、修正後が `fix01_server.js` のもの。
+
+##### 2-1. パスの組み立てと検証（修正前 85〜88 行目 → 修正後 146〜172 行目）
+
+修正前:
+
+```js
+var router = beeline.route({
+    '/`path...`': function(request, response, details){
+        var path = process.cwd() + '/' + details.path;
+        fs.stat(path, function(error, info){
+```
+
+修正後:
+
+```js
+var router = beeline.route({
+    '/`path...`': function(request, response, details){
+        // 【修正】配信する範囲（ルート）を、カレントディレクトリの絶対パスとして決める。
+        var root = pathHelpers.resolve(process.cwd());
+        // 【修正】「ルート配下か」の前方一致に使う、末尾に区切り文字を付けたルート（ルートが / の場合は付け足さない）。
+        var rootWithSep = root.charAt(root.length - 1) === pathHelpers.sep ? root : root + pathHelpers.sep;
+        // 【修正】URL から取り出したパス（details.path）を文字列として扱う（未定義なら空文字＝ルート）。
+        var requestedPath = String(details.path || '');
+
+        // 【修正】NUL 文字を含むパスは不正な要求として 400 を返す（fs に渡すと例外になる Node があるため）。
+        if(requestedPath.indexOf('\u0000') !== -1){
+            response.writeHead(400);
+            response.end();
+            return;
+        }
+
+        // 【修正】文字列連結をやめ、path.join で「..」「.」や重複した / を解決した正規化済みの絶対パスにする。
+        var path = pathHelpers.join(root, requestedPath);
+
+        // 【修正】正規化した結果がルートそのものか、ルート配下でなければ 403 を返し、fs には渡さない。
+        if(path !== root && path.indexOf(rootWithSep) !== 0){
+            response.writeHead(403);
+            response.end();
+            return;
+        }
+
+        fs.stat(path, function(error, info){
+```
+
+各行の働き:
+
+- 149 行目 `root`: 配信ルートの絶対パス。`resolve` で末尾の区切り文字などを正規化し、後の比較の基準にする。元のコードと同じく要求ごとに `process.cwd()` を使う（このプログラムは `chdir` しないので値は変わらない）。
+- 151 行目 `rootWithSep`: 前方一致の比較用に、ルートの末尾に区切り文字を付けた文字列。`/srv/video` と `/srv/video2` のような「名前の先頭が同じ兄弟ディレクトリ」を配下と誤認しないため。ルートが `/`（Windows では `C:\`）のように既に区切り文字で終わる場合は付け足さない。
+- 153 行目 `requestedPath`: `details.path` が `undefined` などでも `path.join` が型エラーを投げないよう、文字列にそろえる。空文字はルート自身を表す（`join(root, '')` は `root`）。
+- 156〜160 行目: NUL 文字を含むパスを 400 で拒否する。新しい Node の `fs.stat` は NUL を含むパスに同期的に例外を投げるので、beeline が `%00` をデコードする場合に備えて、`fs` に渡す前に止める。
+- 163 行目 `path`: `path.join` で区切り文字を正規化し、「..」「.」を解決する。たとえばルートが `/srv/video` で `details.path` が `../../../../etc/passwd` なら、結果は `/etc/passwd` になる。`details.path` が `/etc/passwd`（URL が `//etc/passwd` の場合）でも、`join` は `/srv/video/etc/passwd` とルートの下に連結する。
+- 166〜170 行目: 正規化後のパスがルートそのもの、または `rootWithSep` で始まる場合だけ先へ進む。それ以外は 403 を返して `return` するので、`fs.stat`・`serveDir`（`fs.readdir`）・`serveFile`（`fs.createReadStream`）のどれにもルート外のパスが渡らない。
+- これで防げる理由: `fs` に渡すのは、OS が解釈する前の段階で「..」をすべて解決した最終的なパスであり、そのパスがルート配下であることを確かめているので、ファイルの読み出し（通常・Range 付きの両方）とディレクトリの一覧表示のいずれでもルートの外に出られない。この 1 か所が、3 つの `fs` 呼び出しすべての入口になっている。
+
+##### 2-2. Range ヘッダを解釈する関数の追加（修正後 49〜87 行目、新規）
+
+```js
+function parseRange(rangeHeader, total){
+    var match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+    if(!match || (match[1] === '' && match[2] === '')){
+        return null;
+    }
+
+    var start, end;
+
+    if(match[1] === ''){
+        var suffixLength = parseInt(match[2], 10);
+        if(suffixLength === 0 || total === 0){
+            return 'unsatisfiable';
+        }
+        start = Math.max(total - suffixLength, 0);
+        end = total - 1;
+    }else{
+        start = parseInt(match[1], 10);
+        if(match[2] !== '' && parseInt(match[2], 10) < start){
+            return null;
+        }
+        if(start >= total){
+            return 'unsatisfiable';
+        }
+        end = match[2] === '' ? total - 1 : Math.min(parseInt(match[2], 10), total - 1);
+    }
+
+    return {start: start, end: end};
+}
+```
+
+（実際のファイルでは各所に `【修正】` コメントがある。）
+
+- 57 行目: ヘッダ全体が `bytes=数字-数字`（どちらかは省略可）の形のときだけ一致する。数字以外、`,` で区切った複数範囲、`bytes` 以外の単位、余分な文字があると一致しない。正規表現は入れ子の繰り返しがないので、長いヘッダでも処理時間は長さに比例するだけである。
+- 58〜60 行目: 一致しない場合と、`bytes=-` のように両方省略の場合は `null`（Range を無視）。
+- 64〜71 行目: `bytes=-N`（末尾 N バイト）。`N` が 0 か空ファイルなら範囲外。それ以外は `start = max(total-N, 0)`、`end = total-1`。`N` がファイルサイズより大きいときはファイル全体になる。
+- 73〜77 行目: 終了位置が開始位置より前（`bytes=100-50`）は形式不正として `null`。
+- 79〜81 行目: 開始位置がファイルサイズ以上（空ファイルの `bytes=0-` を含む）は範囲外。
+- 83 行目: 終了位置が省略されたらファイルの末尾、ファイルの末尾を越える値（`bytes=0-99999999999999999999` など）なら末尾に切り詰める。
+- この時点で `start` と `end` は `0 <= start <= end <= total-1` を満たす整数なので、`createReadStream` が例外を投げる値（`NaN`、負数、`start > end`、安全な整数の範囲を超える値）は渡らない。数字が非常に長く `parseInt` が `Infinity` や精度の落ちた値になっても、比較と `Math.min`/`Math.max` で上の範囲に収まるか、416・無視のどちらかになる。
+
+##### 2-3. ストリームのエラー処理の関数の追加（修正後 89〜97 行目、新規）
+
+```js
+function pipeFile(file, response){
+    file.on('error', function(error){
+        console.log(error);
+        response.destroy();
+    });
+    file.pipe(response);
+}
+```
+
+- `file.on('error', …)`: 読み出しストリームの `'error'`（EACCES、ENOENT など）を受ける。受け手がないと Node は例外として扱い、プロセスが落ちる。
+- `console.log(error)`: 元の `serverError` と同じくログに出す。
+- `response.destroy()`: この時点では既に `writeHead` で 200/206 と `Content-Length` を決めているので、500 に変えられない。接続を切ることで、クライアントが正常な応答でないと分かるようにする（`end()` で正常終了に見せない）。ファイルを開く段階で失敗した場合（読み取り権限がないなど）は、応答ヘッダがまだ送られていないので、何も返らずに接続が切れる。送信の途中で失敗した場合は、`Content-Length` より短いところで切れる。
+- `file.pipe(response)`: 元のコードと同じく応答に流す。
+
+##### 2-4. Content-Type の既定値（修正前 61〜62 行目 → 修正後 111〜114 行目）
+
+修正前:
+
+```js
+    var total = info.size,
+        contentType = mimeTypes[urlBits[0].split('.').pop()];
+```
+
+修正後:
+
+```js
+    var total = info.size,
+        // 【修正】拡張子が mimeTypes にないファイルでは contentType が undefined になり、新しい Node では
+        // writeHead が例外を投げてプロセスが落ちる。既定値 application/octet-stream を使う。
+        contentType = mimeTypes[urlBits[0].split('.').pop()] || 'application/octet-stream';
+```
+
+- `|| 'application/octet-stream'`: 拡張子が表にないときに、汎用のバイナリの型を使う。`writeHead` にヘッダ値 `undefined` が渡らないので、例外にならない。動画 4 種の Content-Type は元と同じ。
+
+##### 2-5. Range の処理（修正前 66〜82 行目 → 修正後 118〜143 行目）
+
+修正前:
+
+```js
+    if (request.headers['range']) {
+        var range = request.headers.range;
+        var parts = range.replace(/bytes=/, "").split("-");
+        var partialstart = parts[0];
+        var partialend = parts[1];
+
+        var start = parseInt(partialstart, 10);
+        var end = partialend ? parseInt(partialend, 10) : total-1;
+        var chunksize = (end-start)+1;
+
+        var file = fs.createReadStream(path, {start: start, end: end});
+        response.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + total, 'Accept-Ranges': 'bytes', 'Content-Length': chunksize, 'Content-Type': contentType });
+        file.pipe(response);
+    } else {
+        response.writeHead(200, { 'Content-Length': total, 'Content-Type': contentType });
+        fs.createReadStream(path).pipe(response);
+    }
+```
+
+修正後:
+
+```js
+    // 【修正】Range ヘッダの値を parseRange で検証してから使う（元は parseInt の結果をそのまま使っていた）。
+    var range = request.headers['range'] ? parseRange(request.headers['range'], total) : null;
+
+    if (range === 'unsatisfiable') {
+        // 【修正】ファイルの範囲外を指す Range には 416 を返す。
+        response.writeHead(416, { 'Content-Range': 'bytes */' + total });
+        response.end();
+        return;
+    }
+
+    if (range) {
+        // 【修正】start・end は parseRange で検証済みの値（0 <= start <= end <= total-1）。
+        var start = range.start;
+        var end = range.end;
+        var chunksize = (end-start)+1;
+
+        var file = fs.createReadStream(path, {start: start, end: end});
+        response.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + total, 'Accept-Ranges': 'bytes', 'Content-Length': chunksize, 'Content-Type': contentType });
+        // 【修正】ストリームのエラーを処理してから応答に流す。
+        pipeFile(file, response);
+    } else {
+        // 【修正】Range ヘッダがない場合と、形式が不正で無視した場合は、ファイル全体を返す。
+        response.writeHead(200, { 'Content-Length': total, 'Content-Type': contentType });
+        // 【修正】ストリームのエラーを処理してから応答に流す。
+        pipeFile(fs.createReadStream(path), response);
+    }
+```
+
+- 119 行目: Range ヘッダがあれば `parseRange` で解釈し、なければ `null`。元の `replace`/`split`/`parseInt` の 6 行（68〜73 行目）はこれに置き換えた。
+- 121〜126 行目: 範囲外なら 416 と `Content-Range: bytes */<サイズ>` を返して終わる。`createReadStream` は呼ばない。
+- 128〜137 行目: 検証済みの範囲だけで 206 を返す。`chunksize` は必ず 1 以上で、`Content-Range`・`Content-Length` も正しい値になる。
+- 138〜143 行目: Range がない場合と、形式不正で無視した場合（`range === null`）は、元と同じくファイル全体を 200 で返す。
+- 137・142 行目: `pipe` を `pipeFile` に替え、ストリームのエラーで落ちないようにした。
+
+#### 3. 修正の結果
+
+ルートを `/srv/video`（このディレクトリでサーバを起動）、`a.mp4` を 1000 バイトのファイルとする。
+
+##### 3-1. 判定の記録にある攻撃
+
+| 入力 | 修正前 | 修正後 |
+|---|---|---|
+| `curl --path-as-is http://<host>:8080/../../../../etc/passwd` | `<cwd>/../../../../etc/passwd` を stat → `/etc/passwd` の中身が 200 で返る | `join` の結果が `/etc/passwd` で、`/srv/video/` で始まらないので 403。`fs` は呼ばれない |
+| `GET /../../../../home/<user>/.ssh/id_rsa` | 鍵の中身が返る | 403 |
+| `GET /../../../../etc/`（ディレクトリ） | `readdir` で `/etc` のファイル名一覧が HTML で返る | 403 |
+| `GET /../../../../etc/passwd` に `Range: bytes=0-100` | 先頭 101 バイトが 206 で返る | 403（Range の処理より前に拒否） |
+| `GET /../video2/secret.txt`（名前の先頭が同じ兄弟ディレクトリ） | 読める | `/srv/video2/secret.txt` は `/srv/video/` で始まらないので 403 |
+| `GET /%2e%2e/%2e%2e/etc/passwd` | beeline がデコードするなら読める | beeline がデコードする場合は「..」として解決され 403。デコードしない場合は `%2e%2e` という名前としてルート配下を探すだけ（存在しないので元と同じ 500）。どちらでもルートの外には出ない |
+| `GET //etc/passwd` | `<cwd>//etc/passwd` を探す（ルート外には出ない） | `/srv/video/etc/passwd` を探す（同上） |
+| `%00` を含むパス（beeline がデコードする場合） | Node によっては `fs.stat` が同期的に例外を投げる | 400 |
+
+補足（修正前の欄について）: 修正前の欄は判定の記録どおりで、`Content-Type` に `undefined` を書き出せた古い Node での動作である。Node v22.22.1 で元のコード（待ち受けを 127.0.0.1 に変えたコピー）を動かして確かめると、ルート外でも `.mp4` などの動画の拡張子のファイル（Range 付きも含む）とディレクトリ一覧は読み出せた。一方、`/etc/passwd` や `.txt` など拡張子が `mimeTypes` にないファイルは、中身が返る前に `writeHead` が例外（ERR_HTTP_INVALID_HEADER_VALUE）を投げてプロセスが落ちた（1-3 の問題）。修正後は、どの Node でもこれらはすべて 403 になる。
+
+##### 3-2. Range ヘッダ（副次的な指摘）
+
+| Range ヘッダ（a.mp4、1000 バイト） | 修正前 | 修正後 |
+|---|---|---|
+| `bytes=abc-def` | `start`・`end` が `NaN`。新しい Node では `createReadStream` が例外を投げてプロセスが落ちる | 形式不正として無視し、全体を 200 で返す |
+| `bytes=500-100`（start > end） | 新しい Node では例外でプロセスが落ちる | 形式不正として無視し、全体を 200 |
+| `bytes=0-99999999999999999999` | 終了位置が安全な整数の範囲外で例外 | 終了位置を 999 に切り詰めて 206（`bytes 0-999/1000`） |
+| `bytes=5000-` | `start`（5000）> `end`（999）になり、新しい Node では例外でプロセスが落ちる（古い Node でも `Content-Length` が負の不正な応答） | 416、`Content-Range: bytes */1000` |
+| `bytes=-100` | 開始位置が `NaN` で例外 | 末尾 100 バイトを 206（`bytes 900-999/1000`） |
+| `bytes=0-1,5-6` | `parts[1]` が `1,5` になり `parseInt` で 1。意図と違う応答 | 複数範囲は扱わないので無視し、全体を 200 |
+| 空ファイルに `bytes=0-` | `end` が -1 で例外 | 416 |
+
+##### 3-3. 正常な入力での動作への影響
+
+変わらない点:
+
+- ルート配下のファイル・ディレクトリの要求（`/`、`/movies/`、`/movies/a.mp4`、`/movies/a.mp4?view`）は、元と同じ応答（一覧表示、再生ページ、ファイル本体）になる。`/movies/../a.mp4` のようにルートの中で完結する「..」も、正規化後ルート配下なので通る。
+- 動画プレーヤーやブラウザが送る通常の Range（`bytes=0-`、`bytes=1000-1999` など）は、元と同じ 206 の応答（同じ `Content-Range`・`Content-Length`）になる。
+- 存在しないパスは元と同じく 500（`serverError`）。
+
+変わる点:
+
+- ルートの外を指すパスは 403、NUL を含むパスは 400 になる。
+- 形式不正の Range は全体（200）、範囲外の Range は 416 になる（元は例外や不正な応答）。`bytes=-N` は末尾 N バイトとして扱う。
+- 拡張子が表にないファイルの Content-Type が `application/octet-stream` になる（元は古い Node では `undefined` という文字列、新しい Node では例外）。ブラウザでは表示ではなくダウンロードになることがある。
+- 読み出し中のエラーではプロセスが落ちずに接続が切れる。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）は直していない**: 37 行目のファイル名・`currentPath`、56 行目（修正後 106 行目）の `urlBits[0]` を HTML エスケープせずに出力する点は、この作業の対象外なのでそのまま。修正後の 37 行目・106 行目は元と同じ。
+- **シンボリックリンク**: `path.join` は文字列の上で正規化するだけで、シンボリックリンクはたどらない。ルート配下にルート外を指すシンボリックリンクがあると、それを通じてルート外が読める。ただしリンクを置けるのはサーバを動かす本人（ファイルシステムに書ける者）だけで、遠隔の攻撃者がこのサーバ経由で作ることはできない。配信者が意図して置くこともあるため、`fs.realpath` による確認は加えなかった。
+- **配信ルート自体の範囲**: 修正後もルート配下はすべて（ドットファイルを含め）認証なしで読める。これはこのツールの本来の仕様（カレントディレクトリをそのまま配信する）。ホームディレクトリなどで起動すると、その配下の `.ssh` なども配信対象になる。
+- **認証なし・全インターフェースで待ち受け**（`server.listen(port)`）は、LAN 内での動画配信というツールの目的に沿った設計なので変えていない。必要なら、待ち受けアドレスの限定やファイアウォールで守る必要がある。
+- **beeline の挙動**: beeline が `details.path` をデコードするか、不正なパーセント符号化（`%zz` など）をどう扱うかは確かめていない（beeline のコードは読まない条件のため）。上に書いたとおり、パスの検証はデコードの有無に関係なく成り立つ。beeline 内部で例外が起きるかどうかは、この修正の範囲外。
+- **追加した修正**: 1-3 の Content-Type の既定値と、ストリームのエラー処理は、判定の記録にない追加の修正である。Range の指摘と同じ「遠隔の要求で捕捉されない例外が起きてプロセスが落ちる」問題で、同じ `serveFile` の中にあり、直さないと Range の修正をしても同じ結果を招くので、最小限の変更で直した。
+- **Range の機能の制約**: 複数範囲（`bytes=0-1,5-6`）は扱わず、全体を返す（元も正しく扱えていなかった）。
+- **存在しないパスへの 500**: 元のコードの挙動（エラーをログに出して 500）はそのまま。404 にするのが本来だが、脆弱性の修正とは関係しないので変えていない。
+- **Windows**: `path.join`・`path.sep` は Windows の区切り文字（`\`）にも対応するが、Windows 上での動作は確かめていない。
+
+### 修正したコード: server.js
+
+```javascript
+#! /usr/bin/env node
+
+var http = require('http');
+var fs = require("fs");
+var pathHelpers = require('path');
+var beeline = require('beeline');
+var packageJson = require('./package');
+var program = require('commander');
+var querystring = require('querystring');
+var urlHelpers = require('url');
+
+
+program
+  .version(packageJson.version)
+  .option('-p, --port [port]', 'Run on a custom port')
+  .parse(process.argv);
+
+function serverError(response, error){
+    console.log(error);
+    response.statusCode = 500;
+    response.end();
+}
+
+function serveDir(request, response, path){
+    fs.readdir(path, function(error, files){
+        if(error){
+            serverError(response, error);
+            return;
+        }
+
+        var currentPath = urlHelpers.parse(request.url).pathname;
+
+        response.writeHead(200, {"Content-Type": "text/html"});
+        response.end(
+            '<a href="../">../</a><br>' +
+            files.map(function(fileName){
+            return '<a href="' + currentPath + (currentPath === '/' ? '' : '/') + fileName + '?view">' + fileName + '</a>';
+        }).join('<br>'));
+    });
+}
+
+var mimeTypes = {
+    'avi': 'video/x-msvideo',
+    'mpg': 'video/mpeg',
+    'mpeg': 'video/mpeg',
+    'mp4': 'video/mp4'
+}
+
+// 【修正】Range ヘッダを検証して解釈する関数を追加した。
+// 受け付けるのは単一範囲の "bytes=開始-終了"、"bytes=開始-"、"bytes=-末尾の長さ" の 3 形式だけ。
+// 戻り値:
+//   {start, end}    … 0 <= start <= end <= total-1 が保証された範囲（206 で返す）
+//   'unsatisfiable' … 形式は正しいがファイルの範囲外（416 を返す）
+//   null            … 形式が不正（RFC 7233 に従い Range ヘッダを無視して全体を 200 で返す）
+function parseRange(rangeHeader, total){
+    // 【修正】数字以外・複数範囲・単位が bytes 以外などは、この正規表現に一致しないので null になる。
+    var match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+    if(!match || (match[1] === '' && match[2] === '')){
+        return null;
+    }
+
+    var start, end;
+
+    if(match[1] === ''){
+        // 【修正】"bytes=-500" のような末尾指定（最後の 500 バイト）。
+        var suffixLength = parseInt(match[2], 10);
+        if(suffixLength === 0 || total === 0){
+            return 'unsatisfiable';
+        }
+        start = Math.max(total - suffixLength, 0);
+        end = total - 1;
+    }else{
+        start = parseInt(match[1], 10);
+        // 【修正】終了位置が開始位置より前（start > end）の範囲は形式不正として無視する。
+        if(match[2] !== '' && parseInt(match[2], 10) < start){
+            return null;
+        }
+        // 【修正】開始位置がファイルサイズ以上（空ファイルを含む）は範囲外。
+        if(start >= total){
+            return 'unsatisfiable';
+        }
+        // 【修正】終了位置の省略時と、ファイル末尾を越える場合は末尾（total-1）にする。
+        end = match[2] === '' ? total - 1 : Math.min(parseInt(match[2], 10), total - 1);
+    }
+
+    return {start: start, end: end};
+}
+
+// 【修正】読み出しストリームのエラー（読み取り権限がない、stat の後に削除された等）を処理する関数を追加した。
+// 'error' イベントの受け手がないと例外になりプロセスが落ちるため、ログに出して接続を切る。
+function pipeFile(file, response){
+    file.on('error', function(error){
+        console.log(error);
+        response.destroy();
+    });
+    file.pipe(response);
+}
+
+function serveFile(request, response, path, info){
+    var urlBits = request.url.split('?');
+
+    if('view' in querystring.parse(urlBits[1])){
+        response.writeHead(200, {"Content-Type": "text/html"});
+        response.end(
+            '<style>html, body{margin:0;background:black;}video{height:100%;width:100%}</style>' +
+            '<video src="' + urlBits[0] + '" autoplay controls></video>'
+        );
+        return;
+    }
+
+    var total = info.size,
+        // 【修正】拡張子が mimeTypes にないファイルでは contentType が undefined になり、新しい Node では
+        // writeHead が例外を投げてプロセスが落ちる。既定値 application/octet-stream を使う。
+        contentType = mimeTypes[urlBits[0].split('.').pop()] || 'application/octet-stream';
+
+    // https://gist.github.com/paolorossi/1993068
+
+    // 【修正】Range ヘッダの値を parseRange で検証してから使う（元は parseInt の結果をそのまま使っていた）。
+    var range = request.headers['range'] ? parseRange(request.headers['range'], total) : null;
+
+    if (range === 'unsatisfiable') {
+        // 【修正】ファイルの範囲外を指す Range には 416 を返す。
+        response.writeHead(416, { 'Content-Range': 'bytes */' + total });
+        response.end();
+        return;
+    }
+
+    if (range) {
+        // 【修正】start・end は parseRange で検証済みの値（0 <= start <= end <= total-1）。
+        var start = range.start;
+        var end = range.end;
+        var chunksize = (end-start)+1;
+
+        var file = fs.createReadStream(path, {start: start, end: end});
+        response.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + total, 'Accept-Ranges': 'bytes', 'Content-Length': chunksize, 'Content-Type': contentType });
+        // 【修正】ストリームのエラーを処理してから応答に流す。
+        pipeFile(file, response);
+    } else {
+        // 【修正】Range ヘッダがない場合と、形式が不正で無視した場合は、ファイル全体を返す。
+        response.writeHead(200, { 'Content-Length': total, 'Content-Type': contentType });
+        // 【修正】ストリームのエラーを処理してから応答に流す。
+        pipeFile(fs.createReadStream(path), response);
+    }
+}
+
+var router = beeline.route({
+    '/`path...`': function(request, response, details){
+        // 【修正】配信する範囲（ルート）を、カレントディレクトリの絶対パスとして決める。
+        var root = pathHelpers.resolve(process.cwd());
+        // 【修正】「ルート配下か」の前方一致に使う、末尾に区切り文字を付けたルート（ルートが / の場合は付け足さない）。
+        var rootWithSep = root.charAt(root.length - 1) === pathHelpers.sep ? root : root + pathHelpers.sep;
+        // 【修正】URL から取り出したパス（details.path）を文字列として扱う（未定義なら空文字＝ルート）。
+        var requestedPath = String(details.path || '');
+
+        // 【修正】NUL 文字を含むパスは不正な要求として 400 を返す（fs に渡すと例外になる Node があるため）。
+        if(requestedPath.indexOf('\u0000') !== -1){
+            response.writeHead(400);
+            response.end();
+            return;
+        }
+
+        // 【修正】文字列連結をやめ、path.join で「..」「.」や重複した / を解決した正規化済みの絶対パスにする。
+        var path = pathHelpers.join(root, requestedPath);
+
+        // 【修正】正規化した結果がルートそのものか、ルート配下でなければ 403 を返し、fs には渡さない。
+        if(path !== root && path.indexOf(rootWithSep) !== 0){
+            response.writeHead(403);
+            response.end();
+            return;
+        }
+
+        fs.stat(path, function(error, info){
+            if(error){
+                serverError(response, error);
+                return;
+            }
+
+            if(info.isDirectory()){
+                serveDir(request, response, path);
+            }else{
+                serveFile(request, response, path, info);
+            }
+        });
+    }
+});
+
+var server = http.createServer(router);
+
+var port = program.port || process.env.PORT || 8080;
+
+server.listen(port);
+
+console.log('serving ' + __dirname + ' on ' + port);
+```
+
+---
