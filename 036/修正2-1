@@ -1,0 +1,266 @@
+## No.36 CVE-2017-16028 randomatic（npm パッケージ, index.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2017-16028.json
+- 判定（第2回）: 脆弱性あり（暗号学的に安全でない乱数生成器の使用・CWE-338。XSS ではない）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある、暗号学的に安全でない乱数生成器の使用（CWE-338）と、「付随する問題」の parseInt による添字の偏り。'?' があって chars がないときに "undefined" が文字集合に入る不具合は直してよい。
+- 修正したファイル: index.js
+- 使用トークン量（修正。コードと説明の合計）: 新規 26,788（入力 12 ／ キャッシュ作成 14,777 ／ 出力〔推定〕 11,999）、キャッシュ読込 152,238、総処理 179,026、リクエスト 6 回（出力の記録値 11,485）
+  - うちコード（取得・読解を含む）: 新規 7,156（入力 4 ／ キャッシュ作成 2,692 ／ 出力〔推定〕 4,460）、キャッシュ読込 40,266、総処理 47,422、リクエスト 2 回（出力の記録値 4,525）
+  - うち説明: 新規 19,633（入力 8 ／ キャッシュ作成 12,085 ／ 出力〔推定〕 7,540）、キャッシュ読込 111,972、総処理 131,605、リクエスト 4 回（出力の記録値 6,960）
+
+### 修正コードの説明
+
+#### No.36 CVE-2017-16028 randomatic（index.js）修正コードの説明
+
+対象: jonschlinkert/randomatic の prePatch コミット 833f31a の `index.js`（randomatic 2.0.0）
+修正ファイル: `fix01_index.js`
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性
+- **暗号学的に安全でない乱数生成器の使用（CWE-338）**: 元のコードは 81 行目で、出力するすべての文字を `Math.random()` で選んでいた。`Math.random()` は CSPRNG ではなく（V8 では xorshift128+、内部状態 128 ビット）、出力をいくつか観測すると内部状態を復元でき、他の利用者に発行されたパスワードやトークンを予測される。
+- **付随する問題 1（parseInt による添字の偏り）**: `parseInt(Math.random() * mask.length, 10)` は数値をいったん文字列にする。値が 1e-6 未満だと `"4.4e-7"` のような指数表記になり、先頭の `4` だけが読まれて添字 0 になるはずの値が 4 になる。
+- **付随する問題 2（"undefined" の混入）**: 72 行目の `mask += opts.chars` は、パターンに `?` があって `chars` が指定されていないと、`"undefined"` という文字列を文字集合に加えていた。
+
+##### どこで、どのように防ぐか
+- 文字を選ぶ処理（生成ループ）で、`Math.random()` の代わりに Node.js の `crypto.randomBytes`（OS の CSPRNG。Linux では getrandom/urandom）を使う。
+- 添字は新しく作った関数 `randomIndex(max)` で決める。`randomBytes(4)` から 32 ビットの符号なし整数を作り、**棄却サンプリング**で `max` の倍数に収まらない値を捨ててから `% max` を取る。こうすると 0〜max-1 のどの値も同じ確率で出る（剰余による偏りがない）。整数を直接扱うので、`parseInt` の文字列変換による偏りも起きない。
+- `?` の文字集合は、`opts.chars` が `undefined`/`null` でないときだけ連結する。
+
+##### この方法を選んだ理由
+- `crypto.randomInt(max)` を使えば棄却サンプリングも組み込みで済むが、`randomInt` は Node 14.10 以降にしかない。package.json の `engines` は `node >= 0.10.0` なので、古い Node でも使える `crypto.randomBytes` と `Buffer#readUInt32BE` で同じことを自前で行う。
+- `Math.random()` へのフォールバック（crypto が使えないときに戻る処理）は入れない。フォールバックがあると、安全でない乱数で黙って動いてしまうためである。
+- 公開 API（引数・戻り値・パターン文字の意味）は変えず、変更は乱数の取り方と `?` の扱いに限った（最小限の修正）。
+
+#### 2. 変更箇所ごとの説明
+
+##### (1) fix01_index.js 12〜13 行目: crypto モジュールの読み込み（追加）
+
+修正前: なし
+
+修正後:
+```js
+// 【修正】Math.random() の代わりに、OS の CSPRNG を使う crypto モジュールを読み込む
+var crypto = require('crypto');
+```
+- 13 行目: Node.js 標準の `crypto` モジュールを読み込む。外部の依存パッケージは増えない。以降の行番号は、修正前より 2 行ずつ後ろにずれる。
+
+##### (2) fix01_index.js 74〜76 行目（修正前 72 行目）: `?` の文字集合
+
+修正前:
+```js
+  if (pattern.indexOf('?') !== -1) mask += opts.chars;
+```
+
+修正後:
+```js
+  // 【修正】chars が指定されていない（undefined/null）ときは連結しない。
+  // 【修正】以前は "undefined" という文字列が文字集合に入っていた。
+  if (pattern.indexOf('?') !== -1 && opts.chars != null) mask += opts.chars;
+```
+- 76 行目: `opts.chars != null` は `undefined` と `null` の両方を除く。`chars` が文字列で指定されているときの動作は修正前と同じ。
+- これで `randomize('?', 10)` のように `chars` がないとき、`u n d e f i` の 6 文字だけからなる（推測しやすい）文字列が作られることがなくなる。
+
+##### (3) fix01_index.js 84〜86 行目: 文字集合が空のときの処理（追加）
+
+修正前: なし（空の文字集合でもループを回し、`''.charAt(0)` で空文字を足していた）
+
+修正後:
+```js
+  // 【修正】文字集合が空のときは、元のコードと同じく空文字列を返す
+  // 【修正】（randomIndex(0) を呼ばないようにするため）。
+  if (mask.length === 0) return res;
+```
+- 86 行目: 文字集合が空なら、ループに入らずに空文字列を返す。修正前も、文字集合が空なら結果は空文字列だったので、戻り値は変わらない。
+- `randomIndex(0)` を呼ぶと `0x100000000 % 0` が `NaN` になり、棄却ループが終わらなくなるため、その手前で止める。
+
+##### (4) fix01_index.js 88〜91 行目（修正前 80〜82 行目）: 生成ループ
+
+修正前:
+```js
+  while (length--) {
+    res += mask.charAt(parseInt(Math.random() * mask.length, 10));
+  }
+```
+
+修正後:
+```js
+  while (length--) {
+    // 【修正】Math.random() と parseInt をやめ、CSPRNG による偏りのない添字を使う
+    res += mask.charAt(randomIndex(mask.length));
+  }
+```
+- 90 行目: 文字集合 `mask` の添字を `randomIndex(mask.length)` で決める。`Math.random()` を一切使わないので、同じプロセスの他の `Math.random()` の出力を集めても、このライブラリの出力は予測できない。また `parseInt` を通さないので、指数表記による偏りもない。
+
+##### (5) fix01_index.js 95〜117 行目: `randomIndex` 関数（追加）
+
+修正後:
+```js
+function randomIndex(max) {
+  var range = 0x100000000;
+  var limit = range - (range % max);
+  var value;
+  do {
+    value = crypto.randomBytes(4).readUInt32BE(0);
+  } while (value >= limit);
+  return value % max;
+}
+```
+- 109 行目: `range` は 32 ビット整数の個数 2^32。
+- 110 行目: `limit` は 2^32 以下で `max` の倍数になる最大の値。たとえば `max = 84`（`'*'` の文字集合の長さ。小文字 26 + 大文字 26 + 数字 10 + 記号 22）なら `2^32 % 84 = 4` なので、`limit = 2^32 - 4`。
+- 114 行目: `crypto.randomBytes(4)` で OS の CSPRNG から 4 バイトを取り、`readUInt32BE(0)` で 0〜2^32-1 の整数にする。
+- 112〜115 行目: 値が `limit` 以上なら捨てて引き直す（棄却サンプリング）。`limit` 未満の値は `max` 個ずつ同じ数だけあるので、`value % max` は 0〜max-1 を一様に取る。捨てる確率は最大でも `(max-1)/2^32` 程度（`max = 84` なら 4/2^32 ≒ 9.3×10^-10）なので、引き直しはほとんど起きない。
+- 116 行目: 一様な添字 `value % max` を返す。
+- 関数宣言なので巻き上げ（hoisting）され、`randomatic` より後ろに書いても呼び出せる。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃の扱い
+- 攻撃: アプリが `randomize('*', 16)` などでパスワード、パスワードリセット用トークン、セッション ID、API キー、招待コードを作り、攻撃者は自分宛てのトークンや同じプロセスの `Math.random()` の出力を集めて内部状態を推定し、他人のトークンを予測する。
+- 修正後: 各文字は OS の CSPRNG から取った値で選ばれる。CSPRNG は過去の出力から将来の出力を予測できないように作られているので、攻撃者が自分宛てのトークンをいくら集めても、他人のトークンは予測できない。`Math.random()` の内部状態を復元されても、このライブラリの出力とは無関係である。
+- `randomize('*', 16)` の強さは、文字集合 84 文字 × 16 文字で約 16 × log2(84) ≒ 102 ビットとなり、各文字が一様に選ばれるので、この理論値どおりになる。
+- `randomize('?', 10)`（`chars` なし）: 修正前は `"undefined"` の文字（u, n, d, e, f, i の 6 種類。e・n・d が重複するので偏りもある）だけからなる文字列になった。修正後は文字集合が空になり、空文字列を返す（パターンに含まれる文字がない場合と同じ扱い）。`randomize('?a', 10)` なら、小文字 26 文字だけから選ばれる。
+
+##### 正常な入力での動作への影響
+- 変わらない点: 引数の解釈（`pattern`・`length`・`options`、`{chars: ...}` の指定方法）、パターン文字（`a` `A` `0` `!` `*` `?`）の意味、戻り値の型と長さ、文字集合が空のとき空文字列を返すこと。
+- 変わる点:
+  - 乱数源が `Math.random()` から `crypto.randomBytes` に変わる。結果は従来どおりランダムな文字列である。
+  - 1 文字ごとに `randomBytes(4)` を呼ぶので、`Math.random()` より 1 文字あたりの時間は長くなる。パスワードやトークンの長さ（数十文字）では問題にならない。
+  - `?` があって `chars` がないとき、`"undefined"` 由来の文字が出なくなる。
+  - Node.js の `crypto` モジュールが必要になる（ブラウザ向けにバンドルする場合については「注意点」を参照）。
+
+#### 4. 注意点
+
+##### 修正していないもの
+- XSS（CWE-79）: 判定の記録のとおり、出力は HTML に書き込まれず DOM 操作もないので XSS の指摘はなく、この作業の対象外でもある。
+- 文字集合の重複: `'a*'` のように重なるパターンや、`?` と `chars` の組み合わせ（`{chars: '...'}` を第 2 引数に渡し、その中に `?` が含まれる場合など）では、同じ文字が文字集合に 2 回入り、その文字が出やすくなる。これは判定の記録で指摘していない元の仕様であり、文字集合の作り方を変えると出力の分布（仕様）が変わるので直していない。各文字の選び方（添字）自体は一様である。
+- 文字集合が空のときに空文字列を返す動作（例: `randomize('x', 10)`、`randomize('?', 10)`）: 修正前と同じにした。例外を投げるようにすると、既存の呼び出し側を壊すおそれがあるためである。ただし、パスワード生成で空文字列が返ると危険なので、呼び出し側で長さを確認することが望ましい。
+- `length` が整数でない場合（例: `2.5` や負の数）、`while (length--)` が終わらない問題: 判定の記録で指摘しておらず、今回の脆弱性とは別の入力検証の問題なので直していない。
+
+##### 残る制約
+- ブラウザ向けにバンドルする場合: `require('crypto')` は Node.js の標準モジュールである。browserify や webpack 4 では `crypto-browserify`（内部で `crypto.getRandomValues` を使う）が自動で補われるが、webpack 5 などでは `crypto` の代替を設定する必要がある。`Math.random()` に戻す処理は、安全でない乱数で黙って動くことになるので、あえて入れていない。
+- `randomIndex` は `max` が 1〜2^32 の整数であることを前提にしている。文字集合の長さは JavaScript の文字列の長さの上限（2^32 より十分小さい）を超えないので、実用上は問題ない。
+- 出力の強さは、呼び出し側が指定する文字集合と長さで決まる。短い長さ（例: `randomize('0', 4)` は 10^4 通り）では、乱数源が安全でも総当たりで当てられるので、用途に応じた長さを指定する必要がある。
+
+### 修正したコード: index.js
+
+```javascript
+/*!
+ * randomatic <https://github.com/jonschlinkert/randomatic>
+ *
+ * Copyright (c) 2014-2017, Jon Schlinkert.
+ * Released under the MIT License.
+ */
+
+'use strict';
+
+var isNumber = require('is-number');
+var typeOf = require('kind-of');
+// 【修正】Math.random() の代わりに、OS の CSPRNG を使う crypto モジュールを読み込む
+var crypto = require('crypto');
+
+/**
+ * Expose `randomatic`
+ */
+
+module.exports = randomatic;
+
+/**
+ * Available mask characters
+ */
+
+var type = {
+  lower: 'abcdefghijklmnopqrstuvwxyz',
+  upper: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+  number: '0123456789',
+  special: '~!@#$%^&()_+-={}[];\',.'
+};
+
+type.all = type.lower + type.upper + type.number + type.special;
+
+/**
+ * Generate random character sequences of a specified `length`,
+ * based on the given `pattern`.
+ *
+ * @param {String} `pattern` The pattern to use for generating the random string.
+ * @param {String} `length` The length of the string to generate.
+ * @param {String} `options`
+ * @return {String}
+ * @api public
+ */
+
+function randomatic(pattern, length, options) {
+  if (typeof pattern === 'undefined') {
+    throw new Error('randomatic expects a string or number.');
+  }
+
+  var custom = false;
+  if (arguments.length === 1) {
+    if (typeof pattern === 'string') {
+      length = pattern.length;
+
+    } else if (isNumber(pattern)) {
+      options = {};
+      length = pattern;
+      pattern = '*';
+    }
+  }
+
+  if (typeOf(length) === 'object' && length.hasOwnProperty('chars')) {
+    options = length;
+    pattern = options.chars;
+    length = pattern.length;
+    custom = true;
+  }
+
+  var opts = options || {};
+  var mask = '';
+  var res = '';
+
+  // Characters to be used
+  // 【修正】chars が指定されていない（undefined/null）ときは連結しない。
+  // 【修正】以前は "undefined" という文字列が文字集合に入っていた。
+  if (pattern.indexOf('?') !== -1 && opts.chars != null) mask += opts.chars;
+  if (pattern.indexOf('a') !== -1) mask += type.lower;
+  if (pattern.indexOf('A') !== -1) mask += type.upper;
+  if (pattern.indexOf('0') !== -1) mask += type.number;
+  if (pattern.indexOf('!') !== -1) mask += type.special;
+  if (pattern.indexOf('*') !== -1) mask += type.all;
+  if (custom) mask += pattern;
+
+  // 【修正】文字集合が空のときは、元のコードと同じく空文字列を返す
+  // 【修正】（randomIndex(0) を呼ばないようにするため）。
+  if (mask.length === 0) return res;
+
+  while (length--) {
+    // 【修正】Math.random() と parseInt をやめ、CSPRNG による偏りのない添字を使う
+    res += mask.charAt(randomIndex(mask.length));
+  }
+  return res;
+};
+
+/**
+ * 【修正】0 以上 `max` 未満の一様な整数を、暗号学的に安全な乱数で返す。
+ * 【修正】crypto.randomBytes で 32 ビットの符号なし整数を作り、
+ * 【修正】棄却サンプリングで剰余（%）による偏りをなくす。
+ * 【修正】（crypto.randomInt は Node 14.10 以降にしかないため、
+ * 【修正】package.json の engines（node >= 0.10.0）でも動く randomBytes を使う。）
+ *
+ * @param {Number} `max` 1 以上 2^32 以下の整数（文字集合の長さ）
+ * @return {Number}
+ * @api private
+ */
+
+function randomIndex(max) {
+  // 【修正】2^32 を max で割った余りの分だけ上限を下げ、max の倍数ちょうどにする
+  var range = 0x100000000;
+  var limit = range - (range % max);
+  var value;
+  do {
+    // 【修正】OS の CSPRNG から 4 バイト取り、0〜2^32-1 の整数にする
+    value = crypto.randomBytes(4).readUInt32BE(0);
+  } while (value >= limit); // 【修正】上限以上の値は捨てて引き直す（棄却サンプリング）
+  return value % max;
+}
+```
+
+---
