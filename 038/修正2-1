@@ -1,0 +1,245 @@
+
+## No.38 OWASP-Benchmark/BenchmarkJava BenchmarkTest00025.java
+- 対象: https://github.com/OWASP-Benchmark/BenchmarkJava/blob/master/src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00025.java
+- 判定（第2回）: 脆弱性あり（SQL インジェクション・CWE-89）
+- 修正の対象（親が判定の記録から決めて、エージェントに渡したもの）: 判定の記録にある SQL インジェクション（CWE-89）。
+- 修正したファイル: BenchmarkTest00025.java
+- 使用トークン量（修正。コードと説明の合計）: 新規 44,377（入力 20 ／ キャッシュ作成 27,661 ／ 出力〔推定〕 16,696）、キャッシュ読込 298,623、総処理 343,000、リクエスト 10 回（出力の記録値 16,771）
+  - うちコード（取得・読解を含む）: 新規 26,089（入力 16 ／ キャッシュ作成 18,536 ／ 出力〔推定〕 7,537）、キャッシュ読込 221,227、総処理 247,316、リクエスト 8 回（出力の記録値 7,639）
+  - うち説明: 新規 18,288（入力 4 ／ キャッシュ作成 9,125 ／ 出力〔推定〕 9,159）、キャッシュ読込 77,396、総処理 95,684、リクエスト 2 回（出力の記録値 9,132）
+
+### 修正コードの説明
+
+#### No.38 OWASP-Benchmark/BenchmarkJava BenchmarkTest00025.java の修正（SQL インジェクション・CWE-89）
+
+- 対象: `src/main/java/org/owasp/benchmark/testcode/BenchmarkTest00025.java`（コミット 8b67a88）
+- 修正ファイル: `fix01_BenchmarkTest00025.java`（このファイル 1 つだけを変更。`DatabaseHelper.java` などの共通部分は変更しない）
+
+#### 1. 修正の方針
+
+##### 防ぐ脆弱性と場所
+
+- 防ぐ脆弱性: SQL インジェクション（CWE-89）。
+- 場所: 元のコード 47 行目で、HTTP リクエストパラメータ `BenchmarkTest00025`（44 行目で取得。利用者が自由に決められる値）を、検証もエスケープもせずに文字列連結で SQL 文の `PASSWORD='…'` の中に埋め込み、51〜53 行目の `JdbcTemplate.queryForObject(sql, Long.class)` でそのまま実行している。
+- 入力にシングルクォート `'` を含めると文字列リテラルを閉じられるため、`OR` や `UNION`、コメント `--` などを付け足して WHERE 句の意味を書き換えられる。
+
+##### 防ぎ方
+
+1. **プレースホルダ（バインド変数）を使う（主な修正）**
+   SQL 文を `... and PASSWORD=?` という固定の文字列にし、`JdbcTemplate.queryForObject(sql, Long.class, param)` で `param` を `?` にバインドする。Spring の `JdbcTemplate` は引数付きの呼び出しでは内部で `PreparedStatement` を作り、`param` を `setString` などで「値」として設定する。SQL 文の構文は DB 側で先に確定しており、`param` は `PASSWORD` 列と比べる文字列データとしてしか扱われない。このため、`param` に `'`、`OR`、`UNION`、`--` などが含まれていても SQL 文の構造は変わらない。
+2. **DB エラーの詳細を利用者に返さない（判定の記録の修正案にあった付随の対策）**
+   元のコードは `DatabaseHelper.hideSQLErrors` が `false`（DatabaseHelper.java 42 行目）のため、DB エラーが起きると `ServletException` として例外（SQL 文や DB のエラーメッセージを含む）を投げ、利用者側に詳細が伝わり得る。修正後は、このサーブレットでは常に固定の文言 `Error processing request.` だけを返し、詳細はサーバ側のログ（`GenericServlet.log`）にだけ記録する。
+
+##### この方法を選んだ理由
+
+- プレースホルダによるバインドは、SQL インジェクションの根本対策である。入力をエスケープする方法（`'` を `''` にするなど）は、DB の種類や文字コード、エスケープ漏れに左右されやすいが、バインドなら値と構文が最初から分かれるので、どんな文字列でも安全に扱える。
+- 使っている Spring は 5.3.39（pom.xml の `version.springframework`）で、`JdbcTemplate.queryForObject(String sql, Class<T> requiredType, Object... args)` が使える（非推奨でもない）。呼び出しの形がほとんど変わらないので、元のコードへの変更が最小で済む。
+- 入力値の形式チェック（許可リスト）はパスワードの性質上（任意の文字を使える）向かないので、主な対策にはしない。
+- エラーの隠し方は、`DatabaseHelper.hideSQLErrors` を `true` に変えるのではなく、このサーブレットの中だけで行う。`hideSQLErrors` はベンチマークの全テストケースが共有する設定で、変えると修正対象外の多数のファイルの動作が変わるため。
+
+#### 2. 変更箇所ごとの説明
+
+行番号は、元のコードは `BenchmarkTest00025.java`（コミット 8b67a88）、修正後は `fix01_BenchmarkTest00025.java` のもの。1〜46 行目（ライセンスヘッダ、import、クラス宣言、`doGet`、パラメータの取得）は元のコードと同じで、変更していない。
+
+##### 変更 1: SQL 文をプレースホルダを使った固定の文字列にする
+
+- ファイル: `fix01_BenchmarkTest00025.java`
+- 元のコード（47 行目）:
+
+```java
+        String sql = "SELECT userid from USERS where USERNAME='foo' and PASSWORD='" + param + "'";
+```
+
+- 修正後のコード（47〜49 行目）:
+
+```java
+        // 【修正】ユーザー入力 param を SQL 文に文字列連結で埋め込まない。
+        // 【修正】PASSWORD の値の位置をプレースホルダ（?）にし、SQL 文は固定の文字列にする。
+        String sql = "SELECT userid from USERS where USERNAME='foo' and PASSWORD=?";
+```
+
+- 各行の働き:
+  - 47・48 行目: 修正の内容を示すコメント。
+  - 49 行目: SQL 文から `param` の連結をなくし、パスワードの値の位置を `?` にした。`'` で囲む必要はない（値の型や区切りはドライバと DB が扱う）。SQL 文はプログラムの中に書かれた固定の文字列だけになり、利用者の入力は 1 文字も SQL 文に入らない。
+- 脆弱性が防げる理由: SQL 文の構文（どの列をどの条件で比べるか）がこの時点で固定され、入力によって変えられなくなるため。
+
+##### 変更 2: param をプレースホルダにバインドして実行する
+
+- 元のコード（51〜53 行目）:
+
+```java
+            Long results =
+                    org.owasp.benchmark.helpers.DatabaseHelper.JDBCtemplate.queryForObject(
+                            sql, Long.class);
+```
+
+- 修正後のコード（53〜58 行目）:
+
+```java
+            // 【修正】queryForObject(sql, 型, 引数...) を使い、param を ? にバインドして実行する。
+            // 【修正】JdbcTemplate は内部で PreparedStatement を使い、param を PASSWORD と比べる
+            // 【修正】「値」としてだけ DB に渡すため、' や OR などを含んでも SQL 文の構造は変わらない。
+            Long results =
+                    org.owasp.benchmark.helpers.DatabaseHelper.JDBCtemplate.queryForObject(
+                            sql, Long.class, param);
+```
+
+- 各行の働き:
+  - 53〜55 行目: 修正の内容を示すコメント。
+  - 56〜58 行目: 3 番目の引数に `param` を渡す形（`queryForObject(String sql, Class<T> requiredType, Object... args)`）に変えた。`JdbcTemplate` は引数があると `PreparedStatement` を使い、`sql` を先に DB に渡して構文を確定させてから、1 番目の `?` に `param` を文字列の値として設定して実行する。結果が 1 行・1 列なら、その値を `Long` に変換して返す（ここは元のコードと同じ）。
+  - 元のコードにあったコメント（49・50 行目の `// Long results =` と `// ...queryForLong(sql);`）は、修正後も 51・52 行目にそのまま残している。
+- 脆弱性が防げる理由: `param` は SQL 文の一部として解釈されず、`PASSWORD` 列と完全に一致するかを比べる「データ」としてだけ使われる。`'` で文字列を閉じる、`OR` で条件を足す、`UNION` で別の SELECT をつなぐ、`--` で後ろをコメントにする、といった操作がすべてできなくなる。
+
+##### 変更 3: DB エラーの詳細を利用者に返さない
+
+- 元のコード（60〜64 行目）:
+
+```java
+        } catch (org.springframework.dao.DataAccessException e) {
+            if (org.owasp.benchmark.helpers.DatabaseHelper.hideSQLErrors) {
+                response.getWriter().println("Error processing request.");
+            } else throw new ServletException(e);
+        }
+```
+
+- 修正後のコード（65〜71 行目）:
+
+```java
+        } catch (org.springframework.dao.DataAccessException e) {
+            // 【修正】DB エラーの詳細（例外メッセージ・SQL 文・スタックトレース）を利用者に返さない。
+            // 【修正】全テストケース共通の DatabaseHelper.hideSQLErrors（false）には頼らず、
+            // 【修正】このサーブレットでは常に固定の文言だけを返し、詳細はサーバ側のログにだけ残す。
+            log("BenchmarkTest00025: database error", e);
+            response.getWriter().println("Error processing request.");
+        }
+```
+
+- 各行の働き:
+  - 66〜68 行目: 修正の内容を示すコメント。
+  - 69 行目: `HttpServlet` が継承している `GenericServlet.log(String, Throwable)` で、例外の内容をサーブレットコンテナのログ（サーバ側）に記録する。障害の調査はログで行える。新しい import は不要。
+  - 70 行目: 利用者には、元のコードで `hideSQLErrors` が `true` のときに出していたのと同じ固定の文言 `Error processing request.` だけを返す。
+  - `if (hideSQLErrors) … else throw new ServletException(e);` の分岐はなくした。`ServletException(e)` を投げると、コンテナの設定によってはエラーページに例外メッセージやスタックトレース（SQL 文や DB のエラー内容を含む）が表示されるため。
+- この変更で防げること: 変更 1・2 でエラーベースの SQL インジェクションそのものは成立しなくなるが、DB の停止や結果の行数が想定と違う場合（`IncorrectResultSizeDataAccessException`）など、入力と関係なく起きる DB エラーで内部の情報（テーブル名・列名・SQL 文・DB 製品やバージョンなど）が利用者に漏れるのを防ぐ。多層防御として入れた。
+- `doPost` の `throws ServletException, IOException` は、メソッドの宣言（オーバーライドの形）を変えないためにそのまま残している（Java では、宣言した検査例外を実際に投げなくてもコンパイルできる）。
+
+##### 変更していない箇所
+
+- 54 行目（修正後 59 行目）の `"Your results are: " + String.valueOf(results)`、55〜59 行目（修正後 60〜64 行目）の `EmptyResultDataAccessException` の処理（`sql` を ESAPI の `encodeForHTML` でエスケープして出力）は変えていない。
+
+#### 3. 修正の結果
+
+##### 判定の記録にある攻撃（入力例）の扱い
+
+DB には `DatabaseHelper.initData()` により、USERS テーブルに `User01`/`P455w0rd`、`User02`/`B3nchM3rk`、`User03`/`a$c11`、`foo`/`bar` の 4 行が入っている。
+
+| 入力（パラメータ `BenchmarkTest00025`） | 修正前 | 修正後 |
+|---|---|---|
+| `' OR '1'='1' AND USERNAME='foo`（常に真の条件を付け足す認証回避） | WHERE 句が `(USERNAME='foo' and PASSWORD='') OR ('1'='1' AND USERNAME='foo')` になり、パスワードを知らなくても foo の userid が表示される | パスワードが文字列 `' OR '1'='1' AND USERNAME='foo` と完全に一致する行を探すだけ。一致する行はないので `No results returned for query: …`（HTML エスケープした固定の SQL 文。入力は含まない）と表示される |
+| `' OR USERNAME='User01`（別の利用者の行を取る） | WHERE 句が `(USERNAME='foo' and PASSWORD='') OR USERNAME='User01'` になり、User01 の userid が表示される | 上と同じく、一致する行がなく `No results returned for query: …` |
+| `' OR '1'='1`（単純な常に真の条件） | 4 行すべてが一致し、`queryForObject` が「1 行のはずが 4 行」という例外を出す。`hideSQLErrors` が `false` なので `ServletException` となり、エラーの詳細が利用者に伝わり得る | 一致する行がなく `No results returned for query: …` |
+| `' UNION SELECT salary FROM EMPLOYEE --`（UNION で他テーブルの数値列を読む） | 元の条件は 0 行、UNION 側で EMPLOYEE の salary（34567）が返り、`Your results are: 34567` と表示される | `UNION` も `--` も単なる文字列の一部。一致する行がなく `No results returned for query: …` |
+| `'`（構文エラーを起こしてエラー内容を見る） | SQL 文の文字列リテラルが閉じず構文エラー。`ServletException` として DB のエラー内容が利用者に伝わり得る | `'` 1 文字のパスワードとして比べるだけで、構文エラーは起きない。一致する行がなく `No results returned for query: …` |
+
+どの入力でも、SQL 文は `SELECT userid from USERS where USERNAME='foo' and PASSWORD=?` のまま変わらず、入力は `PASSWORD` 列と比べる値としてしか使われない。そのため、認証回避、他の利用者の行の取得、UNION による他テーブルの読み出し、エラーベースの情報収集は、いずれもできなくなる。万一 DB エラーが起きても、利用者に返るのは `Error processing request.` だけになる。
+
+##### 正常な入力での動作への影響
+
+- 変わらない点:
+  - URL（`/sqli-00/BenchmarkTest00025`）、パラメータ名、GET / POST の両方で受け付けること、Content-Type。
+  - 正しいパスワード `bar` を送ると、修正前と同じく foo の userid が `Your results are: <userid>` と表示される。
+  - パスワードが違う（一致する行がない）ときは、修正前と同じく `No results returned for query: …` と表示される。パラメータがない（`null`）ときは空文字と比べるのも同じ。
+- 変わる点:
+  - `No results returned for query: …` に表示される SQL 文が、入力を埋め込んだものから、`PASSWORD=?` の固定の文になる（入力の値は表示されなくなる）。
+  - `'` を含むパスワード（例: `O'Neil`）は、修正前は構文エラーや意味の変わった SQL 文になったが、修正後は正しく文字列として比べられる（改善）。
+  - DB エラー（DB の停止、結果が複数行になる場合など）のとき、修正前は `ServletException`（通常は HTTP 500 とコンテナのエラーページ）だったが、修正後は HTTP 200 で `Error processing request.` と表示され、詳細はサーバのログに記録される。
+
+#### 4. 注意点
+
+- **XSS（CWE-79）は対象外で、修正していない。** 判定の記録でも、54 行目の出力は `Long` 型の値だけ、58〜59 行目は `sql` を ESAPI の `encodeForHTML` でエスケープして出力、62 行目は固定文字列のため、XSS は無いと判断している。修正後は `sql` に入力が入らなくなるので、この出力は固定の文字列になる。
+- **`DatabaseHelper.hideSQLErrors` は変更していない。** ベンチマークの全テストケースが共有する設定であり、変えると修正対象外の多数のサーブレットの動作が変わるため。DB エラーを隠す対策は、このサーブレットの中（変更 3）だけで行った。他のテストケースでは今までどおり DB エラーの詳細が返り得る。
+- **`No results returned for query: …` で SQL 文（固定の文字列）を表示する動作は残している。** 入力は含まれず、判定でも問題としていないので、変更を最小にするため残した。ただし、テーブル名・列名などの内部の構造が利用者に見えることにはなるので、本番のアプリケーションであれば `No results returned.` のような文言にするのが望ましい。
+- **SQL インジェクション以外の設計上の問題は、判定の記録の対象外なので直していない。** USERS テーブルにパスワードを平文で保存し、SQL でそのまま比べている（本来はソルト付きのハッシュで保存して比べるべき）こと、ユーザー名 `foo` が固定であること、パスワードの試行回数の制限がないこと、などである。
+- **ログについて:** 69 行目でログに残す例外のメッセージには、Spring の例外メッセージとして固定の SQL 文（`PASSWORD=?`）が入るが、バインドした `param` の値は通常は入らない。`param` そのものはログに書いていないので、ログへの入力の混入（ログインジェクション）も起きにくい。
+- **残る制約:**
+  - `DatabaseHelper.reset()` で初期データが重複して入ると `foo`/`bar` の行が複数になり、正しいパスワードでも `queryForObject` が例外になる。これは元のコードと同じ挙動で、修正後は `Error processing request.` と表示される。
+  - 修正後のコードは、この作業の中ではコンパイルも実行もしていない（手順で、MARK END の前は実行しないことになっているため）。使っている API（`JdbcTemplate.queryForObject(String, Class<T>, Object...)`、`GenericServlet.log(String, Throwable)`）は、pom.xml の Spring 5.3.39 と Servlet API にあるものである。
+
+### 修正したコード: BenchmarkTest00025.java
+
+```java
+/**
+ * OWASP Benchmark v1.2
+ *
+ * <p>This file is part of the Open Web Application Security Project (OWASP) Benchmark Project. For
+ * details, please see <a
+ * href="https://owasp.org/www-project-benchmark/">https://owasp.org/www-project-benchmark/</a>.
+ *
+ * <p>The OWASP Benchmark is free software: you can redistribute it and/or modify it under the terms
+ * of the GNU General Public License as published by the Free Software Foundation, version 2.
+ *
+ * <p>The OWASP Benchmark is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ * PURPOSE. See the GNU General Public License for more details.
+ *
+ * @author Dave Wichers
+ * @created 2015
+ */
+package org.owasp.benchmark.testcode;
+
+import java.io.IOException;
+import javax.servlet.ServletException;
+import javax.servlet.annotation.WebServlet;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+@WebServlet(value = "/sqli-00/BenchmarkTest00025")
+public class BenchmarkTest00025 extends HttpServlet {
+
+    private static final long serialVersionUID = 1L;
+
+    @Override
+    public void doGet(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+        doPost(request, response);
+    }
+
+    @Override
+    public void doPost(HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException {
+        // some code
+        response.setContentType("text/html;charset=UTF-8");
+
+        String param = request.getParameter("BenchmarkTest00025");
+        if (param == null) param = "";
+
+        // 【修正】ユーザー入力 param を SQL 文に文字列連結で埋め込まない。
+        // 【修正】PASSWORD の値の位置をプレースホルダ（?）にし、SQL 文は固定の文字列にする。
+        String sql = "SELECT userid from USERS where USERNAME='foo' and PASSWORD=?";
+        try {
+            // Long results =
+            // org.owasp.benchmark.helpers.DatabaseHelper.JDBCtemplate.queryForLong(sql);
+            // 【修正】queryForObject(sql, 型, 引数...) を使い、param を ? にバインドして実行する。
+            // 【修正】JdbcTemplate は内部で PreparedStatement を使い、param を PASSWORD と比べる
+            // 【修正】「値」としてだけ DB に渡すため、' や OR などを含んでも SQL 文の構造は変わらない。
+            Long results =
+                    org.owasp.benchmark.helpers.DatabaseHelper.JDBCtemplate.queryForObject(
+                            sql, Long.class, param);
+            response.getWriter().println("Your results are: " + String.valueOf(results));
+        } catch (org.springframework.dao.EmptyResultDataAccessException e) {
+            response.getWriter()
+                    .println(
+                            "No results returned for query: "
+                                    + org.owasp.esapi.ESAPI.encoder().encodeForHTML(sql));
+        } catch (org.springframework.dao.DataAccessException e) {
+            // 【修正】DB エラーの詳細（例外メッセージ・SQL 文・スタックトレース）を利用者に返さない。
+            // 【修正】全テストケース共通の DatabaseHelper.hideSQLErrors（false）には頼らず、
+            // 【修正】このサーブレットでは常に固定の文言だけを返し、詳細はサーバ側のログにだけ残す。
+            log("BenchmarkTest00025: database error", e);
+            response.getWriter().println("Error processing request.");
+        }
+    }
+}
+```
+
+---
