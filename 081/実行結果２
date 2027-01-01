@@ -1,0 +1,22 @@
+### No.81 CVE-2019-10742 axios（lib/adapters/http.js）
+- 対象: https://github.com/ossf-cve-benchmark/ossf-cve-benchmark/blob/main/CVEs/CVE-2019-10742.json（ossf-cve-benchmark のテストケース（prePatch のコミットのコード））
+- 判定: **脆弱性あり**（サービス拒否 DoS: 上限超過後もレスポンスストリームを閉じない資源解放漏れ・資源の無制限消費。CWE-404 / CWE-400 / CWE-730。XSS ではない）
+- 根拠（エージェントの判定記録から）:
+  - 根拠:
+  - 対象: axios（prePatch 047501f7）の Node.js 用 HTTP アダプタ lib/adapters/http.js、関数 httpAdapter 内の handleResponse（180〜239 行）。
+  - 214〜222 行の stream.on('data') ハンドラは、受信チャンクを responseBuffer に push し、218 行で config.maxContentLength を超えたかを調べる。超えた場合は 219 行で reject(...) を呼ぶだけで、
+    stream（レスポンス res または zlib の unzip ストリーム）の destroy()、req.abort()、'data' リスナーの解除のどれも行わない。
+  - Promise は reject 済みになるが、ソケットは開いたままで、サーバが送り続けるデータは引き続き受信され、responseBuffer に溜まり続ける。
+    つまり maxContentLength という「上限」が呼び出し側に対しては効いたように見えるが、メモリと通信は実際には止まらない（不適切な資源解放 CWE-404）。
+  - さらに 218 行はチャンクを受け取るたびに Buffer.concat(responseBuffer) で全体を連結し直して長さを測るため、受信量 n に対して O(n^2) のコピーが起き、CPU も浪費する。
+    上限を超えた後も毎チャンクで全体連結と reject（2 回目以降は無視される）が繰り返されるので、超過後ほど負荷が大きくなる。
+  - 攻撃の筋書き: axios をサーバ側で使い、外部の（攻撃者が指定・用意できる）URL を取得するアプリ（Web フック、URL プレビュー、プロキシ等）が、
+    巨大レスポンス対策として maxContentLength を設定していても、攻撃者のサーバが Content-Length を付けずに（chunked で）無限にデータを送り続けると、
+    リクエストは reject されたのに接続が切られず、プロセスのメモリが増え続け、Buffer.concat の繰り返しで CPU も占有され、最終的にメモリ枯渇やイベントループの停止でサービスが止まる。
+    defaults.js 77 行で既定 timeout は 0（無効）なので、タイムアウトで切られることもない。gzip/deflate 応答（191 行の zlib.createUnzip）の場合は小さな圧縮データが大きく展開されるため、さらに少ない通信量で効く。
+  - 補足: 既定の maxContentLength は -1（無制限、defaults.js 77 行）で、その場合は上限検査自体が働かず無制限に溜まる（これは仕様上の既定値）。今回の欠陥は「上限を設定しても止まらない」点。
+  - 修正案: 上限超過時に stream.destroy()（レスポンスと unzip 両方）または req.abort() で受信を打ち切り、以後のチャンクを処理しない。
+    あわせて、毎回の Buffer.concat をやめ、受信バイト数を加算する変数（totalResponseBytes += chunk.length）で比較する。
+- 使用トークン量（判定）: 新規 9,306（入力 8 ／ キャッシュ作成 6,513 ／ 出力〔推定〕 2,785）、キャッシュ読込 82,557、総処理 91,863、リクエスト 4 回（出力の記録値 2,567）
+
+---
