@@ -1,0 +1,324 @@
+##### No.42 CVE-2017-16043（erming/shout, prePatch 890c751）再修正コードの説明
+
+再修正したファイル:
+- `client/js/shout.templates.js`（修正コードには含まれていなかったファイル。元のコミットのファイルをもとに、toggle テンプレートの部分だけを直した）
+
+修正コードの `client/js/shout.js` と `client/views/toggle.tpl` は、そのまま使う（再修正していない）。
+
+#### 修正コードの不備
+
+##### 不備1: toggle.tpl の修正が実行時に効かず、リンクプレビューのタイトルの XSS が残る
+
+- どこに: 修正コードの `client/views/toggle.tpl` 15 行 `<div class="head">{{head}}</div>` そのものは正しい。しかし、ブラウザが実際に使うのは `.tpl` ではなく、コンパイル済みのテンプレート `client/js/shout.templates.js` である。
+  - `client/index.html` 287 行 `<script src="js/shout.templates.js"></script>` で読み込まれ、`shout.js` 56〜58 行の `render(name, data)` は `Handlebars.templates[name](data)` を呼ぶだけ。`.tpl` を読み込む処理は、ブラウザ側にもサーバー側にもない。
+  - 修正コードにはこのファイルが含まれておらず、元のコミットのまま。元の `shout.templates.js` の toggle テンプレート（program "4"）は、修正前の `{{{head}}}` のコンパイル結果で、head をエスケープせずに連結している:
+    ```
+    L162:   buffer += "			<div class=\"head\">";
+    L163:   stack1 = ((helper = (helper = helpers.head || (depth0 != null ? depth0.head : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"head","hash":{},"data":data}) : helper));
+    L164:   if (stack1 != null) { buffer += stack1; }
+    L165:   return buffer + "</div>\n			<div class=\"body\">\n				"
+    ```
+- どんな入力・条件で問題になるか: prefetch が有効（`defaults/config.js` の既定 `true`）で、攻撃者が IRC で URL を発言し、その URL の先のページの `<title>` に文字参照でタグを書く（例: `&lt;img src=x onerror=…&gt;`）。サーバーの `src/plugins/irc-events/link.js` の `$("title").text()` で文字参照が復号されて生のタグになり、socket "toggle" → `shout.js` 301 行 `render("toggle", {toggle: data})` → `.after()` で挿入されて、スクリプトが実行される。履歴の描画（socket "init"・"more" → `msg.tpl` の `{{partial "toggle"}}`）でも同じテンプレートを通るので、同じように実行される。
+- 実際に確かめたか: 確かめた。ヘッドレス Chrome で、検証の対象（元のコード + 修正コードの `shout.js`・`toggle.tpl`。`shout.templates.js` は元のまま）を偽の socket.io で動かし、socket "toggle" に head=`<img src=x onerror=…>` を渡すと img 要素が作られ onerror が実行された。履歴の toggle（init のメッセージ）でも実行された。ほかの head の入力 7 種（`"><img …>`、`</div></a><script>…`、`<svg onload=…>`、`'><img …>`、`` `<img …>` ``、`<iframe srcdoc=…>`、mXSS 型）では、リアルタイムと履歴（"more"）の両方で 6 種が実行された。
+- コミット済みの `shout.templates.js` は生成物だが、リポジトリに含めて配信するもの: 元の `client/views/` を handlebars 2.0.0（`package.json` の devDependencies `^2.0.0`。`libs.min.js` の Handlebars ランタイムも 2.0.0・COMPILER_REVISION 6）でコンパイルすると、コミット済みの `shout.templates.js` とバイト単位で一致した。`package.json` の scripts（`start: node index`）にもインストール時にも build は無く、`src/server.js` 20 行 `express.static("client")` でそのまま配信される。
+- 修正コードの説明は「注意点」で「`shout.templates.js` を作り直さないと、この修正は効かない」と書いているが、作り直したファイルを含めていない。同じ sink（リンクプレビューの head の出力）・同じ原因（エスケープなしの出力）で、これを直さないと toggle の修正が成り立たないため、不備とした。
+- 修正で新しく入ったものか: 元のコードからあって、修正で直っていないもの。
+
+#### 再修正の内容
+
+##### `client/js/shout.templates.js`（toggle テンプレート program "4"。修正前は元のコミットのファイルの 162〜165 行、再修正後は 162〜168 行）
+
+修正前（修正コードの状態＝元のコミットのファイルのまま）:
+```
+L162:   buffer += "			<div class=\"head\">";
+L163:   stack1 = ((helper = (helper = helpers.head || (depth0 != null ? depth0.head : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"head","hash":{},"data":data}) : helper));
+L164:   if (stack1 != null) { buffer += stack1; }
+L165:   return buffer + "</div>\n			<div class=\"body\">\n				"
+```
+
+修正後（再修正コード）:
+```
+L162:   // 【再修正】ブラウザが実際に使うのは、このコンパイル済みテンプレートで、client/views/toggle.tpl は読まれない。
+L163:   // 修正コードでは toggle.tpl だけを {{head}} に直し、このファイルは元の {{{head}}} のコンパイル結果（head をエスケープせずに連結）のままだった。
+L164:   // 修正済みの toggle.tpl を、元と同じ handlebars 2.0.0（Gruntfile の build と同じコマンド）でコンパイルした結果に置き換え、
+L165:   // リンク先ページの title（head）を escapeExpression（& < > " ' ` をエスケープ）に通してから出力する。
+L166:   return buffer + "			<div class=\"head\">"
+L167:     + escapeExpression(((helper = (helper = helpers.head || (depth0 != null ? depth0.head : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"head","hash":{},"data":data}) : helper)))
+L168:     + "</div>\n			<div class=\"body\">\n				"
+```
+（文字列の中の空白はタブ。L169 以降の `{{body}}` の出力は元と同じ）
+
+何をどう変えたか:
+- head の値を、そのまま `buffer` に連結する処理（L163〜L164）をやめ、Handlebars ランタイムの `escapeExpression`（`this.escapeExpression`。同じ関数の先頭 L157 の `var` で宣言済みで、同じテンプレートの `{{link}}`・`{{body}}` の出力にも使われているもの）に通してから出力するようにした。
+- この部分は、修正コードの `toggle.tpl`（`{{head}}`）を、Gruntfile の build タスクと同じコマンド（`node node_modules/handlebars/bin/handlebars client/views/ -e tpl -f client/js/shout.templates.js`）で handlebars 2.0.0 を使ってコンパイルした結果と、同じコードである。`【再修正】` のコメント 4 行を除くと、再修正コードの `shout.templates.js` は、そのコンパイル結果とバイト単位で一致する。ほかのテンプレート（chan、chat、msg、network、user）と toggle の他の部分は、元のファイルから変えていない（diff は上の箇所だけ）。
+
+なぜその方法にしたか:
+- ブラウザが読むのは `shout.templates.js` なので、ここを直さない限り修正は効かない。リポジトリはこのファイルをコミットして、そのまま配信する運用（`libs.min.js` も同じ）なので、修正済みの `toggle.tpl` から作り直したものを含めるのが、元の開発の流れに合う。
+- ファイル全体を手で書き直すのではなく、元と同じバージョンのコンパイラの出力に合わせることで、次に開発者が `grunt build` を実行しても同じ内容になり（コメントだけが消える）、`.tpl` とコンパイル済みのファイルが食い違わない。
+- 元のコードの `client/views/` をコンパイルするとコミット済みのファイルと完全に一致することを先に確かめてあるので、同じコンパイラで作った差分は、`{{{head}}}` → `{{head}}` の変更だけを反映したものになる。
+
+どう動くか:
+- `escapeExpression` は、文字列の `&` `<` `>` `"` `'` `` ` `` を文字参照に置き換える（Handlebars 2.0.0。null・undefined は空文字列、SafeString はそのまま）。リンク先ページの title にタグ（`.text()` で復号されたもの）が入っていても、`<div class="head">` の中に文字として表示されるだけで、要素として解釈されない。
+- socket "toggle"（`shout.js` 301 行 `render("toggle", …)`）でも、履歴の描画（`msg.tpl` の `{{partial "toggle"}}` → `render("toggle", this)`）でも、同じこのテンプレート関数を通るので、両方の経路で効く。
+
+#### 確認した内容と結果
+
+確認には、元のコミットの `client/`（`libs.min.js` など）に、修正コードの `shout.js`・`toggle.tpl` と、再修正コードの `shout.templates.js` を置いたもの（以下「再修正後」）を使った。socket.io の代わりに、shout.js が登録したハンドラを直接呼べる偽の `io()` を読み込ませ、127.0.0.1 のテスト用サーバから配信して、ヘッドレス Chrome（puppeteer-core）で動かした。外部のフォントの読み込みは削除したコピーで確かめた。
+
+1. 構文・一致の確認
+   - `node --check` で再修正コードの `shout.templates.js` は構文エラーなし。
+   - `【再修正】` のコメント行を除いた再修正コードが、修正コードの `client/views/` を handlebars 2.0.0 でコンパイルした結果と一致することを確認（差は grep の末尾改行だけ）。元のファイルとの diff は toggle の head の部分だけ。
+2. 攻撃の入力（リンクプレビューの head）
+   - socket "toggle" に head=`<img src=x onerror=…>` → 再修正後は img 要素ができず、実行されず、文字として表示された（修正コードの状態では実行された）。
+   - init の履歴メッセージの toggle（head に img onerror と `<b>`）→ 再修正後は実行されず、`&lt;img …&gt;History &amp; &lt;b&gt;Title&lt;/b&gt;` と文字で表示された（修正コードの状態では実行された）。
+   - head の入力 7 種（`"><img src=x onerror=…>`、`</div></a><script>…</script><img …>`、`<svg><script>…</script></svg><svg onload=…>`、`'><img … onerror='…'>`、`` `<img …>` ``、`<iframe srcdoc="<script>…">`、`<math><mtext><table><mglyph><style><img …>`）を、リアルタイム（"toggle"）と履歴（"more"）の両方で試した → 再修正後は 7 種とも、.head の中に子要素ができず、表示される文字列が入力と完全に一致し、実行されなかった（修正コードの状態では 6 種が実行された）。
+3. トピック更新（修正コードの shout.js の修正。再修正後も同じく働くこと）
+   - 攻撃入力 21 種（img onerror、大文字小文字混在、svg onload、script、iframe srcdoc、URL の中の ' や "、文字参照、IRC の色・装飾コードで囲んだタグ、40 文字超の語、www. URL の直後の <、\x00、javascript: の a 要素、mXSS 型など）→ すべて実行されず、.topic の中の要素は parse が作る span.irc-*／a[href,target]／i.wrap だけだった。
+   - data.topic が undefined／null／""／0／false／true／123 のとき、例外なし。
+4. 正常な動作
+   - 読み込み時のエラーなし（socket のハンドラ 15 種が登録され、テンプレート 6 種がそろう。コンソールの 404 は、テスト入力の img src=x などの読み込みで、元のコードでも出る）。
+   - 正常なトピック 7 種（色コード、URL と www.、太字・下線・斜体・背景色、日本語、40 文字超の語、< > '、空）で、リアルタイム更新の表示が、再読み込み時の chat.tpl の表示と完全に一致。
+   - リンクプレビューの普通のタイトル（`Normal Title`）は、元のコードと同じ表示。通常のメッセージの表示、init の描画（初回のトピック、ニックネーム表示）も元と同じ。
+   - 再修正後の確認結果（トピック・toggle・メッセージのすべての項目）は、修正コードの toggle.tpl を build で作り直した場合の結果と完全に一致した。
+5. テスト用のサーバとブラウザ
+   - テスト用サーバはプロセス ID を指定して止め、`ss -ltn` で待ち受けが残っていないことを確認した。Chrome はテストごとに終了させ、プロセスが残っていないことを確認した。
+
+#### 副作用・残る点
+
+- 動作の変化: リンクプレビューのタイトルに含まれる `<` `>` `&` などは、文字として表示されるようになる（元はタグとして解釈、`&amp;lt;` が `<` に見えるなど二重に解釈されていた）。普通のタイトルの表示は変わらない。修正コードの説明にある変化と同じで、`toggle.tpl` の修正を実際に効かせた結果である。
+- 今後 `client/views/*.tpl` を変えたときは、これまでどおり `grunt build` で `shout.templates.js` を作り直す必要がある。再修正コードの `【再修正】` コメントは、作り直すと消えるが、コードの内容は同じになる。
+- 直していない点（修正の対象外、元のコードからあるもの）:
+  - `parse` ヘルパ（`client/js/libs/handlebars/parse.js` 39 行・`libs.min.js`）の `url.indexOf("javascript:") === 0` は小文字しか見ないため、`JaVaScRiPt://%0A…` のようなトピックやメッセージから `<a href='JaVaScRiPt://…' target='_blank'>` が作られる。初回描画（chat.tpl）・すべてのメッセージ（msg.tpl）・トピック更新に共通の元からの性質で、原因も今回の「.html() への生の挿入」とは別。Chrome で実際にクリックしたところ、target="_blank" のため about:blank の新しいタブが開くだけで、スクリプトは shout のオリジンで実行されなかった。直す場合は、parse.js の判定を大文字小文字を区別しないものにし（あわせて `libs.min.js` を作り直す）、リンク化する URL を http/https などに限るのがよい。
+  - `parse` の URL 検出の正規表現（URI.js の `URI.findUri.start`）は、`a.a.a.…` のような入力で処理時間が長さの 2 乗に比例する（16000 文字で約 150ms）。元のコードでも、TOPIC ごとにサーバーが送るトピック変更のメッセージ（msg.tpl）で同じ増え方をする。IRC の 1 行は 512 バイトまでなので、1ms 前後で問題にならない。
+  - `shout.js` 857 行（修正コードでは 862 行）の `$("#nick").html(nick + ":")` は、IRC サーバーが認めた自分のニックネームで、修正コードの説明のとおり対象外（`.text()` のほうが安全）。
+  - トークンの cookie に HttpOnly がない点、CSP がない点などは、XSS の修正の範囲外。
+
+### 2回目の修正コード
+
+#### client/js/shout.templates.js
+
+```javascript
+(function() {
+  var template = Handlebars.template, templates = Handlebars.templates = Handlebars.templates || {};
+templates['chan'] = template({"1":function(depth0,helpers,partials,data) {
+  var stack1, helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression, buffer = "<div data-id=\""
+    + escapeExpression(((helper = (helper = helpers.id || (depth0 != null ? depth0.id : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"id","hash":{},"data":data}) : helper)))
+    + "\" data-target=\"#chan-"
+    + escapeExpression(((helper = (helper = helpers.id || (depth0 != null ? depth0.id : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"id","hash":{},"data":data}) : helper)))
+    + "\" data-title=\""
+    + escapeExpression(((helper = (helper = helpers.name || (depth0 != null ? depth0.name : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"name","hash":{},"data":data}) : helper)))
+    + "\" class=\"chan "
+    + escapeExpression(((helper = (helper = helpers.type || (depth0 != null ? depth0.type : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"type","hash":{},"data":data}) : helper)))
+    + "\">\n	<span class=\"badge\" data-count=\""
+    + escapeExpression(((helper = (helper = helpers.unread || (depth0 != null ? depth0.unread : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"unread","hash":{},"data":data}) : helper)))
+    + "\">";
+  stack1 = helpers['if'].call(depth0, (depth0 != null ? depth0.unread : depth0), {"name":"if","hash":{},"fn":this.program(2, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  return buffer + "</span>\n	<span class=\"close\"></span>\n	<span class=\"name\">"
+    + escapeExpression(((helper = (helper = helpers.name || (depth0 != null ? depth0.name : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"name","hash":{},"data":data}) : helper)))
+    + "</span>\n</div>\n";
+},"2":function(depth0,helpers,partials,data) {
+  var helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression;
+  return escapeExpression(((helper = (helper = helpers.unread || (depth0 != null ? depth0.unread : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"unread","hash":{},"data":data}) : helper)));
+  },"compiler":[6,">= 2.0.0-beta.1"],"main":function(depth0,helpers,partials,data) {
+  var stack1, buffer = "";
+  stack1 = helpers.each.call(depth0, (depth0 != null ? depth0.channels : depth0), {"name":"each","hash":{},"fn":this.program(1, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  return buffer;
+},"useData":true});
+templates['chat'] = template({"1":function(depth0,helpers,partials,data) {
+  var stack1, helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression, buffer = "<div id=\"chan-"
+    + escapeExpression(((helper = (helper = helpers.id || (depth0 != null ? depth0.id : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"id","hash":{},"data":data}) : helper)))
+    + "\" data-title=\""
+    + escapeExpression(((helper = (helper = helpers.name || (depth0 != null ? depth0.name : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"name","hash":{},"data":data}) : helper)))
+    + "\" data-id=\""
+    + escapeExpression(((helper = (helper = helpers.id || (depth0 != null ? depth0.id : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"id","hash":{},"data":data}) : helper)))
+    + "\" data-type=\""
+    + escapeExpression(((helper = (helper = helpers.type || (depth0 != null ? depth0.type : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"type","hash":{},"data":data}) : helper)))
+    + "\" class=\"chan "
+    + escapeExpression(((helper = (helper = helpers.type || (depth0 != null ? depth0.type : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"type","hash":{},"data":data}) : helper)))
+    + "\">\n	<div class=\"header\">\n		<button class=\"lt\"></button>\n		<button class=\"rt\"></button>\n		<div class=\"right\">\n			<button class=\"button close\">\n";
+  stack1 = ((helpers.equal || (depth0 && depth0.equal) || helperMissing).call(depth0, (depth0 != null ? depth0.type : depth0), "lobby", {"name":"equal","hash":{},"fn":this.program(2, data),"inverse":this.program(4, data),"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  buffer += "			</button>\n		</div>\n		<span class=\"title\">"
+    + escapeExpression(((helper = (helper = helpers.name || (depth0 != null ? depth0.name : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"name","hash":{},"data":data}) : helper)))
+    + "</span>\n		<span class=\"topic\">";
+  stack1 = ((helpers.parse || (depth0 && depth0.parse) || helperMissing).call(depth0, (depth0 != null ? depth0.topic : depth0), {"name":"parse","hash":{},"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  buffer += "</span>\n	</div>\n	<div class=\"chat\">\n		<div class=\"show-more ";
+  stack1 = ((helpers.equal || (depth0 && depth0.equal) || helperMissing).call(depth0, ((stack1 = (depth0 != null ? depth0.messages : depth0)) != null ? stack1.length : stack1), 100, {"name":"equal","hash":{},"fn":this.program(9, data),"inverse":this.noop,"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  return buffer + "\">\n			<button class=\"show-more-button\" data-id=\""
+    + escapeExpression(((helper = (helper = helpers.id || (depth0 != null ? depth0.id : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"id","hash":{},"data":data}) : helper)))
+    + "\">\n				Show more\n			</button>\n		</div>\n		<div class=\"messages\">\n			"
+    + escapeExpression(((helpers.partial || (depth0 && depth0.partial) || helperMissing).call(depth0, "msg", {"name":"partial","hash":{},"data":data})))
+    + "\n		</div>\n	</div>\n	<aside class=\"sidebar\">\n		<div class=\"users\">\n			"
+    + escapeExpression(((helpers.partial || (depth0 && depth0.partial) || helperMissing).call(depth0, "user", {"name":"partial","hash":{},"data":data})))
+    + "\n		</div>\n	</aside>\n</div>\n";
+},"2":function(depth0,helpers,partials,data) {
+  return "					Disconnect\n";
+  },"4":function(depth0,helpers,partials,data) {
+  var stack1, helperMissing=helpers.helperMissing, buffer = "";
+  stack1 = ((helpers.equal || (depth0 && depth0.equal) || helperMissing).call(depth0, (depth0 != null ? depth0.type : depth0), "query", {"name":"equal","hash":{},"fn":this.program(5, data),"inverse":this.program(7, data),"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  return buffer;
+},"5":function(depth0,helpers,partials,data) {
+  return "						Close\n";
+  },"7":function(depth0,helpers,partials,data) {
+  return "						Leave\n";
+  },"9":function(depth0,helpers,partials,data) {
+  return "show";
+  },"compiler":[6,">= 2.0.0-beta.1"],"main":function(depth0,helpers,partials,data) {
+  var stack1, buffer = "";
+  stack1 = helpers.each.call(depth0, (depth0 != null ? depth0.channels : depth0), {"name":"each","hash":{},"fn":this.program(1, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  return buffer;
+},"useData":true});
+templates['msg'] = template({"1":function(depth0,helpers,partials,data) {
+  var stack1, helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression, buffer = "<div class=\"msg "
+    + escapeExpression(((helper = (helper = helpers.type || (depth0 != null ? depth0.type : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"type","hash":{},"data":data}) : helper)))
+    + " ";
+  stack1 = helpers['if'].call(depth0, (depth0 != null ? depth0.self : depth0), {"name":"if","hash":{},"fn":this.program(2, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  buffer += "\">\n	<span class=\"time\">\n		"
+    + escapeExpression(((helpers.tz || (depth0 && depth0.tz) || helperMissing).call(depth0, (depth0 != null ? depth0.time : depth0), {"name":"tz","hash":{},"data":data})))
+    + "\n	</span>\n	<span class=\"from\">\n";
+  stack1 = helpers['if'].call(depth0, (depth0 != null ? depth0.from : depth0), {"name":"if","hash":{},"fn":this.program(4, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  buffer += "	</span>\n	<span class=\"text\">\n		<em class=\"type\">"
+    + escapeExpression(((helper = (helper = helpers.type || (depth0 != null ? depth0.type : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"type","hash":{},"data":data}) : helper)))
+    + "</em>\n";
+  stack1 = ((helpers.equal || (depth0 && depth0.equal) || helperMissing).call(depth0, (depth0 != null ? depth0.type : depth0), "toggle", {"name":"equal","hash":{},"fn":this.program(6, data),"inverse":this.program(9, data),"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  return buffer + "	</span>\n</div>\n";
+},"2":function(depth0,helpers,partials,data) {
+  return "self";
+  },"4":function(depth0,helpers,partials,data) {
+  var helper, helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression, functionType="function";
+  return "		<button class=\"user\" style=\"color: #"
+    + escapeExpression(((helpers.stringcolor || (depth0 && depth0.stringcolor) || helperMissing).call(depth0, (depth0 != null ? depth0.from : depth0), {"name":"stringcolor","hash":{},"data":data})))
+    + "\">"
+    + escapeExpression(((helper = (helper = helpers.mode || (depth0 != null ? depth0.mode : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"mode","hash":{},"data":data}) : helper)))
+    + escapeExpression(((helper = (helper = helpers.from || (depth0 != null ? depth0.from : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"from","hash":{},"data":data}) : helper)))
+    + "</button>\n";
+},"6":function(depth0,helpers,partials,data) {
+  var stack1, helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression, buffer = "			<div class=\"force-newline\">\n				<button id=\"toggle-"
+    + escapeExpression(((helper = (helper = helpers.id || (depth0 != null ? depth0.id : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"id","hash":{},"data":data}) : helper)))
+    + "\" class=\"toggle-button\">···</button>\n			</div>\n";
+  stack1 = helpers['if'].call(depth0, (depth0 != null ? depth0.toggle : depth0), {"name":"if","hash":{},"fn":this.program(7, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  return buffer;
+},"7":function(depth0,helpers,partials,data) {
+  var helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression;
+  return "				"
+    + escapeExpression(((helpers.partial || (depth0 && depth0.partial) || helperMissing).call(depth0, "toggle", {"name":"partial","hash":{},"data":data})))
+    + "\n";
+},"9":function(depth0,helpers,partials,data) {
+  var stack1, helperMissing=helpers.helperMissing, buffer = "			";
+  stack1 = ((helpers.parse || (depth0 && depth0.parse) || helperMissing).call(depth0, (depth0 != null ? depth0.text : depth0), {"name":"parse","hash":{},"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  return buffer + "\n";
+},"compiler":[6,">= 2.0.0-beta.1"],"main":function(depth0,helpers,partials,data) {
+  var stack1, buffer = "";
+  stack1 = helpers.each.call(depth0, (depth0 != null ? depth0.messages : depth0), {"name":"each","hash":{},"fn":this.program(1, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  return buffer;
+},"useData":true});
+templates['network'] = template({"1":function(depth0,helpers,partials,data) {
+  var helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression;
+  return "<section id=\"network-"
+    + escapeExpression(((helper = (helper = helpers.id || (depth0 != null ? depth0.id : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"id","hash":{},"data":data}) : helper)))
+    + "\" class=\"network\" data-id=\""
+    + escapeExpression(((helper = (helper = helpers.id || (depth0 != null ? depth0.id : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"id","hash":{},"data":data}) : helper)))
+    + "\" data-nick=\""
+    + escapeExpression(((helper = (helper = helpers.nick || (depth0 != null ? depth0.nick : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"nick","hash":{},"data":data}) : helper)))
+    + "\">\n	"
+    + escapeExpression(((helpers.partial || (depth0 && depth0.partial) || helperMissing).call(depth0, "chan", {"name":"partial","hash":{},"data":data})))
+    + "\n</section>\n";
+},"compiler":[6,">= 2.0.0-beta.1"],"main":function(depth0,helpers,partials,data) {
+  var stack1, buffer = "";
+  stack1 = helpers.each.call(depth0, (depth0 != null ? depth0.networks : depth0), {"name":"each","hash":{},"fn":this.program(1, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  return buffer;
+},"useData":true});
+templates['toggle'] = template({"1":function(depth0,helpers,partials,data) {
+  var stack1, helperMissing=helpers.helperMissing, buffer = "<div class=\"toggle-content\">\n";
+  stack1 = ((helpers.equal || (depth0 && depth0.equal) || helperMissing).call(depth0, (depth0 != null ? depth0.type : depth0), "image", {"name":"equal","hash":{},"fn":this.program(2, data),"inverse":this.program(4, data),"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  return buffer + "</div>\n";
+},"2":function(depth0,helpers,partials,data) {
+  var helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression;
+  return "		<a href=\""
+    + escapeExpression(((helper = (helper = helpers.link || (depth0 != null ? depth0.link : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"link","hash":{},"data":data}) : helper)))
+    + "\" target=\"_blank\">\n			<img src=\""
+    + escapeExpression(((helper = (helper = helpers.link || (depth0 != null ? depth0.link : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"link","hash":{},"data":data}) : helper)))
+    + "\">\n		</a>\n";
+},"4":function(depth0,helpers,partials,data) {
+  var stack1, helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression, buffer = "		<a href=\""
+    + escapeExpression(((helper = (helper = helpers.link || (depth0 != null ? depth0.link : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"link","hash":{},"data":data}) : helper)))
+    + "\" target=\"_blank\">\n";
+  stack1 = helpers['if'].call(depth0, (depth0 != null ? depth0.thumb : depth0), {"name":"if","hash":{},"fn":this.program(5, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  // 【再修正】ブラウザが実際に使うのは、このコンパイル済みテンプレートで、client/views/toggle.tpl は読まれない。
+  // 修正コードでは toggle.tpl だけを {{head}} に直し、このファイルは元の {{{head}}} のコンパイル結果（head をエスケープせずに連結）のままだった。
+  // 修正済みの toggle.tpl を、元と同じ handlebars 2.0.0（Gruntfile の build と同じコマンド）でコンパイルした結果に置き換え、
+  // リンク先ページの title（head）を escapeExpression（& < > " ' ` をエスケープ）に通してから出力する。
+  return buffer + "			<div class=\"head\">"
+    + escapeExpression(((helper = (helper = helpers.head || (depth0 != null ? depth0.head : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"head","hash":{},"data":data}) : helper)))
+    + "</div>\n			<div class=\"body\">\n				"
+    + escapeExpression(((helper = (helper = helpers.body || (depth0 != null ? depth0.body : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"body","hash":{},"data":data}) : helper)))
+    + "\n			</div>\n		</a>\n";
+},"5":function(depth0,helpers,partials,data) {
+  var helper, functionType="function", helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression;
+  return "				<img src=\""
+    + escapeExpression(((helper = (helper = helpers.thumb || (depth0 != null ? depth0.thumb : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"thumb","hash":{},"data":data}) : helper)))
+    + "\" class=\"thumb\">\n";
+},"compiler":[6,">= 2.0.0-beta.1"],"main":function(depth0,helpers,partials,data) {
+  var stack1, helper, options, functionType="function", helperMissing=helpers.helperMissing, blockHelperMissing=helpers.blockHelperMissing, buffer = "";
+  stack1 = ((helper = (helper = helpers.toggle || (depth0 != null ? depth0.toggle : depth0)) != null ? helper : helperMissing),(options={"name":"toggle","hash":{},"fn":this.program(1, data),"inverse":this.noop,"data":data}),(typeof helper === functionType ? helper.call(depth0, options) : helper));
+  if (!helpers.toggle) { stack1 = blockHelperMissing.call(depth0, stack1, options); }
+  if (stack1 != null) { buffer += stack1; }
+  return buffer;
+},"useData":true});
+templates['user'] = template({"1":function(depth0,helpers,partials,data) {
+  var stack1, helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression;
+  return "<div class=\"count\">\n	<input class=\"search\" placeholder=\""
+    + escapeExpression(((helpers.users || (depth0 && depth0.users) || helperMissing).call(depth0, ((stack1 = (depth0 != null ? depth0.users : depth0)) != null ? stack1.length : stack1), {"name":"users","hash":{},"data":data})))
+    + "\">\n</div>\n";
+},"3":function(depth0,helpers,partials,data) {
+  return "";
+},"5":function(depth0,helpers,partials,data) {
+  var stack1, helper, helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression, functionType="function", buffer = "";
+  stack1 = ((helpers.diff || (depth0 && depth0.diff) || helperMissing).call(depth0, (depth0 != null ? depth0.mode : depth0), {"name":"diff","hash":{},"fn":this.program(6, data),"inverse":this.noop,"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  return buffer + "			<button class=\"user\" style=\"color: #"
+    + escapeExpression(((helpers.stringcolor || (depth0 && depth0.stringcolor) || helperMissing).call(depth0, (depth0 != null ? depth0.name : depth0), {"name":"stringcolor","hash":{},"data":data})))
+    + "\">"
+    + escapeExpression(((helper = (helper = helpers.mode || (depth0 != null ? depth0.mode : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"mode","hash":{},"data":data}) : helper)))
+    + escapeExpression(((helper = (helper = helpers.name || (depth0 != null ? depth0.name : depth0)) != null ? helper : helperMissing),(typeof helper === functionType ? helper.call(depth0, {"name":"name","hash":{},"data":data}) : helper)))
+    + "</button>\n";
+},"6":function(depth0,helpers,partials,data) {
+  var stack1, helperMissing=helpers.helperMissing, escapeExpression=this.escapeExpression, buffer = "";
+  stack1 = helpers.unless.call(depth0, (data && data.first), {"name":"unless","hash":{},"fn":this.program(7, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  return buffer + "			<div class=\"user-mode "
+    + escapeExpression(((helpers.modes || (depth0 && depth0.modes) || helperMissing).call(depth0, (depth0 != null ? depth0.mode : depth0), {"name":"modes","hash":{},"data":data})))
+    + "\">\n";
+},"7":function(depth0,helpers,partials,data) {
+  return "				</div>\n";
+  },"compiler":[6,">= 2.0.0-beta.1"],"main":function(depth0,helpers,partials,data) {
+  var stack1, helperMissing=helpers.helperMissing, buffer = "";
+  stack1 = helpers['if'].call(depth0, ((stack1 = (depth0 != null ? depth0.users : depth0)) != null ? stack1.length : stack1), {"name":"if","hash":{},"fn":this.program(1, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  buffer += "<div class=\"names\">\n	<div class=\"inner\">\n		";
+  stack1 = ((helpers.diff || (depth0 && depth0.diff) || helperMissing).call(depth0, "reset", {"name":"diff","hash":{},"fn":this.program(3, data),"inverse":this.noop,"data":data}));
+  if (stack1 != null) { buffer += stack1; }
+  buffer += "\n";
+  stack1 = helpers.each.call(depth0, (depth0 != null ? depth0.users : depth0), {"name":"each","hash":{},"fn":this.program(5, data),"inverse":this.noop,"data":data});
+  if (stack1 != null) { buffer += stack1; }
+  return buffer + "		</div>\n	</div>\n</div>\n";
+},"useData":true});
+})();
+```
+
+---
