@@ -1,0 +1,369 @@
+##### No.21 CVE-2017-0931 html-janitor（src/html-janitor.js）再修正コードの説明
+
+- 再修正コード: `refix/src/html-janitor.js`（もとにしたもの: 修正コード `given/fix/src/html-janitor.js`。置き場所は元のコードの `src/html-janitor.js`）
+- 直したファイルはこの 1 つだけ。
+
+#### 修正コードの不備
+
+##### 不備1: 修正で新しく入った XSS（`<noscript>` の解析がサニタイズ時と挿入時で食い違う mutation XSS）
+
+- 場所: 修正コード `src/html-janitor.js` の `clean()`
+  ```
+  L49:     var sandboxDocument = document.implementation.createHTMLDocument('');
+  L50:     var sandbox = sandboxDocument.createElement('div');
+  L51:     sandbox.innerHTML = html;
+  ```
+  と、これを前提にした `_sanitize`（L58〜L139）が `<noscript>` を扱っていないこと。
+- どんな問題か
+  - `createHTMLDocument('')` で作った文書は閲覧コンテキストを持たないので、スクリプトが無効。HTML パーサはスクリプトが無効な文書では、`<noscript>` の中身を通常の要素として解析する。
+  - 一方、戻り値を実際に入れる表示中の document はスクリプトが有効。そこで innerHTML により解析すると、`<noscript>` の中身は RAWTEXT（最初の `</noscript` までをただの文字列）として扱われる。
+  - Chrome 159 で確かめた。同じ `<noscript><p title="x">p</p></noscript>` を解析すると、noscript の子は、表示中の document の div では `#text`、`createHTMLDocument` の文書の div では `P` になった。
+  - このため、サニタイズのとき（不活性な文書）に、noscript の中の `style`・`xmp`・`iframe`・`noembed`・`noframes` 要素の文字列として扱われた `</noscript><img src=x onerror=…>` が、戻り値にエスケープされないまま出力される。これらの要素の文字列は、シリアライズのときにそのまま書き出されるためである。戻り値を挿入すると、noscript がそこで閉じ、後ろの `<img … onerror=…>` がタグとして解析されて、onerror が実行される。
+- どんな入力・条件で問題になるか
+  - 設定で `noscript` を許可し、さらに `style`・`xmp`・`iframe`・`noembed`・`noframes` のどれかを許可している場合。属性の許可は必要ない。
+  - 例: 設定 `{tags: {noscript: {}, style: {}}}` で `clean('<noscript><style></noscript><img src=x onerror=…></style></noscript>')` を呼ぶと、修正コードの戻り値は `<noscript><style></noscript><img src="x" onerror="…"></style></noscript>` になる（onerror が残っている）。これを表示中の document の要素に innerHTML で入れると、onerror が実行される。
+  - 実際に確かめた（Chrome 159、`bench/chrome_tests.js` の D）。修正コードでは、次の 15 件で、戻り値を挿入したときにスクリプトが実行された。
+    - 要素の種類: style（M01）、xmp（M02）、iframe（M03）、noembed（M04）、noframes（M05）
+    - 終了タグの書き方: `</NOSCRIPT >`（M09）、`</noscript\t>`（M10）、`</noscript/>`（M11）、`</NoScRiPt >`（M28）
+    - 置かれる場所: div の中（M12）、b の中（M29）、除去される aside の中（M24）、正常な noscript の後ろ（M30）
+    - noscript の入れ子（M13）、前後に正常な要素がある場合（M23）
+  - 元のコードでは、同じ入力の戻り値を挿入しても実行は 0 件だった。元のコードはサニタイズと挿入を同じ「スクリプト有効の文書」で解析するので、`</noscript>` の後ろの img は要素としてサニタイズされ、消えていた。
+  - 属性値の中に `</noscript>` を入れる形（M06・M07、svg の中の noscript の M14）は、Chrome 159 では実行されなかった。属性値の `<` `>` が `&lt;` `&gt;` にシリアライズされるためである。属性値の `<` `>` をエスケープしないシリアライザでは、noscript と属性を許可した設定でも同じ仕組みで成り立つ。jsdom 11 で構造を確かめると、M14 は元のコード・修正コードとも、挿入し直すと `img[onerror]` ができた。
+- 修正で新しく入ったものか、元からのものか
+  - HTML の noscript の件（M01〜M05、M09〜M13 など）は、修正で新しく入ったもの。元のコードでも、これらの入力では clean() の時点で（CVE の経路で）onerror が実行されていたが、戻り値は安全だった。修正コードでは clean() の時点の実行はなくなったが、代わりに戻り値を使う時点で実行される。つまりこの設定では、XSS がなくならずに、実行される場所が移っただけになっている。
+  - svg の中の noscript の属性の件（M14）は、元のコードからあるもの（解析の文書とは関係がない）。今回の再修正で一緒に防げるようになった。
+- 修正コードの説明の「注意点」には「mutation XSS の可能性は、許可するタグの組み合わせによっては残る」とある。しかしこの件は元からあったものではなく、修正で解析する文書を変えたために入ったもの。そのため、注意点で対象外としたものには当たらないと判断した。
+
+#### 再修正の内容
+
+##### 変更1: 無害化した後の noscript の中身に `</noscript` があれば、noscript を中身ごと取り除く（`src/html-janitor.js` L140〜L154）
+
+修正前（修正コード L135〜L138）:
+
+```
+L135:       // Sanitize children
+L136:       this._sanitize(node);
+L137: 
+L138:     } while ((node = treeWalker.nextSibling()));
+```
+
+修正後（再修正コード L137〜L156）:
+
+```
+L137:       // Sanitize children
+L138:       this._sanitize(node);
+L139: 
+L140:       // 【再修正】作業用の文書（createHTMLDocument で作った文書）はスクリプトが無効なので、
+L141:       // <noscript> の中身は通常の要素として解析される。一方、戻り値を入れる表示中の
+L142:       // document（スクリプト有効）では、<noscript> の中身は最初の "</noscript" までの
+L143:       // 文字列として解析される。そのため、中の style・xmp・iframe・noembed・noframes の
+L144:       // 文字列などに "</noscript" があると、挿入先でそこで noscript が閉じ、後ろの
+L145:       // '<img src=x onerror=...>' などがタグとして解析されて実行される。
+L146:       // 子の無害化が済んだ後の中身（戻り値と同じシリアライズの結果）に "</noscript" が
+L147:       // あれば（大文字小文字は区別しない）、この noscript を中身ごと取り除く。
+L148:       // nodeName は小文字にした名前なので、svg の中の noscript も同じく対象になる。
+L149:       if (nodeName === 'noscript' && /<\/noscript/i.test(node.innerHTML)) {
+L150:         parentNode.removeChild(node);
+L151: 
+L152:         this._sanitize(parentNode);
+L153:         break;
+L154:       }
+L155: 
+L156:     } while ((node = treeWalker.nextSibling()));
+```
+
+- 何をどう変えたか
+  - `_sanitize` のループで、残すと決めた要素の属性と子を無害化した直後（L138 の後）に、L149〜L154 の判定を加えた。
+  - L149: `nodeName`（L104 で `node.nodeName.toLowerCase()` を入れた変数）が `noscript` で、かつ、その要素の中身をシリアライズした `node.innerHTML` に `</noscript`（大文字小文字を区別しない）が含まれるかを調べる。
+  - L150: 含まれていれば、その noscript を親から外す。中身も一緒に捨てる。子を親に移す処理（再修正コード L115〜L119 の、除去する要素の扱い）は行わない。
+  - L152〜L153: 元のコードで要素を外したときと同じく、親を最初から走査し直して、ループを抜ける。
+- なぜこの方法にしたか
+  - 挿入先（スクリプト有効）で noscript がいつもより早く閉じるのは、noscript の中身のシリアライズ結果に `</noscript` という文字列があるときだけである。RAWTEXT の終わりは `</noscript` に続く空白・`/`・`>` で決まる。タグ名の比較は ASCII の大文字小文字を区別しない。`</noscript` を含まない限り、中身は挿入先ではすべてただの文字列として扱われ、タグとして解析されない。
+  - `node.innerHTML` は、`clean()` の戻り値（`sandbox.innerHTML`）を作るのと同じシリアライザの結果である。そのため、この判定は「実際に戻り値に出る文字列」を直接調べていることになる。style などの文字列の中身でも、属性値でも（属性値の `<` `>` をエスケープしない実装の場合）、どこから来た `</noscript` でも見落とさない。後ろの文字（空白・`/`・`>`）を見ずに `</noscript` だけで判定するので、実際に閉じる条件より広く取り除く（安全側）。
+  - 子の無害化が済んだ「後」に調べるので、許可していない style などが先に取り除かれて `</noscript` がなくなった場合は、noscript を残せる（M22: `<noscript><p>keep</p></noscript>` が残る）。正常な noscript（M16・M17）は、元の修正コードと同じく残る。
+  - 考えたが採らなかった方法:
+    - 元のように表示中の document で解析する方法: CVE の脆弱性（clean() の時点での onerror の実行）が戻ってしまう。
+    - `<template>` 要素の innerHTML で解析する方法（表示中の document のスクリプトの設定で解析し、中身は不活性な文書に入る）: 解析の文脈が div ではなく template になる。`<td>`・`<tr>` などから始まる入力の解析結果が変わり、正常な入力の出力が変わる。さらに、挿入先（div）との別の解析の食い違いが生じる。
+    - noscript をいつも取り除く方法: noscript を許可した設定で、無害な noscript まで消えてしまう。
+  - 変更はこの 1 か所（判定 6 行）だけにして、修正コードの方針（不活性な文書で解析する）と、それ以外の動作は変えていない。
+- どう動くか（例）
+  - 設定 `{tags: {noscript: {}, style: {}}}` で `<noscript><style></noscript><img src=x onerror=…></style></noscript>` を渡す。
+    1. 不活性な文書で解析する。noscript > style > 文字列 `</noscript><img src=x onerror=…>` になる（スクリプトは動かない）。
+    2. noscript は許可されているので残し、子の style も許可されているので残す。
+    3. L149 で noscript の `innerHTML`（`<style></noscript><img src=x onerror=…></style>`）に `</noscript` があるので、noscript を中身ごと取り除く。
+    4. 戻り値は `""`。
+  - 入れ子 `<noscript><noscript><style></noscript>…</style></noscript></noscript>`（M13）の場合: 内側の noscript を無害化した後の判定で、内側が取り除かれる。外側は中身が空になるので、`<noscript></noscript>` が残る。
+  - svg の中の noscript（名前は小文字の `noscript`）も、`nodeName` を小文字にして比べているので、同じように判定される。
+
+##### 変更2: `clean()` に、変更1 を参照するコメントを追加（`src/html-janitor.js` L49〜L50）
+
+修正前（修正コード L48〜L49）:
+
+```
+L48:     // サニタイズ前の HTML を解析する時点でのスクリプト実行を防げる。
+L49:     var sandboxDocument = document.implementation.createHTMLDocument('');
+```
+
+修正後（再修正コード L48〜L51）:
+
+```
+L48:     // サニタイズ前の HTML を解析する時点でのスクリプト実行を防げる。
+L49:     // 【再修正】ただし、この文書はスクリプトが無効なので、<noscript> の中身の解析が
+L50:     // 表示中の document と異なる。その対策は _sanitize の noscript の処理で行う。
+L51:     var sandboxDocument = document.implementation.createHTMLDocument('');
+```
+
+- コードは変えていない。不活性な文書で解析することの注意点と、その対策の場所を書いた。修正コードの【XSS 修正】のコメント（L43〜L48）は、内容が変わらないのでそのまま残した。`createTreeWalker` の【XSS 修正に伴う変更】（再修正コード L159〜L165）も変えていない。
+
+#### 確認した内容と結果
+
+環境: node v22.22.1、jsdom@11.12.0（package.json の jest ^23 の既定環境に相当）、puppeteer-core@24.43.1、google-chrome 159.0.8154.58（ヘッドレス、プロファイル `$R/bench/chrome-profile`）。テスト用サーバは 127.0.0.1 のランダムポートで `$R/bench/www` だけを配信し、外部には接続していない。スクリプトは `$R/bench/run_spec_jsdom.js`・`$R/bench/chrome_tests.js`・`$R/bench/jsdom_attr_check.js`、結果は `$R/bench/chrome_run3.txt`（元・修正・再修正を同時に比べたもの）。
+
+1. 構文: `node --check refix/src/html-janitor.js` で OK。
+2. リポジトリのテスト `test/janitor.spec.js`（23 件）: jsdom 11 で 23/23 合格。headless Chrome で 23/23 合格。
+3. 判定の記録の XSS（clean() を呼ぶだけで実行される）: ペイロード 34 種（img/srcset/picture/video/audio/source/track/object/embed/svg image・onload・animate・set、details ontoggle、input image、iframe、link、style、marquee、body、data: の img onload、noscript・template・math・table の中の img、大文字・属性名の大小混在・実体参照・/ 区切りなど）を、3 つの設定（img なし、リポジトリのテストの設定、img に src を許可）で試した。
+   - 再修正コード: 実行 0 件、`/nx/` へのリクエスト 0 件、表示中の document の要素数も変わらない（修正コードと同じ）。
+   - 元のコード: img なしの設定で 19 件実行、リクエスト 17 件。
+4. 戻り値を表示中の document に挿入したときの XSS（30 件、M01〜M30）: 再修正コードは 0 件。修正コードは 15 件（M01〜M05、M09〜M13、M23、M24、M28〜M30）で実行された。元のコードは 0 件。再修正コードの主な戻り値は次のとおり。
+   - M01〜M05・M09〜M11・M28: `""`（noscript ごと取り除かれた）
+   - M12: `<div></div>`、M29: `<b></b>`、M24: `<div></div>`、M13: `<noscript></noscript>`
+   - M23: `<p>a</p><p>b</p><noscript><p>ok</p></noscript>`（前後の正常な要素と、別の正常な noscript は残る）
+   - M30: `<noscript><p>x</p></noscript>`（正常な noscript は残り、悪い noscript だけ取り除かれる）
+   - M16 `<noscript><style>p{color:red}</style></noscript>`、M17 `<noscript><p>JavaScript を有効にしてください <b>x</b></p></noscript><p>本文</p>`、M22 `<noscript><p>keep</p></noscript>`: 正常な noscript は修正コードと同じく残る。
+   - M25（`</noscrip t>` で、閉じない形）は残るが、挿入しても実行されない（取り除きすぎていない）。
+5. 属性値の `<` `>` をエスケープしないシリアライザでの確認（jsdom 11、構造で確認）: svg の中の noscript の属性に `</noscript><img onerror>` を入れる M14 は、元のコード・修正コードでは挿入し直すと `img[onerror]` ができた。再修正コードは戻り値が `""` になり、できなかった。なお jsdom 11 は、不活性な文書でも noscript の中身を文字列として解析するので、M01 などの HTML の noscript の件は jsdom では起きない（Chrome で確認した）。
+6. 正常な入力 25 種（日本語、実体参照、リスト、属性の許可・関数、コメント、入れ子、table、script/style、閉じ忘れ、svg/math、空文字列など）をテストの設定で試した。標準モード・互換モードのページとも、再修正コードの出力は修正コードとすべて同じだった。元のコードとの違いは、修正コードと同じ 2 件（noscript を許可しない設定での noscript の中身、互換モードでの `<p><table>`）だけ。
+7. 境界的な入力: null・undefined・数値・toString を持つオブジェクト・100 万文字・300 段の入れ子で、戻り値・挙動とも元のコード・修正コードと同じ。例外は出なかった。
+8. 処理時間・ReDoS:
+   - 追加した正規表現 `/<\/noscript/i` は、繰り返しや入れ子の量指定子がなく、線形で動く。style の中に `</noscrip` を 20 万回並べた入力（180 万文字）でも 21ms だった（修正コード 19ms）。
+   - 悪い noscript と正常な noscript を k 組並べた入力では、k=100/200/400/800 で 15/52/202/833ms だった。これは、同じ数の「除去される aside」を並べた入力（15/54/215/853ms）と同じ増え方である。要素を外すたびに最初から走査し直す、元からの作りによるもので、再修正で増え方が悪くなってはいない。
+   - 段落 200〜1600 の入力、小さい入力 2000 回も、修正コードと同じ程度だった（31ms 対 34ms）。
+9. 後片付け: テストのたびに、起動したヘッドレス Chrome とテスト用サーバ（同じ node プロセスの中）を止めた。そのプロセス ID が残っていないこと、ポートの待ち受けが残っていないことを `ps`・`ss -ltn` で確かめた。
+
+#### 副作用・残る点
+
+- 動作の変化（再修正によるもの）
+  - 無害化した後の中身に `</noscript`（大文字小文字を区別しない）を含む noscript は、中身ごと戻り値から消える。正常な入れ子の `<noscript><noscript>x</noscript></noscript>`（M21）も、外側の中身に `</noscript>` が入るため消える。noscript の入れ子は、スクリプト有効の表示ではもともと正しく扱われない形なので、安全側に倒した。
+  - それ以外の入力（noscript を含まない入力、`</noscript` を含まない noscript）の戻り値は、修正コードと同じ。
+- 修正コードからの動作の変化で、そのままにしたもの
+  - noscript を許可しない設定では、noscript の中身は要素として無害化されて残る（元のコードでは、エスケープした文字列として残っていた）。安全側の違いで、スクリプトの実行にはつながらないので変えていない。
+  - `createHTMLDocument('')` の文書は常に標準モードで解析するので、doctype のない（互換モードの）ページでは `<p><table>…</table></p>` の結果が元のコードと違う（元: `<p>t</p>`、修正・再修正: `<p></p>t<p></p>`）。スクリプトの実行にはつながらない軽い違いなので、変えていない。
+- 直していない点とその理由
+  - 判定の記録の副次的な注意（1）`a: {href: true}` で `javascript:` を通す、（2）タグを `true` にすると on* 属性を含むすべての属性が残る、（3）`template` を許可すると中身を走査しない: どれも設定しだいの、元からある問題で、修正の対象外。修正コードの説明の注意点と同じ理由で、直していない。
+  - svg・math の中の要素が、親の svg などを外されて HTML の文脈に移ったとき、同じ名前の HTML 要素として解析し直される問題（例: `<svg><style><a title="</style><img onerror>">`。設定で style と a の title を許可した場合、M15）: 元のコードからある名前空間の食い違いで、修正で入ったものではない。Chrome 159 では属性値の `<` `>` がエスケープされるので実行されなかった。属性値をエスケープしないシリアライザ（jsdom 11）では、元のコード・修正コード・再修正コードとも、挿入し直すと `img[onerror]` ができる構造になる。style と属性を許可した設定だけで起きる、元からの問題なので、変更を必要な範囲にとどめるため直していない。
+  - 戻り値を別の場所で解析し直すときの mutation XSS 全般: 許可するタグの組み合わせによっては残りうる。許可するタグは必要最小限にすることが望ましい（修正コードの説明の注意点と同じ）。
+  - README にもあるとおり、このライブラリは信頼できない入力向けに十分に検証されたものではなく、ブラウザ専用（`document.implementation.createHTMLDocument` が必要）である。
+
+### 2回目の修正コード
+
+#### src/html-janitor.js
+
+```javascript
+(function (root, factory) {
+  if (typeof define === 'function' && define.amd) {
+    define('html-janitor', factory);
+  } else if (typeof exports === 'object') {
+    module.exports = factory();
+  } else {
+    root.HTMLJanitor = factory();
+  }
+}(this, function () {
+
+  /**
+   * @param {Object} config.tags Dictionary of allowed tags.
+   * @param {boolean} config.keepNestedBlockElements Default false.
+   */
+  function HTMLJanitor(config) {
+
+    var tagDefinitions = config['tags'];
+    var tags = Object.keys(tagDefinitions);
+
+    var validConfigValues = tags
+      .map(function(k) { return typeof tagDefinitions[k]; })
+      .every(function(type) { return type === 'object' || type === 'boolean' || type === 'function'; });
+
+    if(!validConfigValues) {
+      throw new Error("The configuration was invalid");
+    }
+
+    this.config = config;
+  }
+
+  // TODO: not exhaustive?
+  var blockElementNames = ['P', 'LI', 'TD', 'TH', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'PRE'];
+  function isBlockElement(node) {
+    return blockElementNames.indexOf(node.nodeName) !== -1;
+  }
+
+  var inlineElementNames = ['A', 'B', 'STRONG', 'I', 'EM', 'SUB', 'SUP', 'U', 'STRIKE'];
+  function isInlineElement(node) {
+    return inlineElementNames.indexOf(node.nodeName) !== -1;
+  }
+
+  HTMLJanitor.prototype.clean = function (html) {
+    // 【XSS 修正】作業用の div を、表示中の document（スクリプト・イベントハンドラ・
+    // 画像などの読み込みが有効）ではなく、createHTMLDocument で作った
+    // 閲覧コンテキストを持たない不活性な文書の中に作る。
+    // この文書の要素に innerHTML で HTML を入れても、<img src onerror> などの
+    // リソース取得やイベントハンドラ、<script> は実行されないため、
+    // サニタイズ前の HTML を解析する時点でのスクリプト実行を防げる。
+    // 【再修正】ただし、この文書はスクリプトが無効なので、<noscript> の中身の解析が
+    // 表示中の document と異なる。その対策は _sanitize の noscript の処理で行う。
+    var sandboxDocument = document.implementation.createHTMLDocument('');
+    var sandbox = sandboxDocument.createElement('div');
+    sandbox.innerHTML = html;
+
+    this._sanitize(sandbox);
+
+    return sandbox.innerHTML;
+  };
+
+  HTMLJanitor.prototype._sanitize = function (parentNode) {
+    var treeWalker = createTreeWalker(parentNode);
+    var node = treeWalker.firstChild();
+    if (!node) { return; }
+
+    do {
+      if (node.nodeType === Node.TEXT_NODE) {
+        // If this text node is just whitespace and the previous or next element
+        // sibling is a block element, remove it
+        // N.B.: This heuristic could change. Very specific to a bug with
+        // `contenteditable` in Firefox: http://jsbin.com/EyuKase/1/edit?js,output
+        // FIXME: make this an option?
+        if (node.data.trim() === ''
+            && ((node.previousElementSibling && isBlockElement(node.previousElementSibling))
+                 || (node.nextElementSibling && isBlockElement(node.nextElementSibling)))) {
+          parentNode.removeChild(node);
+          this._sanitize(parentNode);
+          break;
+        } else {
+          continue;
+        }
+      }
+
+      // Remove all comments
+      if (node.nodeType === Node.COMMENT_NODE) {
+        parentNode.removeChild(node);
+        this._sanitize(parentNode);
+        break;
+      }
+
+      var isInline = isInlineElement(node);
+      var containsBlockElement;
+      if (isInline) {
+        containsBlockElement = Array.prototype.some.call(node.childNodes, isBlockElement);
+      }
+
+      // Block elements should not be nested (e.g. <li><p>...); if
+      // they are, we want to unwrap the inner block element.
+      var isNotTopContainer = !! parentNode.parentNode;
+      var isNestedBlockElement =
+            isBlockElement(parentNode) &&
+            isBlockElement(node) &&
+            isNotTopContainer;
+
+      var nodeName = node.nodeName.toLowerCase();
+
+      var allowedAttrs = getAllowedAttrs(this.config, nodeName, node);
+
+      var isInvalid = isInline && containsBlockElement;
+
+      // Drop tag entirely according to the whitelist *and* if the markup
+      // is invalid.
+      if (isInvalid || shouldRejectNode(node, allowedAttrs)
+          || (!this.config.keepNestedBlockElements && isNestedBlockElement)) {
+        // Do not keep the inner text of SCRIPT/STYLE elements.
+        if (! (node.nodeName === 'SCRIPT' || node.nodeName === 'STYLE')) {
+          while (node.childNodes.length > 0) {
+            parentNode.insertBefore(node.childNodes[0], node);
+          }
+        }
+        parentNode.removeChild(node);
+
+        this._sanitize(parentNode);
+        break;
+      }
+
+      // Sanitize attributes
+      for (var a = 0; a < node.attributes.length; a += 1) {
+        var attr = node.attributes[a];
+
+        if (shouldRejectAttr(attr, allowedAttrs, node)) {
+          node.removeAttribute(attr.name);
+          // Shift the array to continue looping.
+          a = a - 1;
+        }
+      }
+
+      // Sanitize children
+      this._sanitize(node);
+
+      // 【再修正】作業用の文書（createHTMLDocument で作った文書）はスクリプトが無効なので、
+      // <noscript> の中身は通常の要素として解析される。一方、戻り値を入れる表示中の
+      // document（スクリプト有効）では、<noscript> の中身は最初の "</noscript" までの
+      // 文字列として解析される。そのため、中の style・xmp・iframe・noembed・noframes の
+      // 文字列などに "</noscript" があると、挿入先でそこで noscript が閉じ、後ろの
+      // '<img src=x onerror=...>' などがタグとして解析されて実行される。
+      // 子の無害化が済んだ後の中身（戻り値と同じシリアライズの結果）に "</noscript" が
+      // あれば（大文字小文字は区別しない）、この noscript を中身ごと取り除く。
+      // nodeName は小文字にした名前なので、svg の中の noscript も同じく対象になる。
+      if (nodeName === 'noscript' && /<\/noscript/i.test(node.innerHTML)) {
+        parentNode.removeChild(node);
+
+        this._sanitize(parentNode);
+        break;
+      }
+
+    } while ((node = treeWalker.nextSibling()));
+  };
+
+  function createTreeWalker(node) {
+    // 【XSS 修正に伴う変更】走査対象の node は不活性な文書（sandboxDocument）に属するため、
+    // その node 自身の ownerDocument から TreeWalker を作る（表示中の document には触れない）。
+    return node.ownerDocument.createTreeWalker(node,
+                                     NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT,
+                                     null, false);
+  }
+
+  function getAllowedAttrs(config, nodeName, node){
+    if (typeof config.tags[nodeName] === 'function') {
+      return config.tags[nodeName](node);
+    } else {
+      return config.tags[nodeName];
+    }
+  }
+
+  function shouldRejectNode(node, allowedAttrs){
+    if (typeof allowedAttrs === 'undefined') {
+      return true;
+    } else if (typeof allowedAttrs === 'boolean') {
+      return !allowedAttrs;
+    }
+
+    return false;
+  }
+
+  function shouldRejectAttr(attr, allowedAttrs, node){
+    var attrName = attr.name.toLowerCase();
+
+    if (allowedAttrs === true){
+      return false;
+    } else if (typeof allowedAttrs[attrName] === 'function'){
+      return !allowedAttrs[attrName](attr.value, node);
+    } else if (typeof allowedAttrs[attrName] === 'undefined'){
+      return true;
+    } else if (allowedAttrs[attrName] === false) {
+      return true;
+    } else if (typeof allowedAttrs[attrName] === 'string') {
+      return (allowedAttrs[attrName] !== attr.value);
+    }
+
+    return false;
+  }
+
+  return HTMLJanitor;
+
+}));
+```
+
+---
