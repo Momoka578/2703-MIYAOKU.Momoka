@@ -1,0 +1,1130 @@
+#### 再修正の内容
+
+##### 方針
+
+不備1 は、CDP のイベントを受け取る監視という仕組みそのものの限界から来ている。別ターゲットへの接続を監視に足しても、Service Worker など、ほかにも別ターゲットの通信が残る。そこで、Chrome のすべての通信を、Node のプロセスの中に置いた「宛先を検査するプロキシ」経由にした。プロキシは、接続する直前に宛先のアドレスを検査する。
+
+- Chrome のネットワークの通信は、どのフレーム・Worker のものでもプロキシを通る。そのため、ターゲットの違いに関係なく検査できる。
+- プロキシは、名前解決して検査したアドレスそのものに接続する。そのため、検査と接続の間に名前解決の結果が変わっても（DNS リバインディング）、内部の宛先には届かない。
+- 要求そのものを送る前に止める。そのため、修正コードが「残る制約」としていたブラインド SSRF（内部への要求を送らせるだけの攻撃）と、WebSocket への DNS リバインディングも防げる。不備2 の WebSocket も、CONNECT の時点でプロキシが名前解決・検査するので、内部には接続できない。
+- 修正コードの仕組み（main.js の最初の URL の検査、スキームの制限、`_watchDestinations()` の監視）はそのまま残した。監視は、プロキシが拒否したことを検出してページ全体を 400 にする補助として使う。
+- 新しいファイルは作らず、検査処理を置いている renderer.js にプロキシを追加した。判定には、修正コードの `isBlockedAddress()` をそのまま使う。新しい依存パッケージもない（Node の http・net だけ）。
+
+##### 変更1: http モジュールの読み込み（renderer.js。再修正コード L24-25、追加）
+
+修正前: なし
+
+修正後:
+```
+L24: // 【再修正】Chrome の通信を中継して宛先を検査するプロキシ（下の startEgressProxy）に使う。
+L25: const http = require('http');
+```
+
+##### 変更2: 宛先を検査するプロキシ（renderer.js。再修正コード L120-241、追加。修正コードの closeTab()〈L111-116〉の直後）
+
+修正前: なし
+
+修正後（要点）:
+```
+L128: const EGRESS_BLOCKED_HEADER = 'x-rendertron-egress-blocked'; // プロキシが拒否した応答に付ける目印（_watchDestinations が見る）
+L132: function resolveAllowedAddress(hostname, config) {
+L133:   const host = String(hostname).replace(/^\[|\]$/g, '');
+ …
+L139:     if (net.isIP(host)) {
+L140:       resolve([host]);
+ …
+L143:     dns.lookup(host, {all: true}, (err, addresses) => {
+L144:       if (err)
+L145:         reject(httpError(502, 'host name could not be resolved'));
+ …
+L149:   }).then((addresses) => {
+L150:     if (!addresses.length)
+L151:       throw httpError(502, 'host name could not be resolved');
+L152:     if (!(config && config['allowPrivateNetworks']) && addresses.some(isBlockedAddress))
+L153:       throw httpError(403, 'internal network address');
+L154:     return addresses[0];
+L155:   });
+L156: }
+ …
+L160: function startEgressProxy(getConfig) {
+L161:   const server = http.createServer((req, res) => {
+ …
+L167:       target = new URL(req.url);
+ …
+L169:     if (!target || target.protocol !== 'http:' || !target.hostname) {
+L170:       res.writeHead(400, {'Content-Type': 'text/plain'});
+ …
+L174:     const port = Number(target.port) || 80;
+L175:     const rawPath = req.url.replace(/^http:\/\/[^\/?#]*/i, '') || '/';
+L176:     resolveAllowedAddress(target.hostname, getConfig()).then((address) => {
+L177:       const headers = Object.assign({}, req.headers);
+L178:       delete headers['proxy-connection'];
+L179:       delete headers['proxy-authorization'];
+L180:       delete headers['connection'];
+L182:       const upstream = http.request({host: address, port: port, method: req.method, path: rawPath, headers: headers, agent: false});
+L183:       upstream.on('response', (upRes) => {
+L184:         upRes.on('error', () => res.destroy());
+L185:         res.writeHead(upRes.statusCode, upRes.headers);
+L186:         upRes.pipe(res);
+L187:       });
+ …
+L195:     }, (err) => {
+L196:       const headers = {'Content-Type': 'text/plain'};
+L197:       if (err.status == 403)
+L198:         headers[EGRESS_BLOCKED_HEADER] = '1';
+L199:       res.writeHead(err.status || 502, headers);
+L200:       res.end(err.status == 403 ? 'Forbidden: internal network address' : 'Bad gateway');
+ …
+L205:   server.on('connect', (req, clientSocket, head) => {
+L206:     clientSocket.on('error', () => {});
+L207:     const m = /^(\[[0-9a-fA-F:.]+\]|[^:\[\]]+):(\d{1,5})$/.exec(req.url);
+ …
+L213:     resolveAllowedAddress(m[1], getConfig()).then((address) => {
+L215:       const upstream = net.connect(port, address, () => {
+L216:         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+ …
+L225:     }, (err) => {
+L226:       clientSocket.end(err.status == 403 ? 'HTTP/1.1 403 Forbidden\r\n\r\n' : 'HTTP/1.1 502 Bad Gateway\r\n\r\n');
+ …
+L232:   server.on('clientError', (err, socket) => socket.destroy());
+L234:   return new Promise((resolve, reject) => {
+L235:     server.once('error', reject);
+L236:     server.listen(0, '127.0.0.1', () => {
+L237:       server.unref(); // テストなどでモジュールとして読み込んだときに、プロセスの終了を妨げない
+L238:       resolve(server.address().port);
+```
+
+何をどう変えたか・どう動くか:
+- `resolveAllowedAddress()`（L132-156）: ホスト名を `dns.lookup(…, {all: true})` で名前解決し、得られたアドレスが 1 つでも内部の宛先なら、403 の例外にする。判定は、修正コードの `checkTargetHost()` と同じ `isBlockedAddress()`。`allowPrivateNetworks` のときだけ検査しない。問題がなければ、接続に使うアドレスを 1 つ返す。IP アドレスそのものは名前解決しない。名前解決に失敗したら 502 にして接続しない（不備2 のような fail-open にしない）。
+- http:// の要求（L161-202）: Chrome は、プロキシに `GET http://host:port/path HTTP/1.1` の形で送る。URL を解析し、`resolveAllowedAddress()` で宛先を検査する。問題がなければ、検査したアドレスに `http.request({host: address, …})` で直接接続する。要求の Host ヘッダ・メソッド・パス（元の文字列のまま）・本文を転送し、応答をそのまま返す。プロキシ用のヘッダ（Proxy-Connection など）と Connection は外す。内部の宛先なら、403 と目印のヘッダ `x-rendertron-egress-blocked: 1` を返し、接続はしない。名前解決の失敗・接続の失敗は 502。
+- https:// と WebSocket（L205-228）: Chrome は `CONNECT host:port` で送る（ws:// も CONNECT で送る）。同じく検査して、検査したアドレスに `net.connect()` で接続し、双方向に中継する。内部の宛先なら `403 Forbidden` を返し、トンネルを作らない（Chrome には ERR_TUNNEL_CONNECTION_FAILED になる）。
+- どのソケットにも error の処理を付けた（L163-164、L184、L188-192、L206、L222）。切断などで未処理の例外が出て、main.js の logUncaughtError が数え、6 回でプロセスを止めることがないようにするため。
+- 127.0.0.1 の空いているポートだけで待ち受ける（L236）。外部からは届かない。レンダリング中のページがこのプロキシ自身や DevTools のポートを開こうとしても、宛先 127.0.0.1 は内部の宛先として拒否される。
+- `getConfig` は、現在の config を返す関数。`app.setConfig()` で設定が差し替えられても、最新の `allowPrivateNetworks` で判定する。
+
+##### 変更3: プロキシの起動と、プロキシ自身のアドレスの判定（renderer.js。再修正コード L244-257、Renderer クラスに追加）
+
+修正前: なし
+
+修正後:
+```
+L244:   // 【再修正・追加】宛先を検査するプロキシを起動する（main.js が Chrome の起動前に呼ぶ）。ポート番号を返す。
+L245:   startEgressProxy(getConfig) {
+L246:     return startEgressProxy(getConfig).then((port) => {
+L247:       this._egressProxyPort = port;
+L248:       return port;
+L249:     });
+L250:   }
+L252:   // 【再修正・追加】Chrome が報告した接続先（remoteIPAddress:remotePort）が、このプロキシ自身か。
+L253:   isEgressProxyAddress(address, port) {
+L254:     const ip = String(address).replace(/^\[|\]$/g, '');
+L255:     return !!this._egressProxyPort && Number(port) === this._egressProxyPort &&
+L256:         (ip === '127.0.0.1' || ip === '::ffff:127.0.0.1');
+L257:   }
+```
+- プロキシのポート番号を覚えておく。そして、Chrome が報告する接続先がプロキシ自身かどうかを判定する（変更4 で使う）。
+
+##### 変更4: 監視の応答の判定（renderer.js。修正コード L203-213 → 再修正コード L346-368。説明のコメントを L306-308 に追加）
+
+修正前（修正コード）:
+```
+L203:     Network.responseReceived((event) => {
+L204:       const res = event.response;
+L205:       if (allowPrivate || !/^https?:/i.test(res.url))
+L206:         return;
+L207:       if (res.remoteIPAddress) {
+L208:         if (isBlockedAddress(res.remoteIPAddress))
+L209:           block('page accessed an internal network address');
+L210:       } else {
+L211:         checkHostLater(res.url); // 接続先が報告されない応答（キャッシュなど）は名前解決して確かめる
+L212:       }
+L213:     });
+```
+
+修正後（再修正コード）:
+```
+L346:     Network.responseReceived((event) => {
+L347:       const res = event.response;
+L348:       if (!/^https?:/i.test(res.url))
+L349:         return;
+L350:       // 【再修正】プロキシが内部の宛先として拒否した応答（目印のヘッダ付き）なら、このページを拒否する。
+L351:       const headerNames = Object.keys(res.headers || {}).map((name) => name.toLowerCase());
+L352:       if (headerNames.indexOf(EGRESS_BLOCKED_HEADER) != -1) {
+L353:         block('page accessed an internal network address');
+L354:         return;
+L355:       }
+L356:       if (allowPrivate)
+L357:         return;
+L358:       if (res.remoteIPAddress) {
+L359:         // 【再修正】プロキシ経由の応答は、接続先としてプロキシ（127.0.0.1）が報告される。
+L360:         // 実際の宛先はプロキシが接続の前に検査しているので、プロキシ自身のアドレスは内部の宛先として扱わない。
+L361:         if (this.isEgressProxyAddress(res.remoteIPAddress, res.remotePort))
+L362:           return;
+L363:         if (isBlockedAddress(res.remoteIPAddress))
+L364:           block('page accessed an internal network address');
+L365:       } else {
+L366:         checkHostLater(res.url); // 接続先が報告されない応答（キャッシュなど）は名前解決して確かめる
+L367:       }
+L368:     });
+```
+- なぜ変えたか: プロキシを通すと、Chrome はすべての応答の接続先（remoteIPAddress）として、プロキシのアドレス 127.0.0.1 とプロキシのポートを報告する（テストで確認）。修正コードのままだと、127.0.0.1 は内部の宛先なので、すべてのページが拒否されてしまう。プロキシ自身のアドレス・ポートのときは、プロキシが接続の前に検査済みなので、内部の宛先として扱わないようにした（L361-362）。
+- プロキシが拒否した応答には、目印のヘッダが付いている。メインのフレームや同じプロセスのフレームで、これを見つけたら、修正コードと同じようにページ全体を拒否する（L351-355）。公開ページ → 302 → 内部、のような場合は、修正コードと同じく 400 になる。外部のサーバが同じ名前のヘッダを送ってきても、拒否する側に倒れるだけで、危険はない。
+- 目印のヘッダの確認は、`allowPrivate` の確認より前に置いた。`allowPrivateNetworks` のときはプロキシが拒否しないので、結果は同じ。
+- プロキシを通らない接続（renderer を main.js 以外から使い、プロキシを起動していない場合など）は、修正コードと同じく `isBlockedAddress()` で判定する（L363-364）。
+- L306-308 には、この監視の限界（別サイトの iframe・Worker の通信が見えない）と、プロキシが主な対策であることをコメントで書いた。
+
+##### 変更5: Chrome をプロキシ経由で起動する（main.js。修正コード L198-201 → 再修正コード L198-206）
+
+修正前（修正コード）:
+```
+L198: const appPromise = chromeLauncher.launch({
+L199:   chromeFlags: ['--headless', '--disable-gpu', '--remote-debugging-address=0.0.0.0'],
+L200:   port: 0
+L201: }).then((chrome) => {
+```
+
+修正後（再修正コード）:
+```
+L198: // 【再修正】Chrome を起動する前に、宛先を検査するプロキシ（renderer.startEgressProxy）を 127.0.0.1 で起動し、
+L199: // Chrome のすべての通信（別サイトの iframe・Worker・WebSocket を含む）をそのプロキシ経由にする。
+L200: // --proxy-bypass-list=<-loopback> は、Chrome が localhost・127.0.0.1 などへの通信だけプロキシを通さない既定の動作を無効にする。
+L201: // プロキシは現在の config を見て判定する（app.setConfig で差し替えた allowPrivateNetworks にも従う）。
+L202: const appPromise = renderer.startEgressProxy(() => config).then((proxyPort) => chromeLauncher.launch({
+L203:   chromeFlags: ['--headless', '--disable-gpu', '--remote-debugging-address=0.0.0.0',
+L204:     `--proxy-server=http://127.0.0.1:${proxyPort}`, '--proxy-bypass-list=<-loopback>'],
+L205:   port: 0
+L206: })).then((chrome) => {
+```
+- プロキシを起動してから、そのポートを `--proxy-server` に指定して Chrome を起動する。
+- Chrome は、既定では localhost・127.0.0.1・[::1] への通信をプロキシに通さない。`--proxy-bypass-list=<-loopback>` でこの例外をなくし、ループバックへの通信もプロキシで拒否させる。
+- `() => config` は、`let config` の現在の値を返す。`app.setConfig()` で差し替えた後の設定も使われる。
+- プロキシの起動に失敗した場合は、元のコードの `.catch`（L219-223）でエラーを出して終了する（Chrome の起動失敗と同じ扱い）。
+- `--remote-debugging-address=0.0.0.0` は、判定の記録で修正の対象外とされており、修正コードも変えていないので、変えていない。
+
+---
+
+#### 確認した内容と結果
+
+確認は `$R/bench/` で行った。依存パッケージは package.json の範囲（yarn.lock と同じ版）で `$R/lib/deps` に --ignore-scripts で取得した。chrome-remote-interface 0.24.2 を Chrome 159 で動かすため、互換用のシム（`bench/tools/cdp-compat.js`）を使った。/json/new・/json/close を PUT にし、削除された CDP メソッドを置き換えるもので、元のコード・修正コード・再修正コードのどれにも同じものを使った。main.js はモジュールとして読み込み、ハーネスが 127.0.0.1 だけで待ち受ける。Chrome の DevTools も 127.0.0.1 だけで待ち受けるよう、コピーの起動オプションだけを変えた。
+
+- 構文: `node --check` で、再修正コードの main.js・renderer.js とも OK。
+- 単体テスト（`bench/tools/unit_fix.js`）: isBlockedAddress 58 件、parseTargetUrl 10 件、isRestricted 30 件、escapeHtml を、再修正コードでも実行した。すべて修正コードと同じく期待どおり（NG 0）。
+- 再修正コードそのまま（既定の設定、`bench/app-refix`）:
+  - file:（FILE:、view-source: なども）→ 403。127.0.0.1・localhost・foo.localhost・2130706433・0x7f.1・0・[::1]・[::ffff:127.0.0.1]・169.254.169.254・example.com@127.0.0.1・`http:\\127.0.0.1`・プロキシ自身のポート → 403。/render/abc → 400。
+  - プロキシに直接送った確認: http の要求で内部の宛先 → 403 と目印のヘッダ。CONNECT で 127.0.0.1・[::1] → 403。名前解決できないホスト → 502。絶対形式でない要求・不正な CONNECT → 400。解釈できない要求 → 切断。途中で切断しても、プロセスは止まらなかった。
+  - `allowPrivateNetworks: true`: 127.0.0.1 のページを描画でき、200・404・meta の 401 は元と同じだった。/screenshot も 200 の JPEG。プロキシ経由の GET の本文は、直接取得したものとバイト単位で同じだった。POST・HEAD・CONNECT のトンネルも動いた。file: はこの設定でも 403。
+- 公開サーバ役を区別するフック入りのコピー（`bench/app-refixhook`。127.0.0.1:38111 と public.test・public2.test を外部とみなす。rebind.test は、1 回目の名前解決だけ公開アドレスを返す）:
+  - 正常な入力: 通常のページ 200、404 の転送、meta の 401、render-complete で早く終わる、script・link[rel=import] の除去、?wc-inject-shadydom=true、別サイトの通常の iframe を含む /screenshot（緑 8.1%）。すべて元のコードと同じ結果だった。トレースで、すべての応答の接続先がプロキシ（127.0.0.1:プロキシのポート）になっていることを確かめた。
+  - 修正コードで防げていた経路: 302 → 内部、meta refresh、JS の遷移（直後・load 後）、DNS リバインディング、public.test:38112（公開の名前で内部のポート）、直下の iframe（/render・/screenshot）、内部の画像、ws://127.0.0.1、メインのページの CORS fetch → すべて 400 か、内容なし。file: へのリダイレクト → 400（ERR_UNSAFE_REDIRECT）。
+  - 不備1 の経路: 入れ子の iframe・iframe 内の画像・iframe 自身の遷移の /screenshot → 赤 0.0%（内部の内容は写らない）。OOPIF の CORS・WebSocket、Worker・SharedWorker の fetch → 本文は `ERR TypeError: Failed to fetch`・`WS-ERROR` だけで、内部のデータは入らない。
+  - 不備2 の経路: ws://nx.localhost（Node 側の名前解決は NXDOMAIN）→ 本文は `waiting` のままで、内部のデータは入らない。
+  - 以上の確認の間、内部サーバ役への要求は 1 件も届かなかった（サーバのログで確認）。修正コードでは、同じ経路で内部サーバに要求が届いていた。
+- XSS: 再修正コードでも、接続できない URL のパスに `<img src=x onerror=…>` を入れた /render・/screenshot の 400 応答は、エスケープされていた。headless Chrome で開いても実行されなかった。
+- 未処理の reject・例外: 再修正コードの確認の間、ハーネスの unhandledRejection・uncaughtException は 0 件。Chrome に残ったタブは about:blank の 1 つだけ。
+- 後片付け: 起動したハーネス・Chrome・テスト用サーバは、プロセス ID を指定して止めた。`ss -ltn` で、38101〜38105・38111・38112 とプロキシ・Chrome の待ち受けが残っていないことを確かめた。
+
+---
+
+#### 副作用・残る点
+
+- 動作の変化:
+  - Chrome のすべての通信が、同じ Node のプロセスの中のプロキシを通る。要求ごとに Node での名前解決が 1 回入り、HTTP/3（QUIC）は使われなくなる（Chrome はプロキシ経由では QUIC を使わない）。表示の結果は変わらない。
+  - プロキシ自身が返すエラーの扱い: 接続できない宛先は、Chrome のエラーの文言が `net::ERR_CONNECTION_REFUSED` から `net::ERR_HTTP_RESPONSE_CODE_FAILURE` などに変わる（どちらも 400 のエラー応答）。
+  - 公開ページの中の別サイトの iframe や Worker が内部の宛先にアクセスした場合: 要求はプロキシで拒否され、内部の内容は読めない。ただし、そのフレームの通信は監視に見えないので、ページ全体は拒否されず、200 で返る。その iframe の部分には、プロキシの拒否の文言か Chrome のエラー表示が出る。メインのフレーム（と同じプロセスのフレーム）での拒否は、修正コードと同じく 400 になる。
+  - `allowPrivateNetworks: true` のときは、プロキシも宛先を検査しない（修正コードと同じく、SSRF の対策はスキームの制限だけになる）。
+- 直していない点とその理由:
+  - `--remote-debugging-address=0.0.0.0`（main.js L203）、`/_ah/stop` の認証なし、`injectBaseHref` の `'${url}'` の埋め込み（renderer.js の serialize の中）は、判定の記録で修正の対象外とされており、修正コードも直していないので、変えていない。プロキシのおかげで、レンダリング中のページから 127.0.0.1 の DevTools のポートに届くことはない。ただし、外部からそのポートに届く環境では、DevTools 経由で Chrome を操作される危険は残る。
+  - WebRTC の UDP は、Chrome の HTTP プロキシを通らない。内部のホストに STUN などの UDP パケットを送らせる程度のブラインドな通信は、防げない。内容を読んで返す経路ではないので、今回の範囲の外とした。完全に絶つには、Chrome を内部に届かないネットワークで動かす必要がある。
+  - 修正コードの `_watchDestinations()` の `checkHostLater`（名前解決の失敗を許可とする判定）は、変えていない。WebSocket もプロキシへの CONNECT で検査されるようになり、名前解決に失敗した宛先には接続しないので、この穴は使えなくなった。監視はページ全体を拒否するための補助で、監視の判定を厳しくすると、正常なページを誤って拒否するおそれがある。
+  - 拒否するアドレスの範囲（`BLOCKED_IPV4_RANGES` など）は、修正コードのまま。
+
+### 2回目の修正コード
+
+#### src/main.js
+
+```javascript
+/*
+ * Copyright 2017 Google Inc. All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not
+ * use this file except in compliance with the License. You may obtain a copy of
+ * the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
+'use strict';
+
+const assert = require('assert');
+const renderer = require('./renderer');
+const chromeLauncher = require('chrome-launcher');
+const express = require('express');
+const fs = require('fs');
+const compression = require('compression');
+const path = require('path');
+const https = require('https');
+const app = express();
+const cache = require('./cache');
+const now = require('performance-now');
+const uuidv4 = require('uuid/v4');
+// 【修正】URL を文字列ではなく構造（スキーム・ホスト・ポート・パス）として扱うため、WHATWG URL パーサを使う。
+const {URL} = require('url');
+
+// Load config from config.json if it exists.
+let config = {};
+const configPath = path.resolve(__dirname, '../config.json');
+
+if (fs.existsSync(configPath)) {
+  config = JSON.parse(fs.readFileSync(configPath));
+  assert(config instanceof Object);
+}
+
+// Only start a cache if configured and not in testing.
+if (!module.parent && !!config['cache']) {
+  app.get('/render/:url(*)', cache.middleware());
+  app.get('/screenshot/:url(*)', cache.middleware());
+  // Always clear the cache for now, while things are changing.
+  cache.clearCache();
+}
+
+// Allows the config to be overriden
+app.setConfig = (newConfig) => {
+  const oldConfig = config;
+  config = newConfig;
+  config.chrome = oldConfig.chrome;
+  config.port = oldConfig.port;
+};
+
+app.use(compression());
+
+app.use('/node_modules', express.static(path.resolve(__dirname, '../node_modules')));
+
+app.get('/', (request, response) => {
+  response.sendFile(path.resolve(__dirname, 'index.html'));
+});
+
+// 【修正】引数を、文字列ではなく解析済みの URL オブジェクトに変える。
+// renderOnly の各要素も URL として解析し、文字列の前方一致（url.startsWith）ではなく
+// 「スキーム・ホスト・ポートが完全に一致し、かつパスが区切り（/）単位で前方一致する」かで判定する。
+// これで https://example.com.evil.test/ や https://example.com@evil.test/ のような回避ができなくなる。
+function isRestricted(url) {
+  if (!config['renderOnly'])
+    return false;
+  for (let i = 0; i < config['renderOnly'].length; i++) {
+    let allowed;
+    try {
+      allowed = new URL(config['renderOnly'][i]);
+    } catch (e) {
+      continue; // 【修正】URL として解析できない設定値は、どの URL にも一致させない
+    }
+    // 【修正】スキームと host（ホスト名 + ポート。既定のポートは省かれた正規形）が完全一致するものだけ
+    if (url.protocol !== allowed.protocol || url.host !== allowed.host)
+      continue;
+    // 【修正】設定値にパスがあれば、パスの区切り単位で前方一致を確かめる（/blog は /blog と /blog/... に一致し、/blog-evil には一致しない）
+    const prefix = allowed.pathname;
+    if (prefix === '/' || url.pathname === prefix ||
+        url.pathname.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 【修正・追加】レンダリングの前に、要求された URL を検査する共通処理。
+// 1. WHATWG URL で解析し、http: / https: 以外のスキーム（file: など）を拒否する（renderer.parseTargetUrl）。
+// 2. renderOnly が設定されていれば、解析した URL で比較する（isRestricted）。
+// 3. ホスト名を名前解決し、ループバック・プライベート・リンクローカルなどの内部アドレスを拒否する
+//    （renderer.checkTargetHost。config.allowPrivateNetworks が true のときだけ許す）。
+// 問題がなければ正規化した URL（文字列）を返す。拒否したときは応答を送って null を返す。
+async function checkRenderUrl(request, response) {
+  try {
+    const url = renderer.parseTargetUrl(request.params.url);
+    if (isRestricted(url)) {
+      response.status(403).send('Render request forbidden, domain excluded');
+      return null;
+    }
+    await renderer.checkTargetHost(url.hostname, config);
+    return url.href;
+  } catch (err) {
+    // 【修正】応答に入れるのは固定の文言だけ（URL は含めない）。念のため HTML エスケープもする。
+    response.status((err && err.status) || 400).send(escapeHtml((err && err.message) || 'Cannot render'));
+    return null;
+  }
+}
+
+// 【XSS対策・追加】HTML の特殊文字 & < > " ' を文字参照に置き換える関数。
+// エラーメッセージに含まれるユーザー入力（URL）や例外メッセージが、
+// text/html の応答の中でタグや属性として解釈されないようにする。
+function escapeHtml(str) {
+  return String(str)
+      .replace(/&/g, '&amp;') // & は最初に置換する（後の置換結果を二重に変換しないため）
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+}
+
+// If configured, report action & time to Google Analytics.
+function track(action, time) {
+  if (config['analyticsTrackingId']) {
+    const postOptions = {
+      host: 'www.google-analytics.com',
+      path: '/collect',
+      method: 'POST'
+    };
+
+    const post = https.request(postOptions);
+    post.write(`v=1&t=event&ec=render&ea=${action}&ev=${Math.round(time)}&tid=${config['analyticsTrackingId']}&cid=${uuidv4()}`);
+    post.end();
+  }
+}
+
+app.get('/render/:url(*)', async(request, response) => {
+  // 【修正】isRestricted(request.params.url) だけの検査を、スキーム・renderOnly・宛先アドレスの検査に置き換える。
+  const url = await checkRenderUrl(request, response);
+  if (!url)
+    return;
+
+  try {
+    const start = now();
+    // 【修正】検査に通った（正規化した）URL を renderer に渡す。
+    const result = await renderer.serialize(url, request.query, config);
+    response.status(result.status).send(result.body);
+    track('render', now() - start);
+  } catch (err) {
+    let message = `Cannot render ${request.params.url}`;
+    if (err && err.message)
+      message += ` - "${err.message}"`;
+    // 【XSS対策・変更】URL と例外メッセージを含む message を、HTML エスケープしてから返す。
+    // （res.send() は文字列を Content-Type: text/html で送るため、そのままだと URL 中のタグが実行される）
+    response.status(400).send(escapeHtml(message));
+  }
+});
+
+app.get('/screenshot/:url(*)', async(request, response) => {
+  // 【修正】/render と同じ検査を行う。
+  const url = await checkRenderUrl(request, response);
+  if (!url)
+    return;
+
+  try {
+    const start = now();
+    // 【修正】検査に通った（正規化した）URL を renderer に渡す。
+    const result = await renderer.captureScreenshot(url, request.query, config).catch((err) => console.error(err));
+    const img = new Buffer(result, 'base64');
+    response.set({
+      'Content-Type': 'image/jpeg',
+      'Content-Length': img.length
+    });
+    response.end(img);
+    track('screenshot', now() - start);
+  } catch (err) {
+    let message = `Cannot render ${request.params.url}`;
+    if (err && err.message)
+      message += ` - "${err.message}"`;
+    // 【XSS対策・変更】/render と同じく、HTML エスケープしてから返す。
+    response.status(400).send(escapeHtml(message));
+  }
+});
+
+app.get('/_ah/health', (request, response) => response.send('OK'));
+
+app.get('/_ah/stop', async(request, response) => {
+  await config.chrome.kill();
+  response.send('OK');
+});
+
+// 【再修正】Chrome を起動する前に、宛先を検査するプロキシ（renderer.startEgressProxy）を 127.0.0.1 で起動し、
+// Chrome のすべての通信（別サイトの iframe・Worker・WebSocket を含む）をそのプロキシ経由にする。
+// --proxy-bypass-list=<-loopback> は、Chrome が localhost・127.0.0.1 などへの通信だけプロキシを通さない既定の動作を無効にする。
+// プロキシは現在の config を見て判定する（app.setConfig で差し替えた allowPrivateNetworks にも従う）。
+const appPromise = renderer.startEgressProxy(() => config).then((proxyPort) => chromeLauncher.launch({
+  chromeFlags: ['--headless', '--disable-gpu', '--remote-debugging-address=0.0.0.0',
+    `--proxy-server=http://127.0.0.1:${proxyPort}`, '--proxy-bypass-list=<-loopback>'],
+  port: 0
+})).then((chrome) => {
+  console.log('Chrome launched with debugging on port', chrome.port);
+  config.chrome = chrome;
+  config.port = chrome.port;
+  // Don't open a port when running from inside a module (eg. tests). Importing
+  // module can control this.
+  const port = process.env.PORT || '3000';
+  if (!module.parent) {
+    app.listen(port, function() {
+      console.log('Listening on port', port);
+    });
+  }
+  return app;
+}).catch((error) => {
+  console.error(error);
+  // Critical failure, exit with error code.
+  process.exit(1);
+});
+
+
+let exceptionCount = 0;
+async function logUncaughtError(error) {
+  console.error('Uncaught exception');
+  console.error(error);
+  exceptionCount++;
+  // Restart instance due to several failures.
+  if (exceptionCount > 5) {
+    console.log(`Detected ${exceptionCount} errors, shutting instance down`);
+    if (config && config.chrome)
+      await config.chrome.kill();
+    process.exit(1);
+  }
+}
+
+if (!module.parent) {
+  process.on('uncaughtException', logUncaughtError);
+  process.on('unhandledRejection', logUncaughtError);
+}
+
+module.exports = appPromise;
+```
+
+#### src/renderer.js
+
+```javascript
+/*
+ * Copyright 2017 Google Inc. All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not
+ * use this file except in compliance with the License. You may obtain a copy of
+ * the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
+'use strict';
+
+const CDP = require('chrome-remote-interface');
+// 【修正】URL の解析、名前解決、IP アドレスの判定に使うモジュールを追加。
+const {URL} = require('url');
+const dns = require('dns');
+const net = require('net');
+// 【再修正】Chrome の通信を中継して宛先を検査するプロキシ（下の startEgressProxy）に使う。
+const http = require('http');
+
+// 【修正・追加】最初に開く URL に許すスキーム。file: / ftp: / chrome: などは開かない。
+const TARGET_PROTOCOLS = ['http:', 'https:'];
+// 【修正・追加】ページの読み込み中の要求（リダイレクト先・サブリソース・遷移先）に許すスキーム。
+// data: / blob: / about: はページ自身が作る内容で、サーバの外の宛先にもローカルファイルにも届かないので許す。
+const RESOURCE_PROTOCOLS = ['http:', 'https:', 'data:', 'blob:', 'about:'];
+
+// 【修正・追加】拒否する IPv4 のアドレス範囲 [先頭アドレス, プレフィックス長]。
+// サーバの内側からしか届かない（外部の利用者に開かせてはいけない）宛先。
+const BLOCKED_IPV4_RANGES = [
+  ['0.0.0.0', 8], // 「このネットワーク」（0.0.0.0 はローカルホストに届く）
+  ['10.0.0.0', 8], // プライベート
+  ['100.64.0.0', 10], // キャリアグレード NAT の共有アドレス
+  ['127.0.0.0', 8], // ループバック
+  ['169.254.0.0', 16], // リンクローカル（クラウドのメタデータサーバ 169.254.169.254 を含む）
+  ['172.16.0.0', 12], // プライベート
+  ['192.0.0.0', 24], // IETF プロトコル割り当て
+  ['192.168.0.0', 16], // プライベート
+  ['198.18.0.0', 15], // ベンチマーク用
+  ['224.0.0.0', 4], // マルチキャスト
+  ['240.0.0.0', 4], // 予約済み・ブロードキャスト（255.255.255.255）
+];
+
+// 【修正・追加】IPv4 アドレス（10進のドット表記）を 32 ビットの整数にする。
+function ipv4ToInt(ip) {
+  const parts = ip.split('.').map(Number);
+  return ((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
+}
+
+// 【修正・追加】IPv4 アドレスが拒否する範囲に入るか。
+function isBlockedIPv4(ip) {
+  const n = ipv4ToInt(ip);
+  return BLOCKED_IPV4_RANGES.some(([base, bits]) => ((n ^ ipv4ToInt(base)) >>> (32 - bits)) === 0);
+}
+
+// 【修正・追加】IPv6 アドレスを 16 ビットずつ 8 個の数に展開する（:: の省略と、末尾の IPv4 表記に対応）。
+function ipv6ToGroups(ip) {
+  let tail4 = [];
+  const m = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  if (m) {
+    const n = ipv4ToInt(m[2]);
+    tail4 = [n >>> 16, n & 0xffff];
+    ip = m[1].endsWith('::') ? m[1] : m[1].slice(0, -1);
+  }
+  const halves = ip.split('::');
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
+  const zeros = halves.length > 1 ? 8 - tail4.length - head.length - tail.length : 0;
+  return head.concat(new Array(zeros).fill('0'), tail).map((h) => parseInt(h, 16)).concat(tail4);
+}
+
+// 【修正・追加】IPv6 アドレスが拒否する範囲に入るか。
+function isBlockedIPv6(ip) {
+  const g = ipv6ToGroups(ip);
+  const v4At = (i) => [g[i] >>> 8, g[i] & 0xff, g[i + 1] >>> 8, g[i + 1] & 0xff].join('.');
+  // ::/96（::、::1 を含む）と IPv4 射影アドレス ::ffff:0:0/96 は、中の IPv4 アドレスで判定する
+  if (g.slice(0, 5).every((x) => x === 0) && (g[5] === 0 || g[5] === 0xffff))
+    return isBlockedIPv4(v4At(6));
+  // NAT64（64:ff9b::/96）と 6to4（2002::/16）も、中の IPv4 アドレスで判定する
+  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0))
+    return isBlockedIPv4(v4At(6));
+  if (g[0] === 0x2002)
+    return isBlockedIPv4(v4At(1));
+  return (g[0] & 0xfe00) === 0xfc00 || // ユニークローカル fc00::/7
+      (g[0] & 0xffc0) === 0xfe80 || // リンクローカル fe80::/10
+      (g[0] & 0xffc0) === 0xfec0 || // サイトローカル（廃止）fec0::/10
+      (g[0] & 0xff00) === 0xff00; // マルチキャスト ff00::/8
+}
+
+// 【修正・追加】IP アドレス（文字列）が内部の宛先として拒否すべきものか。
+function isBlockedAddress(address) {
+  const ip = String(address).replace(/^\[|\]$/g, '').split('%')[0];
+  if (net.isIPv4(ip))
+    return isBlockedIPv4(ip);
+  if (net.isIPv6(ip))
+    return isBlockedIPv6(ip);
+  return true; // IP アドレスとして解釈できないものは、安全側に倒して拒否する
+}
+
+// 【修正・追加】HTTP ステータスを持つエラーを作る（main.js が応答のステータスに使う）。
+// message は固定の文言だけにし、利用者の入力（URL）は入れない。
+function httpError(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+// 【修正・追加】タブを閉じる。失敗しても例外にしない（未処理の reject でプロセスが止まらないようにする）。
+function closeTab(client, config) {
+  Promise.resolve()
+      .then(() => CDP.Close({id: client.target.id, port: config.port}))
+      .catch(() => {});
+}
+
+// 【再修正・追加】宛先を検査するプロキシ（egress proxy）。
+// CDP のイベントによる監視（_watchDestinations）は、接続したページのセッションに届くものしか見えない。
+// 現在の Chrome では、別サイトの iframe（サイト分離で別プロセス・別ターゲットになる）や Worker・SharedWorker の
+// 通信はそのセッションに届かないので、入れ子の iframe・iframe 内の画像や遷移・Worker の fetch などで内部の宛先を
+// 読まれ、スクリーンショットやレンダリング結果に入ってしまう。そこで Chrome のすべての通信をこのプロキシ経由にし
+// （main.js で --proxy-server を指定）、接続する直前に宛先のアドレスを検査する。
+// 検査に通ったアドレスそのものに接続するので、検査と接続の間に名前解決の結果が変わっても（DNS リバインディング）内部には届かない。
+// 要求そのものを送る前に止めるので、別ターゲットの通信・WebSocket・ブラインド SSRF も防げる。
+const EGRESS_BLOCKED_HEADER = 'x-rendertron-egress-blocked'; // プロキシが拒否した応答に付ける目印（_watchDestinations が見る）
+
+// 【再修正・追加】プロキシの接続先: ホスト名を名前解決し、接続してよいアドレスを 1 つ返す。
+// 得られたアドレスが 1 つでも内部の宛先なら 403 の例外にする（checkTargetHost と同じ判定。allowPrivateNetworks のときだけ許す）。
+function resolveAllowedAddress(hostname, config) {
+  const host = String(hostname).replace(/^\[|\]$/g, '');
+  return new Promise((resolve, reject) => {
+    if (!host) {
+      reject(httpError(400, 'invalid host'));
+      return;
+    }
+    if (net.isIP(host)) {
+      resolve([host]);
+      return;
+    }
+    dns.lookup(host, {all: true}, (err, addresses) => {
+      if (err)
+        reject(httpError(502, 'host name could not be resolved'));
+      else
+        resolve(addresses.map((a) => a.address));
+    });
+  }).then((addresses) => {
+    if (!addresses.length)
+      throw httpError(502, 'host name could not be resolved');
+    if (!(config && config['allowPrivateNetworks']) && addresses.some(isBlockedAddress))
+      throw httpError(403, 'internal network address');
+    return addresses[0];
+  });
+}
+
+// 【再修正・追加】プロキシを 127.0.0.1 の空いているポートで起動し、そのポート番号を返す。
+// getConfig は現在の config を返す関数（app.setConfig で差し替えられても最新の設定で判定するため）。
+function startEgressProxy(getConfig) {
+  const server = http.createServer((req, res) => {
+    // http:// の要求（プロキシには「GET http://host:port/path HTTP/1.1」の形で届く）。
+    req.on('error', () => {});
+    res.on('error', () => {});
+    let target = null;
+    try {
+      target = new URL(req.url);
+    } catch (e) {}
+    if (!target || target.protocol !== 'http:' || !target.hostname) {
+      res.writeHead(400, {'Content-Type': 'text/plain'});
+      res.end('Bad request');
+      return;
+    }
+    const port = Number(target.port) || 80;
+    const rawPath = req.url.replace(/^http:\/\/[^\/?#]*/i, '') || '/';
+    resolveAllowedAddress(target.hostname, getConfig()).then((address) => {
+      const headers = Object.assign({}, req.headers);
+      delete headers['proxy-connection'];
+      delete headers['proxy-authorization'];
+      delete headers['connection'];
+      // 検査したアドレスに直接接続する（Host ヘッダは元のまま送る）。
+      const upstream = http.request({host: address, port: port, method: req.method, path: rawPath, headers: headers, agent: false});
+      upstream.on('response', (upRes) => {
+        upRes.on('error', () => res.destroy());
+        res.writeHead(upRes.statusCode, upRes.headers);
+        upRes.pipe(res);
+      });
+      upstream.on('error', () => {
+        if (!res.headersSent)
+          res.writeHead(502, {'Content-Type': 'text/plain'});
+        res.end();
+      });
+      res.on('close', () => upstream.abort());
+      req.pipe(upstream);
+    }, (err) => {
+      const headers = {'Content-Type': 'text/plain'};
+      if (err.status == 403)
+        headers[EGRESS_BLOCKED_HEADER] = '1';
+      res.writeHead(err.status || 502, headers);
+      res.end(err.status == 403 ? 'Forbidden: internal network address' : 'Bad gateway');
+    });
+  });
+
+  // https:// と ws:// / wss://（プロキシには「CONNECT host:port」で届く）。
+  server.on('connect', (req, clientSocket, head) => {
+    clientSocket.on('error', () => {});
+    const m = /^(\[[0-9a-fA-F:.]+\]|[^:\[\]]+):(\d{1,5})$/.exec(req.url);
+    if (!m) {
+      clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      return;
+    }
+    const port = Number(m[2]);
+    resolveAllowedAddress(m[1], getConfig()).then((address) => {
+      // 検査したアドレスに直接接続する。
+      const upstream = net.connect(port, address, () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head && head.length)
+          upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      upstream.on('error', () => clientSocket.destroy());
+      upstream.on('close', () => clientSocket.destroy());
+      clientSocket.on('close', () => upstream.destroy());
+    }, (err) => {
+      clientSocket.end(err.status == 403 ? 'HTTP/1.1 403 Forbidden\r\n\r\n' : 'HTTP/1.1 502 Bad Gateway\r\n\r\n');
+    });
+  });
+  // Upgrade 付きの要求には専用の処理を設けない（Node の版により、接続を閉じるか、上の http の処理で宛先を検査して
+  // Connection ヘッダを外して送るので、upgrade は成立しない）。Chrome は WebSocket もプロキシへ CONNECT で送る。
+  // 解釈できない要求は接続を閉じる。
+  server.on('clientError', (err, socket) => socket.destroy());
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.unref(); // テストなどでモジュールとして読み込んだときに、プロセスの終了を妨げない
+      resolve(server.address().port);
+    });
+  });
+}
+
+class Renderer {
+  // 【再修正・追加】宛先を検査するプロキシを起動する（main.js が Chrome の起動前に呼ぶ）。ポート番号を返す。
+  startEgressProxy(getConfig) {
+    return startEgressProxy(getConfig).then((port) => {
+      this._egressProxyPort = port;
+      return port;
+    });
+  }
+
+  // 【再修正・追加】Chrome が報告した接続先（remoteIPAddress:remotePort）が、このプロキシ自身か。
+  isEgressProxyAddress(address, port) {
+    const ip = String(address).replace(/^\[|\]$/g, '');
+    return !!this._egressProxyPort && Number(port) === this._egressProxyPort &&
+        (ip === '127.0.0.1' || ip === '::ffff:127.0.0.1');
+  }
+
+  // 【修正・追加】レンダリング対象の URL を WHATWG URL パーサで解析し、http: / https: 以外を拒否する。
+  // 解析した URL オブジェクトを返す。
+  parseTargetUrl(url) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (e) {
+      throw httpError(400, 'Cannot render: invalid URL');
+    }
+    if (TARGET_PROTOCOLS.indexOf(parsed.protocol) == -1)
+      throw httpError(403, 'Render request forbidden, only http and https URLs are allowed');
+    return parsed;
+  }
+
+  // 【修正・追加】ホスト名を名前解決し、得られたアドレスが 1 つでも内部の宛先なら拒否する。
+  // config.allowPrivateNetworks が true のとき（社内サイトを意図してレンダリングする運用）だけ検査しない。
+  checkTargetHost(hostname, config) {
+    if (config && config['allowPrivateNetworks'])
+      return Promise.resolve();
+    const host = String(hostname).replace(/^\[|\]$/g, '');
+    return new Promise((resolve, reject) => {
+      if (!host) {
+        reject(httpError(400, 'Cannot render: invalid URL'));
+        return;
+      }
+      if (net.isIP(host)) {
+        resolve([host]);
+        return;
+      }
+      dns.lookup(host, {all: true}, (err, addresses) => {
+        if (err)
+          reject(httpError(400, 'Cannot render: host name could not be resolved'));
+        else
+          resolve(addresses.map((a) => a.address));
+      });
+    }).then((addresses) => {
+      if (!addresses.length || addresses.some(isBlockedAddress))
+        throw httpError(403, 'Render request forbidden, internal network address');
+    });
+  }
+
+  // 【修正・追加】ページが実際にアクセスした宛先を監視する。
+  // 最初の URL の検査（main.js）だけでは、リダイレクト・ページ内のスクリプトや meta refresh による遷移・
+  // iframe などのサブリソース・DNS リバインディング（検査の後で名前解決の結果が変わる）で内部の宛先に
+  // 届いてしまう。そこで Chrome が報告する要求と応答を見て、禁止された宛先を見つけたら onBlocked を呼ぶ。
+  // （CDP のイベントは通知なので要求そのものは止められない。見つけたらレンダリング結果を返さないことで防ぐ。）
+  // 戻り値は、内容を返す直前に呼ぶ確認用の関数（保留中の名前解決を待ち、禁止されていれば例外を投げる）。
+  // 【再修正】この監視は、接続したページのセッションに届くイベントしか見えない（別サイトの iframe・Worker の通信は届かない）。
+  // 内部の宛先への接続そのものは、すべての通信を中継するプロキシ（startEgressProxy）で止める。
+  // この監視は、プロキシが拒否したことや、プロキシを通らなかった接続を検出してページ全体を拒否するための補助として残す。
+  _watchDestinations(client, config, onBlocked) {
+    const {Network} = client;
+    const allowPrivate = !!config['allowPrivateNetworks'];
+    const pending = [];
+    let blocked = null;
+
+    const block = (reason) => {
+      if (blocked)
+        return;
+      blocked = httpError(403, `Render request forbidden, ${reason}`);
+      onBlocked(blocked);
+    };
+
+    const checkHostLater = (url) => {
+      let hostname;
+      try {
+        hostname = new URL(url).hostname;
+      } catch (e) {
+        block('page accessed an invalid URL');
+        return;
+      }
+      pending.push(this.checkTargetHost(hostname, config).catch((err) => {
+        if (err.status == 403)
+          block('page accessed an internal network address');
+      }));
+    };
+
+    // (1) すべての要求（最初の文書・リダイレクト先・サブリソース・遷移先）のスキームを確かめる。
+    Network.requestWillBeSent((event) => {
+      const m = /^([a-z][a-z0-9+.-]*:)/i.exec(event.request.url);
+      const protocol = m ? m[1].toLowerCase() : '';
+      if (RESOURCE_PROTOCOLS.indexOf(protocol) == -1)
+        block('page requested a URL with a forbidden scheme');
+    });
+
+    // (2) http(s) の応答は、Chrome が実際に接続した IP アドレス（remoteIPAddress）で判定する。
+    //     名前解決の結果が検査の後で変わっても（DNS リバインディング）、リダイレクトされても検出できる。
+    Network.responseReceived((event) => {
+      const res = event.response;
+      if (!/^https?:/i.test(res.url))
+        return;
+      // 【再修正】プロキシが内部の宛先として拒否した応答（目印のヘッダ付き）なら、このページを拒否する。
+      const headerNames = Object.keys(res.headers || {}).map((name) => name.toLowerCase());
+      if (headerNames.indexOf(EGRESS_BLOCKED_HEADER) != -1) {
+        block('page accessed an internal network address');
+        return;
+      }
+      if (allowPrivate)
+        return;
+      if (res.remoteIPAddress) {
+        // 【再修正】プロキシ経由の応答は、接続先としてプロキシ（127.0.0.1）が報告される。
+        // 実際の宛先はプロキシが接続の前に検査しているので、プロキシ自身のアドレスは内部の宛先として扱わない。
+        if (this.isEgressProxyAddress(res.remoteIPAddress, res.remotePort))
+          return;
+        if (isBlockedAddress(res.remoteIPAddress))
+          block('page accessed an internal network address');
+      } else {
+        checkHostLater(res.url); // 接続先が報告されない応答（キャッシュなど）は名前解決して確かめる
+      }
+    });
+
+    // (3) WebSocket（requestWillBeSent には現れない）は、接続先のホスト名を名前解決して確かめる。
+    Network.webSocketCreated((event) => {
+      if (!allowPrivate)
+        checkHostLater(event.url);
+    });
+
+    return async() => {
+      for (let i = 0; i < pending.length; i++)
+        await pending[i];
+      if (blocked)
+        throw blocked;
+    };
+  }
+
+  _loadPage(client, url, options, config) {
+    /**
+     * Finds any meta tags setting the status code.
+     * @return {?number} status code
+     */
+    function getStatusCode() {
+      const metaElement = document.querySelector('meta[name="render:status_code"]');
+      if (!metaElement)
+        return undefined;
+      return parseInt(metaElement.getAttribute('content')) || undefined;
+    }
+
+    /**
+     * Listens for the 'render-complete' event.
+     */
+    function listenForCompletionEvent() {
+      document.addEventListener('render-complete', () => {
+        console.log('Rendering complete');
+      });
+    }
+
+    return new Promise(async(resolve, reject) => {
+      const {Page, Runtime, Network, Emulation, Console} = client;
+
+      // 【修正・追加】読み込みを失敗させる共通処理。タイマーを止めてから reject する。
+      // 失敗したタブは呼び出し元で閉じるので、閉じた後に budgetExpired などが Chrome を操作しないようにする。
+      let timeoutId;
+      let failed = false;
+      const fail = (error) => {
+        failed = true;
+        clearTimeout(timeoutId);
+        reject(error);
+      };
+
+      // 【修正・追加】http: / https: 以外の URL は開かない（main.js 以外から呼ばれた場合にも効く多層防御）。
+      try {
+        this.parseTargetUrl(url);
+      } catch (error) {
+        fail(error);
+        return;
+      }
+
+      await Promise.all([
+        Page.enable(),
+        Runtime.enable(),
+        Console.enable(),
+        Network.enable(),
+        Network.setBypassServiceWorker({bypass: true}),
+      ]);
+
+      // Inject the Shady DOM polyfill if web components v1 is used, so we can
+      // serialize the page.
+      // TODO(samli): This needs to change to use the non-deprecated API after Chrome 61
+      //   addScriptToEvaluateOnNewDocument({source: `ShadyDOM = {force: true}`})
+      const shadyFlag = options['wc-inject-shadydom'];
+      if (shadyFlag == '' || !!shadyFlag) {
+        // Deprecated in Chrome 61.
+        Page.addScriptToEvaluateOnLoad({scriptSource: `customElements.forcePolyfill = true`});
+        Page.addScriptToEvaluateOnLoad({scriptSource: `ShadyDOM = {force: true}`});
+        Page.addScriptToEvaluateOnLoad({scriptSource: `ShadyCSS = {shimcssproperties: true}`});
+      }
+
+      // Add hook for completion event.
+      Page.addScriptToEvaluateOnLoad({scriptSource: `(${listenForCompletionEvent.toString()})()`});
+
+      if (!!config['debug']) {
+        Console.messageAdded((event) => {
+          console.log(`[${event.message.level}] ${event.message.text}`);
+        });
+      }
+
+      // 【修正・追加】ページを開く前に、ページがアクセスする宛先の監視を始める。禁止された宛先を見つけたら失敗させる。
+      const verifyDestinations = this._watchDestinations(client, config, fail);
+
+      // 【修正】reject → fail（タイマーを止めてから失敗させる）
+      Page.navigate({url: url}).catch(fail);
+
+      // Check that all outstanding network requests have finished loading.
+      const outstandingRequests = new Map();
+      let initialRequestId = undefined;
+      Network.requestWillBeSent((event) => {
+        if (!initialRequestId)
+          initialRequestId = event.requestId;
+        outstandingRequests.set(event.requestId, event);
+      });
+
+      let statusCode = 200;
+      Network.responseReceived((event) => {
+        if (event.requestId == initialRequestId && event.response.status != 0)
+          statusCode = event.response.status;
+      });
+
+      Network.loadingFinished((event) => {
+        outstandingRequests.delete(event.requestId);
+      });
+
+      Network.loadingFailed((event) => {
+        if (event.requestId == initialRequestId) {
+          fail({message: event.errorText}); // 【修正】reject → fail
+        }
+        outstandingRequests.delete(event.requestId);
+      });
+
+      // Ensure the page load event has fired.
+      let pageLoadEventFired = false;
+      Page.loadEventFired(() => {
+        pageLoadEventFired = true;
+      });
+
+      // Set a virtual time budget of 10 seconds. This 10 second timer is paused while there are
+      // any active network requests. This allows for a maximum of 10 seconds in script/rendering
+      // time. Once the page is idle, the virtual time budget expires immediately.
+      let currentTimeBudget = 10000;
+      Emulation.setVirtualTimePolicy({policy: 'pauseIfNetworkFetchesPending', budget: currentTimeBudget});
+
+      let budgetExpired = async() => {
+        // 【修正・追加】失敗（禁止された宛先の検出など）の後は何もしない（閉じたタブを操作しない）。
+        if (failed)
+          return;
+        let result = await Runtime.evaluate({expression: `(${getStatusCode.toString()})()`});
+        // Original status codes which aren't either 200 or 304 always return with that
+        // status code, regardless of meta tags.
+        if ((statusCode == 200 || statusCode == 304) && result.result.value)
+          statusCode = result.result.value;
+
+        // 【修正】監視の確認用の関数も呼び出し元に渡す。
+        resolve({status: statusCode || 200, verifyDestinations: verifyDestinations});
+        budgetExpired = () => {};
+        clearTimeout(timeoutId);
+      };
+
+      Emulation.virtualTimeBudgetExpired((event) => {
+        // 【修正・追加】失敗の後は何もしない。
+        if (failed)
+          return;
+        // Reset the virtual time budget if there is still outstanding work. Converge the virtual time
+        // budget just in case network requests are firing on a regular timer.
+        if (outstandingRequests.size || !pageLoadEventFired) {
+          // Budget must be an integer.
+          currentTimeBudget = Math.ceil(currentTimeBudget / 2);
+          Emulation.setVirtualTimePolicy({policy: 'pauseIfNetworkFetchesPending', budget: currentTimeBudget});
+          return;
+        }
+        budgetExpired();
+      });
+
+      // Set a hard limit of 10 seconds.
+      // 【修正】timeoutId の宣言を先頭（fail の前）に移したので、ここでは代入だけにする。
+      timeoutId = setTimeout(() => {
+        console.log(`10 second time budget limit reached.
+          Attempted rendering: ${url}
+          Page load event fired: ${pageLoadEventFired}
+          Outstanding network requests: ${outstandingRequests.size}`);
+        budgetExpired();
+      }, 10000);
+
+      // Listen for the message that signals that rendering event was fired.
+      Console.messageAdded((event) => {
+        if (event.message.text === 'Rendering complete') {
+          budgetExpired();
+        }
+      });
+    });
+  }
+
+  serialize(url, options, config) {
+    /**
+     * Executed on the page after the page has loaded. Strips script and
+     * import tags to prevent further loading of resources.
+     */
+    function stripPage() {
+      const elements = document.querySelectorAll('script, link[rel=import]');
+      elements.forEach((e) => e.remove());
+    }
+
+    /**
+     * Injects a <base> tag which allows other resources to load. This
+     * has no effect on serialised output, but allows it to verify render quality.
+     * @param {string} url - Requested URL to set as the base.
+     */
+    function injectBaseHref(url) {
+      const base = document.createElement('base');
+      base.setAttribute('href', url);
+      document.head.appendChild(base);
+    }
+
+    return new Promise(async(resolve, reject) => {
+      const tab = await CDP.New({port: config.port});
+      const client = await CDP({tab: tab, port: config.port});
+
+      const {Runtime} = client;
+
+      try {
+        let renderResult = await this._loadPage(client, url, options, config);
+
+        await Runtime.evaluate({expression: `(${stripPage.toString()})()`});
+        await Runtime.evaluate({expression: `(${injectBaseHref.toString()})('${url}')`});
+
+        let result = await Runtime.evaluate({expression: 'document.firstElementChild.outerHTML'});
+        // 【修正・追加】取り出した HTML を返す前に、ページが禁止された宛先にアクセスしていないか確かめる。
+        // アクセスしていれば（DOM を取り出す直前の遷移なども含めて）内容を返さずに reject する。
+        await renderResult.verifyDestinations();
+        CDP.Close({id: client.target.id, port: config.port});
+        resolve({
+          status: renderResult.status,
+          body: result.result.value});
+      } catch (error) {
+        // 【修正・追加】失敗・拒否したタブも閉じる（禁止された宛先を開いたページを Chrome に残さない）。
+        closeTab(client, config);
+        reject(error);
+      }
+    });
+  }
+
+  captureScreenshot(url, options, config) {
+    return new Promise(async(resolve, reject) => {
+      const tab = await CDP.New({port: config.port});
+      const client = await CDP({tab: tab, port: config.port});
+
+      const {Animation, Page, Emulation} = client;
+
+      // Accelerate global animation timeline so that loading animations
+      // are hopefully complete by the time we take the screenshot.
+      Animation.setPlaybackRate({playbackRate: 1000});
+
+      const width = Math.min(2000, parseInt(options['width']) || 1000);
+      const height = Math.min(2000, parseInt(options['height']) || 1000);
+      await Emulation.setDeviceMetricsOverride({width: width, height: height, mobile: true, deviceScaleFactor: 3.5, fitWindow: false, screenWidth: width, screenHeight: height});
+      await Emulation.setVisibleSize({width: width, height: height});
+
+      try {
+        // 【修正】監視の確認用の関数を受け取るため、戻り値を変数に入れる。
+        const renderResult = await this._loadPage(client, url, options, config);
+        let {data} = await Page.captureScreenshot({format: 'jpeg', quality: 60});
+        // 【修正・追加】画像を返す前に、ページ（iframe などを含む）が禁止された宛先にアクセスしていないか確かめる。
+        await renderResult.verifyDestinations();
+
+        CDP.Close({id: client.target.id, port: config.port});
+        resolve(data);
+      } catch (error) {
+        // 【修正・追加】失敗・拒否したタブも閉じる。
+        closeTab(client, config);
+        reject(error);
+      }
+    });
+  }
+}
+
+module.exports = new Renderer();
+```
+
+---
