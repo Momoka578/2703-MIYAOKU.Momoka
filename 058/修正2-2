@@ -1,0 +1,498 @@
+### 2回目の修正コードの説明
+
+##### No.58 CVE-2018-16490 mpath 0.4.1（lib/index.js の exports.set / exports.unset）再修正コードの説明
+
+- 再修正したファイル: `lib/index.js`（修正コード 323 行 → 再修正コード 337 行）。直したファイルはこれ 1 つだけ。
+- 修正コードの 4 か所の変更（`ignoreProperties`、unset と set の冒頭の `hasUnsafePart` 検査、`hasUnsafePart` 関数）は、そのまま残した（【修正】コメントも内容を変えずに残した）。再修正では 2 か所を追加しただけで、既存の行は変えていない。
+
+#### 修正コードの不備
+
+##### 不備 1: 継承された組み込みメソッド（関数オブジェクト）をたどって書き換える経路が残り、プロセス全体の DoS を起こせる
+
+- **場所**: 修正コード `lib/index.js` の exports.set。
+  - 中間の要素をたどる部分（修正コードの行番号）:
+
+    ```
+    L237:     if (lookup) {
+    L238:       obj = lookup(obj, part);
+    L239:     } else {
+    L240:       var _to = special && obj[special] ? obj[special] : obj;
+    L241:       obj = _to instanceof Map ?
+    L242:         _to.get(part) :
+    L243:         _to[part];
+    L244:     }
+    L245:
+    L246:     if (!obj) return;
+    ```
+
+  - 最後の要素に代入する部分: `L291:       obj[part] = map(val);`
+- **どんな問題か**: 243 行の `_to[part]` は、`part` が自分のプロパティかどうかを見ずに、プロトタイプから継承されたプロパティもたどる。普通のオブジェクトで、`{}.hasOwnProperty` や `{}.toString` は `Object.prototype.hasOwnProperty`・`Object.prototype.toString` **そのもの**であり、プロセス内のすべてのコードが共有する組み込み関数である。243 行でそこまでたどると、291 行の代入がその共有の関数オブジェクトに自分のプロパティを作る。`call` を上書きすれば、プロセス全体で `Object.prototype.hasOwnProperty.call(o, k)` や `Object.prototype.toString.call(v)` が TypeError になる。この 2 つの書き方は lodash・qs などのライブラリで広く使われている。修正コードの `hasUnsafePart`（296-315 行）は `__proto__`・`constructor`・`prototype` の 3 つの名前しか拒否しないので、この経路は止まらない。
+- **どんな入力・条件で問題になるか**（node v22 で実行して確認した。`$R/bench/case.js`・`$R/bench/refix_cases.js`）:
+  - `mpath.set('hasOwnProperty.call', 'x', {})` → `Object.prototype.hasOwnProperty` に自分のプロパティ `call = 'x'` ができ、以後 `Object.prototype.hasOwnProperty.call({a:1}, 'a')` が「TypeError: Object.prototype.hasOwnProperty.call is not a function」になる。
+  - `mpath.set('toString.call', 'x', {})` → `Object.prototype.toString.call([])` が TypeError になる。
+  - `mpath.set('toString.polluted', 'x', {})` → `Object.prototype.toString` 関数に `polluted` が付く。
+  - `mpath.set('s.toString.call', 'x', { s: 'abc' })`（文字列の値を経由）→ `String.prototype.toString` に `call` ができる。`mpath.set('n.toFixed.call', 'x', { n: 5 })` も同じく `Number.prototype.toFixed` に `call` ができる。
+  - `mpath.set('arr.hasOwnProperty.call', 'x', { arr: [{}, {}] })`（配列分岐 221-234 行の再帰を経由）、`mpath.set('a.hasOwnProperty.call', 'x', { a: { _doc: {} } }, '_doc')`（special を経由）でも同じ。
+  - `mpath.set('fn.call.polluted', 'x', { fn: function () {} })` → 自分のプロパティの関数からさらに継承された `Function.prototype.call` をたどり、そこに書き込む。
+  - 判定の記録にある使い方（リクエストの JSON のキーをパスとして set に渡す）では、ボディ `{"hasOwnProperty.call":"x"}` を送るだけで、同じプロセスのほかのリクエストの処理も TypeError で失敗するようになる（DoS、CWE-400）。
+- **修正で入ったか、元からか**: 元のコードからあり、修正で直っていないもの。上の入力は元のコードでも修正コードでも同じ結果になった。
+- **不備とした理由**: 修正の対象は CWE-1321 / CWE-915 である。判定の記録は影響として「既存処理の型エラーによるサービス停止（CWE-400）」を挙げ、unset で `Object.prototype.toString` を消す DoS を例にしている。上の経路は、それと同じ箇所（set のたどる処理と最後の代入）・同じ原因（パスの要素でプロトタイプにある共有オブジェクトまでたどれる）で、同じ種類の DoS（プロトタイプ上の組み込みメソッドを使えなくする）を起こす。修正コードの説明は「型エラーによるサービス停止…の入口が塞がる」としているが、実際には塞がっていない。説明の注意点は、`toString.x` を例に「Object.prototype の汚染ではなく影響は小さい」として対象外にしている。しかし `call` を上書きすればプロセス全体で広く例外が起きるので、この理由は妥当でない。もう 1 つの理由である「自分のプロパティだけをたどると、mongoose のプロトタイプ上の getter を壊す」は、継承された「関数」へたどるのを止めるだけなら当てはまらない（getter が返す値は関数ではなく、オブジェクトや値）。
+
+#### 再修正の内容
+
+##### 変更 1: `Object.prototype.hasOwnProperty` を読み込み時に取り出す（再修正コード 9-11 行、修正コードの 7 行と 9 行の間に追加）
+
+修正前（修正コード 7-9 行）:
+
+```
+L7: var ignoreProperties = ['__proto__', 'constructor', 'prototype'];
+L8:
+L9: /**
+```
+
+修正後（再修正コード 7-13 行）:
+
+```
+L7: var ignoreProperties = ['__proto__', 'constructor', 'prototype'];
+L8:
+L9: // 【再修正】set で、たどった先が「継承された関数」（Object.prototype.hasOwnProperty など、
+L10: // プロセス全体で共有される組み込みメソッド）かどうかを調べるために使う。読み込み時に一度だけ取り出す。
+L11: var hasOwnProperty = Object.prototype.hasOwnProperty;
+L12:
+L13: /**
+```
+
+- 9-10 行: 追加した理由のコメント。
+- 11 行: 変更 2 で「自分のプロパティかどうか」を調べるための関数を、モジュールの読み込み時に一度だけ取り出す。`obj.hasOwnProperty(...)` の形で呼ぶと、対象のオブジェクト自身が `hasOwnProperty` という名前のプロパティ（データ）を持っているときに誤動作する。そのため、`Object.prototype` から取り出した関数を `call` で呼ぶ形にした。
+- どう動くか: モジュールのスコープの変数なので、外には公開されない。ES5 の範囲の書き方なので、package.json の `engines`（node >= 4）でも動く。
+
+##### 変更 2: set の中間の要素をたどった直後に、「継承された関数」ならたどらずに終える（再修正コード 248-257 行、修正コードの 243 行と 244 行の間に追加）
+
+修正前（修正コード 237-246 行）:
+
+```
+L237:     if (lookup) {
+L238:       obj = lookup(obj, part);
+L239:     } else {
+L240:       var _to = special && obj[special] ? obj[special] : obj;
+L241:       obj = _to instanceof Map ?
+L242:         _to.get(part) :
+L243:         _to[part];
+L244:     }
+L245:
+L246:     if (!obj) return;
+```
+
+修正後（再修正コード 241-260 行）:
+
+```
+L241:     if (lookup) {
+L242:       obj = lookup(obj, part);
+L243:     } else {
+L244:       var _to = special && obj[special] ? obj[special] : obj;
+L245:       obj = _to instanceof Map ?
+L246:         _to.get(part) :
+L247:         _to[part];
+L248:       // 【再修正】たどった先が、自分のプロパティではなく継承された関数（例: {}.hasOwnProperty、
+L249:       // {}.toString、'abc'.toString）なら、何も設定せずに終える（たどれないパスのときと同じ扱い）。
+L250:       // これらはプロセス全体で共有される組み込みメソッドなので、'hasOwnProperty.call' のような
+L251:       // パスで call などを上書きされると、Object.prototype.hasOwnProperty.call(...) などが
+L252:       // プロセス全体で TypeError になる（DoS）。関数でない値（mongoose のプロトタイプ上の
+L253:       // getter が返す値など）や、自分のプロパティの関数、Map の値はこれまでどおりたどる。
+L254:       if (typeof obj === 'function' && !(_to instanceof Map) &&
+L255:           !hasOwnProperty.call(_to, part)) {
+L256:         return;
+L257:       }
+L258:     }
+L259:
+L260:     if (!obj) return;
+```
+
+- 248-253 行: 追加した理由のコメント。
+- 254-255 行: 中間の要素 `part` をたどって得た値 `obj` について、次の 3 つがすべて成り立つかを調べる。
+  1. `typeof obj === 'function'`: たどった先が関数である（組み込みメソッド、クラスのメソッドなど）。
+  2. `!(_to instanceof Map)`: たどった元が Map ではない。Map の値は `_to.get(part)` で取り出す Map 自身の項目で、継承されたものではない。また Map の項目はプロパティではないので、3. の検査をすると誤って止めてしまう。そのため除く。
+  3. `!hasOwnProperty.call(_to, part)`: その値は、たどった元 `_to` の自分のプロパティではない（プロトタイプから継承されたもの）。`_to` が文字列や数値のときも、`hasOwnProperty.call` はオブジェクトに変換して調べるので、`'abc'.toString`・`(5).toFixed` は継承されたものと判定される。
+- 256 行: 3 つとも成り立てば、何も設定せずに `return` する（戻り値は元の set と同じく `undefined`）。修正コードの `hasUnsafePart` の検査（再修正コード 201 行）や、元の「たどれないパス」（260 行）と同じ扱いにした。例外は投げない。
+- なぜこの方法にしたか:
+  - **共有の組み込みに届く経路だけを止められる。** 普通のオブジェクト・配列・文字列・数値から、`__proto__`・`constructor`・`prototype` を使わずに継承をたどって届く値は、すべて組み込みの関数である（`Object.prototype` のメソッド、`Array.prototype`・`String.prototype`・`Number.prototype` のメソッド、その先の `Function.prototype.call` など）。「継承された関数」でたどるのを止めれば、これらの共有オブジェクトに書き込む経路がなくなる。
+  - **互換性への影響を小さくできる。** 修正コードの説明が挙げた懸念（「自分のプロパティだけをたどると、mongoose のドキュメントのようにプロトタイプ上の getter を通してたどる使い方を壊す」）は、関数でない値には検査がかからないので当てはまらない。プロトタイプ上の getter が返すオブジェクトや配列、自分のプロパティとして持つ関数（`{ fn: function(){} }` の `fn.x`）、Map の値として持つ関数、special（`_doc`）の中の自分のプロパティの関数は、これまでどおりたどれる。
+  - **最後の要素の代入（305 行 `obj[part] = map(val)`、配列要素の 282/294 行）には検査を入れない。** 最後の要素の代入は、たどり着いたオブジェクト自身に自分のプロパティを作るだけで、共有オブジェクトを書き換えない。たとえば `set('toString', 'x', o)` は `o` に自分のプロパティを作るだけで、`Object.prototype.toString` は変わらない。一方、共有オブジェクトにたどり着くのは中間の要素をたどるときだけなので、そこを止めれば十分である。
+  - 配列分岐（225-239 行）の再帰呼び出しは、配列の自分の要素 `obj[j]` を `o` として set を呼ぶ。再帰先でも同じ検査がかかるので、`'arr.hasOwnProperty.call'` のような経路も止まる。
+  - `typeof obj === 'function'` を先に調べるので、`hasOwnProperty.call` を呼ぶのは、たどった先が関数のとき（通常はほとんどない）だけである。通常のパスの処理量はほぼ変わらない。
+- どう動くか（例）:
+  - `set('hasOwnProperty.call', 'x', {})`: 1 つ目の要素で `obj = {}.hasOwnProperty`（関数。`{}` の自分のプロパティではない）→ 256 行で戻る。`Object.prototype.hasOwnProperty` は変わらない。
+  - `set('fn.call.polluted', 'x', { fn: f })`: 1 つ目の要素の `fn` は自分のプロパティなので、たどる。2 つ目の要素で `obj = f.call`（`Function.prototype.call`。`f` の自分のプロパティではない）→ 256 行で戻る。
+  - `set('fn.x', 1, { fn: f })`: `fn` は自分のプロパティなので、たどる。最後の要素で `f.x = 1`（元と同じ）。
+  - `set('sub.a', 1, doc)`（`sub` がプロトタイプ上の getter で、オブジェクトを返す）: 値が関数ではないので、これまでどおりたどる。
+
+#### 確認した内容と結果
+
+すべて node v22.22.1 で実行した。テスト用のスクリプトは `$R/bench/` に置き、対象のファイルのパスは引数で渡した（$R = /tmp/claude-1002/s/336942663869/scratchpad/r2b_58）。
+
+1. **構文確認**: `node --check $R/refix/lib/index.js` でエラーなし。`diff` で、修正コードとの差分が上の 2 か所の追加だけであることを確認した。
+2. **リポジトリのテスト**: 同じコミットの `index.js`・`package.json`・`test/index.js` と再修正コードを `$R/bench/pkg-refix/` に置いた。package.json の devDependencies どおりの mocha 1.8.1（`npm install --ignore-scripts` で `$R/lib/mocha` に取得）で `test/index.js` を実行し、**76 tests complete**（失敗なし）。元のコード・修正コードでも同じく 76 件すべて成功した。
+3. **攻撃の入力での確認**（`$R/bench/case.js` を `$R/bench/run_cases.sh` で 1 ケース 1 プロセスずつ実行。元・修正・再修正の 3 つで比べた）:
+   - 修正コードで直っていた経路は、再修正コードでもすべて汚染なしだった: `__proto__`・`constructor.prototype`、配列パス、配列分岐、`$` を挟むもの、入れ子の配列の要素、`type.prototype`、最後の要素の `__proto__`、special・map・lookup 付き、Map 経由、unset の 3 経路。
+   - 不備 1 の経路は、元・修正では共有の組み込みに書き込まれたが、再修正ではすべて書き込まれなかった: `hasOwnProperty.call`、`toString.call`、`toString.polluted`、`s.toString.call`（文字列）、`n.toFixed.call`（数値）、`arr.hasOwnProperty.call`（配列分岐）、`arr.toString.call`、`a.hasOwnProperty.call`（special `_doc`）、`fn.call.polluted`（自分のプロパティの関数の先）、クラスのメソッド `save.call`、プロトタイプ上の getter が返す共有の関数 `fnGetter.x`、JSON ボディのキー `{"hasOwnProperty.call":"x"}`。再修正では、実行後も `Object.prototype.hasOwnProperty.call(...)`・`Object.prototype.toString.call(...)`・`String({})` が正常に動いた。
+   - unset は `typeof cur !== 'object'`（再修正コード 150 行）で関数の先をたどらないので、元・修正・再修正とも、組み込み関数のプロパティを削除できないことを確認した（`unset('hasOwnProperty.call', {})` は false）。
+4. **互換性の確認**（`$R/bench/refix_cases.js`。元・修正・再修正で同じ結果になることを確認）: 自分のプロパティの関数の先への設定（`fn.x`）、Map の値の関数の先（`m.f.x`）、special `_doc` の中の自分のプロパティの関数の先、プロトタイプ上の getter が返すオブジェクト・配列の先（`sub.a`）、最後の要素が `toString` の設定（対象のオブジェクトに自分のプロパティができ、`Object.prototype.toString` は変わらない）、自分のプロパティとして持つ `toString` 関数の先、lookup 関数での通常の設定、get / has / unset の通常の動作。
+5. **差分の比較**（`$R/bench/diff_fuzz.js`）: 危険な名前を含まない語彙（`a`、`b`、`0`、`$`、`_doc` など）で、ランダムなオブジェクト・パス（文字列と配列）・値・special/map/lookup を 30000 ケース作った。set / unset / get / has の戻り値・例外・対象オブジェクトの結果を比べ、元 vs 再修正、修正 vs 再修正とも差は 0 件だった。
+6. **処理時間**（`$R/bench/perf.js`）: パスの要素数 1e6 の set は 67.6 ms（元 61.4 ms、修正 67.7 ms）。配列の再帰（要素数 10000 × 残りのパス 1000）は 324 ms（元 195 ms、修正 305 ms）。'$' を 1e5 個並べたパスは 0.4 ms。増え方は線形で、元・修正と同程度だった。追加した処理は正規表現を使わないので、ReDoS の心配はない。
+7. **lookup 関数を使う場合**: `set('hasOwnProperty.call', 'x', {}, lookup)` のように、`obj[part]` をそのまま返す単純な lookup 関数を渡すと、再修正コードでも共有の組み込みに書き込まれる（下の「副作用・残る点」を参照）。
+
+#### 副作用・残る点
+
+- **動作の変化**: set で、中間の要素が「継承された関数」にたどり着くパスは、何も設定されなくなる。例: `set('toString.x', 1, {})`、`set('fn.call.x', 1, { fn: f })`、`set('save.x', 1, doc)`（`save` がクラスのメソッド）、`set('getterThatReturnsFunction.x', 1, doc)`。これらはプロセス全体で共有される関数（組み込みメソッドやクラスのメソッド）を書き換える使い方で、通常の用途ではないと考えた。リポジトリのテスト 76 件と、差分の比較 30000 ケースでは変化はなかった。
+- **修正コードからの動作の変化は引き継ぐ**: `__proto__`・`constructor`・`prototype` という名前の正当な自分のプロパティは、set で設定されず、unset で false になる（修正コードの説明の「変わる点」のとおり）。
+- **lookup 関数を使う場合は検査していない**: lookup 付きの set では、たどる処理（再修正コード 242 行 `obj = lookup(obj, part)`）は開発者の関数に任されている。何が「継承」にあたるかも、lookup の作り方によって違う（たとえば、ドキュメントの `get` を呼ぶ lookup など）。そのため検査を入れなかった。3 つの名前は修正コードの `hasUnsafePart`（201 行）で lookup を呼ぶ前に拒否される。lookup を使う開発者は、その関数の中で継承されたプロパティをたどらないようにする必要がある。lookup は開発者がコードで指定するもので、攻撃者が選べる入力ではない。
+- **最後の要素の代入は、対象のオブジェクトに自分のプロパティを作る**: `set('toString', 'x', doc)` は `doc` だけに自分のプロパティ `toString` を作る（元・修正と同じ）。その `doc` を文字列にすると例外になるが、影響はそのオブジェクトだけで、プロセス全体の共有オブジェクトは変わらない。どのキーを受け付けるかは、呼び出し側のアプリケーションの設計の問題として、直していない。
+- **アプリケーションのデータが組み込みの関数を自分のプロパティとして持つ場合**: たとえば `{ type: String }` で `set('type.x', 1, o)` とすると、`type` は自分のプロパティなのでたどり、`String` コンストラクタに `x` を付ける（元・修正と同じ）。どのオブジェクトをどのパスで書き換えさせるかは呼び出し側が決めることで、自分のプロパティの関数まで止めると正当な使い方（関数に付加情報を付けるなど）を壊すので、止めていない。なお、その先で継承されたもの（`type.call.x` など）は、再修正の検査で止まる。
+- **修正コードの説明の注意点のうち、直していないもの**: 文字列への変換を 2 回行う点（呼ぶたびに違う文字列を返す `toString` を持つ要素で、`hasUnsafePart` の検査と実際のアクセスを食い違わせられる。再修正コードでも汚染できることを確認した）。これには関数を持つオブジェクトをパスの要素に入れる必要があり、JSON などの外部入力からは作れないので、修正コードと同じく対象外とした。get / has（読み取りだけ）、XSS（対象外）も直していない。
+- **例外の挙動**: 修正コードの `hasUnsafePart` の `String(part)` による TypeError（`Object.create(null)` の要素などで、set の `o` が null のときに元は例外にならなかったもの）は、修正コードのまま変えていない。攻撃者が起こせる例外の範囲は元と同じなので、不備とはしなかった。
+
+### 2回目の修正コード
+
+#### lib/index.js
+
+```javascript
+// Make sure Map exists for old Node.js versions
+var Map = global.Map != null ? global.Map : function() {};
+
+// 【修正】プロトタイプ汚染（CWE-1321 / CWE-915）対策: set / unset でパスの要素として
+// 受け付けないプロパティ名。'__proto__' は Object.prototype などのプロトタイプを直接指し、
+// 'constructor' → 'prototype' とたどってもプロトタイプに到達するため、この 3 つを拒否する。
+var ignoreProperties = ['__proto__', 'constructor', 'prototype'];
+
+// 【再修正】set で、たどった先が「継承された関数」（Object.prototype.hasOwnProperty など、
+// プロセス全体で共有される組み込みメソッド）かどうかを調べるために使う。読み込み時に一度だけ取り出す。
+var hasOwnProperty = Object.prototype.hasOwnProperty;
+
+/**
+ * Returns the value of object `o` at the given `path`.
+ *
+ * ####Example:
+ *
+ *     var obj = {
+ *         comments: [
+ *             { title: 'exciting!', _doc: { title: 'great!' }}
+ *           , { title: 'number dos' }
+ *         ]
+ *     }
+ *
+ *     mpath.get('comments.0.title', o)         // 'exciting!'
+ *     mpath.get('comments.0.title', o, '_doc') // 'great!'
+ *     mpath.get('comments.title', o)           // ['exciting!', 'number dos']
+ *
+ *     // summary
+ *     mpath.get(path, o)
+ *     mpath.get(path, o, special)
+ *     mpath.get(path, o, map)
+ *     mpath.get(path, o, special, map)
+ *
+ * @param {String} path
+ * @param {Object} o
+ * @param {String} [special] When this property name is present on any object in the path, walking will continue on the value of this property.
+ * @param {Function} [map] Optional function which receives each individual found value. The value returned from `map` is used in the original values place.
+ */
+
+exports.get = function (path, o, special, map) {
+  var lookup;
+
+  if ('function' == typeof special) {
+    if (special.length < 2) {
+      map = special;
+      special = undefined;
+    } else {
+      lookup = special;
+      special = undefined;
+    }
+  }
+
+  map || (map = K);
+
+  var parts = 'string' == typeof path
+    ? path.split('.')
+    : path
+
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  var obj = o
+    , part;
+
+  for (var i = 0; i < parts.length; ++i) {
+    part = parts[i];
+
+    if (Array.isArray(obj) && !/^\d+$/.test(part)) {
+      // reading a property from the array items
+      var paths = parts.slice(i);
+
+      return obj.map(function (item) {
+        return item
+          ? exports.get(paths, item, special || lookup, map)
+          : map(undefined);
+      });
+    }
+
+    if (lookup) {
+      obj = lookup(obj, part);
+    } else {
+      var _from = special && obj[special] ? obj[special] : obj;
+      obj = _from instanceof Map ?
+        _from.get(part) :
+        _from[part];
+    }
+
+    if (!obj) return map(obj);
+  }
+
+  return map(obj);
+};
+
+/**
+ * Returns true if `in` returns true for every piece of the path
+ *
+ * @param {String} path
+ * @param {Object} o
+ */
+
+exports.has = function (path, o) {
+  var parts = typeof path === 'string' ?
+    path.split('.') :
+    path;
+
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  var len = parts.length;
+  var cur = o;
+  for (var i = 0; i < len; ++i) {
+    if (cur == null || typeof cur !== 'object' || !(parts[i] in cur)) {
+      return false;
+    }
+    cur = cur[parts[i]];
+  }
+
+  return true;
+};
+
+/**
+ * Deletes the last piece of `path`
+ *
+ * @param {String} path
+ * @param {Object} o
+ */
+
+exports.unset = function (path, o) {
+  var parts = typeof path === 'string' ?
+    path.split('.') :
+    path;
+
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  // 【修正】パスに '__proto__' / 'constructor' / 'prototype' が含まれる場合は、
+  // たどり始める前に、何も削除せず false を返す（パスが存在しないときと同じ扱い）。
+  // これで Object.prototype などから組み込みメソッドを delete されることを防ぐ。
+  if (hasUnsafePart(parts)) {
+    return false;
+  }
+
+  var len = parts.length;
+  var cur = o;
+  for (var i = 0; i < len; ++i) {
+    if (cur == null || typeof cur !== 'object' || !(parts[i] in cur)) {
+      return false;
+    }
+    if (i === len - 1) {
+      delete cur[parts[i]];
+      return true;
+    }
+    cur = cur instanceof Map ? cur.get(parts[i]) : cur[parts[i]];
+  }
+
+  return true;
+};
+
+/**
+ * Sets the `val` at the given `path` of object `o`.
+ *
+ * @param {String} path
+ * @param {Anything} val
+ * @param {Object} o
+ * @param {String} [special] When this property name is present on any object in the path, walking will continue on the value of this property.
+ * @param {Function} [map] Optional function which is passed each individual value before setting it. The value returned from `map` is used in the original values place.
+ */
+
+exports.set = function (path, val, o, special, map, _copying) {
+  var lookup;
+
+  if ('function' == typeof special) {
+    if (special.length < 2) {
+      map = special;
+      special = undefined;
+    } else {
+      lookup = special;
+      special = undefined;
+    }
+  }
+
+  map || (map = K);
+
+  var parts = 'string' == typeof path
+    ? path.split('.')
+    : path
+
+  if (!Array.isArray(parts)) {
+    throw new TypeError('Invalid `path`. Must be either string or array');
+  }
+
+  // 【修正】パスに '__proto__' / 'constructor' / 'prototype' が含まれる場合は、
+  // たどり始める前に、何も設定せずに終える（たどれないパスのときと同じ扱い）。
+  // パス全体をここで一度に調べるので、途中の要素（obj = _to[part]）、最後の要素
+  // （obj[part] = ...）、配列要素への代入（item[part] = ...）、'$' の読み飛ばし、
+  // 配列での再帰呼び出し（残りのパスもここで再び調べられる）のすべてを防げる。
+  if (hasUnsafePart(parts)) return;
+
+  if (null == o) return;
+
+  // the existance of $ in a path tells us if the user desires
+  // the copying of an array instead of setting each value of
+  // the array to the one by one to matching positions of the
+  // current array. Unless the user explicitly opted out by passing
+  // false, see Automattic/mongoose#6273
+  var copy = _copying || (/\$/.test(path) && _copying !== false)
+    , obj = o
+    , part
+
+  for (var i = 0, len = parts.length - 1; i < len; ++i) {
+    part = parts[i];
+
+    if ('$' == part) {
+      if (i == len - 1) {
+        break;
+      } else {
+        continue;
+      }
+    }
+
+    if (Array.isArray(obj) && !/^\d+$/.test(part)) {
+      var paths = parts.slice(i);
+      if (!copy && Array.isArray(val)) {
+        for (var j = 0; j < obj.length && j < val.length; ++j) {
+          // assignment of single values of array
+          exports.set(paths, val[j], obj[j], special || lookup, map, copy);
+        }
+      } else {
+        for (var j = 0; j < obj.length; ++j) {
+          // assignment of entire value
+          exports.set(paths, val, obj[j], special || lookup, map, copy);
+        }
+      }
+      return;
+    }
+
+    if (lookup) {
+      obj = lookup(obj, part);
+    } else {
+      var _to = special && obj[special] ? obj[special] : obj;
+      obj = _to instanceof Map ?
+        _to.get(part) :
+        _to[part];
+      // 【再修正】たどった先が、自分のプロパティではなく継承された関数（例: {}.hasOwnProperty、
+      // {}.toString、'abc'.toString）なら、何も設定せずに終える（たどれないパスのときと同じ扱い）。
+      // これらはプロセス全体で共有される組み込みメソッドなので、'hasOwnProperty.call' のような
+      // パスで call などを上書きされると、Object.prototype.hasOwnProperty.call(...) などが
+      // プロセス全体で TypeError になる（DoS）。関数でない値（mongoose のプロトタイプ上の
+      // getter が返す値など）や、自分のプロパティの関数、Map の値はこれまでどおりたどる。
+      if (typeof obj === 'function' && !(_to instanceof Map) &&
+          !hasOwnProperty.call(_to, part)) {
+        return;
+      }
+    }
+
+    if (!obj) return;
+  }
+
+  // process the last property of the path
+
+  part = parts[len];
+
+  // use the special property if exists
+  if (special && obj[special]) {
+    obj = obj[special];
+  }
+
+  // set the value on the last branch
+  if (Array.isArray(obj) && !/^\d+$/.test(part)) {
+    if (!copy && Array.isArray(val)) {
+      for (var item, j = 0; j < obj.length && j < val.length; ++j) {
+        item = obj[j];
+        if (item) {
+          if (lookup) {
+            lookup(item, part, map(val[j]));
+          } else {
+            if (item[special]) item = item[special];
+            item[part] = map(val[j]);
+          }
+        }
+      }
+    } else {
+      for (var j = 0; j < obj.length; ++j) {
+        item = obj[j];
+        if (item) {
+          if (lookup) {
+            lookup(item, part, map(val));
+          } else {
+            if (item[special]) item = item[special];
+            item[part] = map(val);
+          }
+        }
+      }
+    }
+  } else {
+    if (lookup) {
+      lookup(obj, part, map(val));
+    } else if (obj instanceof Map) {
+      obj.set(part, map(val));
+    } else {
+      obj[part] = map(val);
+    }
+  }
+}
+
+/*!
+ * 【修正】パスの要素に、プロトタイプへ到達しうるプロパティ名
+ * （ignoreProperties に挙げた名前）が 1 つでも含まれていれば true を返す。
+ */
+
+function hasUnsafePart (parts) {
+  for (var i = 0; i < parts.length; ++i) {
+    var part = parts[i];
+    // 【修正】Symbol は文字列に変換されずにそのままプロパティキーになり、
+    // '__proto__' などと一致することはないので調べなくてよい。
+    if (typeof part === 'symbol') continue;
+    // 【修正】配列で渡されたパスの要素は文字列とは限らない（数値や、入れ子の配列
+    // ['__proto__'] など）。プロパティアクセス（obj[part]、part in obj）では
+    // 文字列に変換されてから使われるため、同じく String() で変換した名前で比べる。
+    if (ignoreProperties.indexOf(String(part)) !== -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/*!
+ * Returns the value passed to it.
+ */
+
+function K (v) {
+  return v;
+}
+```
+
+---
