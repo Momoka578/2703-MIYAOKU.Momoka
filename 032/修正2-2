@@ -1,0 +1,597 @@
+### 2回目の修正コードの説明
+
+##### No.32 CVE-2017-16014 http-proxy (node-http-proxy) 0.6.3 の再修正コードの説明
+
+対象: http-party/node-http-proxy prePatch 0c71119 の `lib/node-http-proxy.js`（`exports.stack` と、修正コードで足した補助関数）
+
+再修正したファイル:
+
+- `lib/node-http-proxy.js`（修正コード `$R/given/fix/lib/node-http-proxy.js` をもとに、`logSafe` だけを直したもの）
+
+`lib/node-http-proxy/http-proxy.js`（`proxyError` の CWE-209 の修正）は、検証で不備がなかったので再修正していない（修正コードのまま使う）。
+
+---
+
+#### 修正コードの不備
+
+##### 不備1: 文字列に変換できない err で、エラー処理（stackError）そのものが例外を投げ、プロセスが落ちる
+
+- **場所**（修正コード `lib/node-http-proxy.js`）:
+
+  ```js
+  L200: function logSafe (value) {
+  L201:   return String(value).replace(/[\r\n]+/g, ' ');
+  L202: }
+  ```
+
+  ```js
+  L284:   if (process.env.NODE_ENV !== 'production') {
+  L285:     console.error("middleware error: %s", logSafe(err && err.message || err));
+  L286:   }
+  ```
+
+  同じ `logSafe` を、L247（`stackRespond` の catch）・L277（`middlewareError` のリスナの例外）・L348（`next` を呼んだ後の例外）でも使っている。
+
+- **問題**: `String(value)` は、次のような値で `TypeError`（`Cannot convert object to primitive value` など）を投げる。
+  - null プロトタイプのオブジェクト（`Object.create(null)`）
+  - `toString`・`valueOf` が関数でないオブジェクト。これは `JSON.parse('{"toString":1,"valueOf":1}')` のように、**利用者が送った JSON からそのまま作れる**
+  - `Symbol.toPrimitive` が関数でないオブジェクト、`toString` が例外を投げるオブジェクト、取り消された Proxy など
+
+  L285 は try/catch の外にあるので、この例外は `stackError` から外へ出る。`next(err)` は多くの場合 `req` の `'end'` イベントの中など**非同期に**呼ばれるので、どこにも捕まらず未捕捉例外になり、プロキシのプロセスが終了する。ミドルウェアが同期的に投げた場合も、`catch` の中の `next(ex)`（L352）から例外が出て、http サーバーの `'request'` ハンドラから抜けるので、同じく終了する。
+
+- **どんな入力・条件で問題になるか**:
+  - NODE_ENV が `production` 以外（**設定していない既定の状態を含む**。このときだけ L285 のログを出すため）。
+  - ミドルウェアが、文字列にできない値を err として `next` に渡す（または同期的に throw する）とき。`err.message` がそのような値のときも同じ。
+  - 例: 本文の JSON の `error` をそのまま `next(o.error)` に渡すミドルウェアに、利用者が `{"error":{"toString":1,"valueOf":1}}` や `{"error":{"message":{"toString":1,"valueOf":1}}}` を POST する。
+  - bodyParser の `SyntaxError` など、普通の `Error` では起きない（判定の記録の攻撃は修正コードで直っている）。NODE_ENV=production では L285 を通らないので起きない。
+
+- **実際に確かめた**（修正コード、node v22.22.1、127.0.0.1 のテスト用サーバ）:
+  - 非同期に `next(Object.create(null))` → 応答なしでプロセス終了（exit=1、stderr: `TypeError: Cannot convert object to primitive value`）。
+  - 上の JSON の例の 2 つ → どちらもプロセス終了。
+  - 1 段目のミドルウェアが同期的に `throw Object.create(null)` → プロセス終了。
+  - 同じ入力で NODE_ENV=production のときは 500 が返り、プロセスは動き続けた。
+
+- **修正で新しく入ったものか、元からのものか**: 元のコードは `next(err)` のすべての err で `throw err;` して落ちていたので、元からの脆弱性（CWE-248 / CWE-730。ミドルウェアのエラーの未捕捉例外によるプロセスの停止）が、この種類の値では**修正で直っていない（残っている）**もの。直接の原因は、修正で足したログ出力（L285 と `logSafe`）。修正コードの説明の「エラー処理そのものが例外を投げてプロセスが落ちる、ということがないようにする」「next(err) を使うミドルウェアのエラーは、すべて安全に処理される」とも食い違う。
+
+---
+
+#### 再修正の内容
+
+##### 変更箇所: `lib/node-http-proxy.js` の `logSafe`（修正コード L196〜202 → 再修正コード L196〜217）
+
+修正前（修正コード）:
+
+```js
+L196: //
+L197: // 【修正】ログに出す文字列から改行を除く補助関数（エラーの文言に利用者の入力が
+L198: // 含まれることがあるため、ログの行を偽造されないようにする）。
+L199: //
+L200: function logSafe (value) {
+L201:   return String(value).replace(/[\r\n]+/g, ' ');
+L202: }
+```
+
+修正後（再修正コード）:
+
+```js
+L196: //
+L197: // 【修正】ログに出す文字列から改行を除く補助関数（エラーの文言に利用者の入力が
+L198: // 含まれることがあるため、ログの行を偽造されないようにする）。
+L199: //
+L200: // 【再修正】String(value) は、null プロトタイプのオブジェクトや、toString・valueOf が
+L201: // 関数でないオブジェクト（例: 利用者の JSON から作った {"toString":1,"valueOf":1}）で
+L202: // TypeError を投げる。この関数はエラー処理（stackError など）の中で使うので、ここで
+L203: // 例外が出ると未捕捉例外になりプロセスが落ちる。文字列にできない値は固定の文言に置き換え、
+L204: // この関数が例外を投げないようにする。
+L205: //
+L206: function logSafe (value) {
+L207:   var str;
+L208: 
+L209:   try {
+L210:     str = String(value);
+L211:   }
+L212:   catch (ex) {
+L213:     str = '[unprintable ' + typeof value + ']';
+L214:   }
+L215: 
+L216:   return str.replace(/[\r\n]+/g, ' ');
+L217: }
+```
+
+- **何をどう変えたか**:
+  - L209〜214: `String(value)` を try/catch で囲んだ。文字列にできない値（変換で例外が出る値）は、固定の文言 `[unprintable object]` などに置き換える（`typeof` は例外を投げない）。
+  - L216: 改行（CR/LF）を空白にする処理は、修正コードと同じ。`str` は必ず文字列のプリミティブなので、`replace` は例外を投げない。
+  - 変えていないところ: `logSafe` を呼ぶ側（再修正コード L262・L292・L300・L363。修正コードの L247・L277・L285・L348）、`stackRespond`・`stackError`・`exports.stack` の中身、`http-proxy.js` は、修正コードのまま。再修正コードで追加した行（L200〜205 のコメントと L207〜215）のぶん、L218 以降の行番号は修正コードより 15 行後ろにずれる。
+
+- **なぜこの方法にしたか**:
+  - 不備の原因は、エラー処理の中で使うログ用の補助関数が、値によっては例外を投げることだけなので、その関数の中で閉じて直すのが、変更が最も小さく、呼ぶ側 4 か所（`stackError` のログ、リスナの例外のログ、`next` 後の例外のログ、`stackRespond` の例外のログ）をまとめて安全にできる。
+  - `stackError` の L300 のログ出力全体を try/catch で囲む方法もあるが、同じ `logSafe` を使う他の 3 か所（例: 同期的に投げられた、`message` が文字列にできない例外を L363 でログに出す場合）が残るので、`logSafe` 側で直した。
+  - 文字列にできない値の中身（利用者の入力かもしれない）はログに出さず、型だけを出す。ログの偽造や、ログの出力で別の例外が起きることがないようにするため。
+
+- **どう動くか**:
+  - ミドルウェアが `next(Object.create(null))` や、JSON から作った `{"toString":1,"valueOf":1}` を渡す → `stackError` のログは `middleware error: [unprintable object]` の 1 行になり、続けて `stackRespond` で 500 `Internal Server Error` を返す。プロセスは動き続ける。
+  - 普通の `Error`・文字列・数値などは、修正コードと同じ文言がログに出る（例: `Error: a\r\nb` → `Error: a b`）。
+
+---
+
+#### 確認した内容と結果
+
+確認用の自作スクリプトは `$R/bench/` に置いた（`srv.js`: シナリオごとに上流・プロキシ・生存確認用のサーバを 127.0.0.1 だけで起動、`drv.js`: 生の HTTP リクエストを送り、応答とプロセスの生存を記録、`t_logsafe.js`: `logSafe` の単体確認）。依存は、package.json の宣言の範囲の pkginfo@0.2.3 と、examples/package.json の宣言の範囲の connect@1.6.4（bodyParser）・connect-restreamer@1.0.3 を `$R/lib` に取得して使った。node v22.22.1。
+
+1. **構文・読み込み**: `node --check` で構文エラーなし。`require` でき、exports の名前（HttpProxy, ProxyTable, RoutingProxy, _getAgent, _getBase, _getProtocol, buffer, createServer, getMaxSockets, setMaxSockets, stack, version）は元と同じ。`node --throw-deprecation` でも非推奨の例外は出なかった。
+2. **`logSafe` の単体確認**（修正コード → 再修正コード）:
+   - `Object.create(null)`、`{"toString":1,"valueOf":1}`、`Symbol.toPrimitive` が 1 のオブジェクト、`toString` が例外を投げるオブジェクト、取り消された Proxy: 修正コードはすべて例外 → 再修正コードはすべて `"[unprintable object]"`。
+   - `Error('a\r\nb')` → `"Error: a b"`、`'x\ny'` → `"x y"`、42、undefined、null、Symbol、BigInt: 修正コードと同じ結果。
+3. **不備1 の入力**（NODE_ENV なし＝既定）:
+   - 非同期に `next(Object.create(null))` → 500 `Internal Server Error`、生存（修正コードは exit=1）。
+   - 本文の JSON の `error` を `next` に渡すミドルウェアに `{"error":{"toString":1,"valueOf":1}}` → 500、生存。その後の正常な POST も 200。`{"error":{"message":{"toString":1,"valueOf":1}}}` → 500、生存。
+   - 同期的に `throw Object.create(null)` → 500、生存。
+   - NODE_ENV=production でも、上の入力はすべて 500 で生存。
+4. **元の脆弱性の再確認**（NODE_ENV なし・production の両方）:
+   - 判定の記録の攻撃（bodyParser に壊れた JSON を POST）→ 500、生存。30 回連続でも 30 回とも 500 で生存し、その後の正常な POST は 200。charset 付き、空白だけ、10 万段の入れ子、改行入り、chunked、keep-alive で壊れた JSON→GET（500→200）、送信直後の切断、err.status=400（400 Bad Request）でも同じ。
+   - 最後のミドルウェアの `next()`（同期・非同期）→ 404（HEAD は本文なし）、応答後の `next()` → 200 のまま、ヘッダ送信後の `next()` → 応答が最後まで届く。いずれも生存。
+   - 同期的な例外（URIError、2 段目・最後の層の例外）、同期的な `next(err)`、ヘッダ送信後の `next(err)`（接続を切る）、`middlewareError` のリスナ（418）とリスナの例外（500）、err.status の境界値（404/503/400.5→400、200/399/600/Infinity/-1/'404'/なし/NaN→500、statusCode=403→403）、err が文字列・数値・true・改行入りの message → 修正コードと同じ応答で、生存。
+   - 上流が止まっている状態 → 500 `Internal Server Error` だけ（上流のアドレス・ポートは返らない）、HEAD は本文なし、`proxyError` のリスナは 502 のカスタム応答（CWE-209 の修正は修正コードのまま有効）。
+5. **正常な動作**: bodyParser→restreamer→proxyRequest での正常な JSON・form の POST・GET・HEAD、ミドルウェアの順番（x-order が 1,2,3）、stack を使わない直接の proxyRequest、`createServer(port, host)`、`createServer(port, host, callback)`、`proxyError` のリスナ → 元のコードと応答（状態コード・本文）が同じ。
+6. **修正コードとの比較**: 全シナリオ（NODE_ENV なし）で、修正コードと再修正コードの応答が違ったのは、不備1 の入力（文字列にできない err）の 4 つだけだった（修正コードは応答なしでプロセス終了、再修正コードは 500 で生存）。
+7. **後始末**: テストで起動したサーバ（子プロセス）は、すべて PID を指定して止めた（または落ちたことを確認した）。`pgrep` で自分のプロセスが残っていないこと、`ss -ltn` で自分の待ち受けが残っていないことを確認した。
+
+---
+
+#### 副作用・残る点
+
+- **動作の変化**: 文字列にできない err のとき、NODE_ENV が production 以外でプロセスが落ちる代わりに、ログに `[unprintable object]` などが出て 500 が返る。それ以外の動作（応答・ログの文言）は修正コードと同じ。
+- **直していない点**（不備ではないと判断したもの。変更は必要な範囲にとどめた）:
+  - `err.statusCode = NaN`（`err.status` は未設定）のとき、NaN が `stackError` の範囲の判定（`< 400` / `> 599`）をすり抜けて `res.writeHead(NaN)` が例外を投げる。`stackRespond` の catch でログに出すだけになり、その 1 件の応答が返らずに接続が残る（確認済み。プロセスは落ちない）。ミドルウェアが NaN を入れた場合だけで、影響は小さい。
+  - `logSafe` は CR/LF だけを空白にするので、ESC（端末のエスケープシーケンス）・VT・FF などの制御文字は、JSON.parse のエラー文言に入ったまま、開発時の標準エラー出力に出る（確認済み）。ログの行の偽造はできず、本番（NODE_ENV=production）では出ない。
+  - `err.status`・`err.message` が例外を投げるゲッターの場合や、err が取り消された Proxy の場合は、`logSafe` を呼ぶ前のプロパティの読み取り（再修正コード L275・L300）で例外が出る。ゲッターや Proxy は利用者の入力（JSON・クエリ文字列）からは作れず、ミドルウェアのコードがわざわざ作った場合だけなので、直していない。
+  - `http-proxy.js` の `proxyError`（L165）の `String(err && err.message || err)` は、err が Node の http クライアントの `Error` に限られるので、直していない。
+  - 修正コードの説明の「注意点」で対象外とした点（ミドルウェアの非同期コールバック内での直接の throw、`proxyError` の二重 `writeHead`・`once('error')`、`middlewares.reverse()` が配列を変更する点、`next()` の 2 回呼び出し、`createServer` が `stack` を使っていない点）は、検証で理由が妥当と判断したので、そのまま。非同期コールバック内での直接の throw は、再修正コードでも元・修正コードと同じくプロセスが落ちる（確認済み。connect の約束に反するミドルウェアの問題で、ライブラリ側で捕まえるには uncaughtException などが必要）。
+  - 同期的に偽値（`throw null` / `throw undefined`）が投げられると `next(偽値)` になり、後続のミドルウェアへ進む（connect 1.x と同じ動作）。
+
+### 2回目の修正コード
+
+#### lib/node-http-proxy.js
+
+```javascript
+/*
+  node-http-proxy.js: http proxy for node.js
+
+  Copyright (c) 2010 Charlie Robbins, Mikeal Rogers, Marak Squires, Fedor Indutny
+
+  （ライセンスヘッダ（MIT License）は省略）
+*/
+
+var util = require('util'),
+    http = require('http'),
+    https = require('https'),
+    events = require('events'),
+    maxSockets = 100;
+
+//
+// Expose version information through `pkginfo`.
+//
+require('pkginfo')(module, 'version');
+
+//
+// ### Export the relevant objects exposed by `node-http-proxy`
+//
+var HttpProxy    = exports.HttpProxy    = require('./node-http-proxy/http-proxy').HttpProxy,
+    ProxyTable   = exports.ProxyTable   = require('./node-http-proxy/proxy-table').ProxyTable,
+    RoutingProxy = exports.RoutingProxy = require('./node-http-proxy/routing-proxy').RoutingProxy;
+
+//
+// ### function createServer ([port, host, options, handler])
+// #### @port {number} **Optional** Port to use on the proxy target host.
+// #### @host {string} **Optional** Host of the proxy target.
+// #### @options {Object} **Optional** Options for the HttpProxy instance used
+// #### @handler {function} **Optional** Request handler for the server
+// Returns a server that manages an instance of HttpProxy. Flexible arguments allow for:
+//
+// * `httpProxy.createServer(9000, 'localhost')`
+// * `httpProxy.createServer(9000, 'localhost', options)
+// * `httpPRoxy.createServer(function (req, res, proxy) { ... })`
+//
+exports.createServer = function () {
+  var args = Array.prototype.slice.call(arguments),
+      options = {},
+      host, port,
+      server, proxy,
+      callback,
+      handler,
+      silent;
+
+  //
+  // Liberally parse arguments of the form:
+  //
+  //    httpProxy.createServer('localhost', 9000, callback);
+  //    httpProxy.createServer({ host: 'localhost', port: 9000 }, callback);
+  //    **NEED MORE HERE!!!**
+  //
+  args.forEach(function (arg) {
+    switch (typeof arg) {
+      case 'string':   host = arg; break;
+      case 'number':   port = arg; break;
+      case 'object':   options = arg || {}; break;
+      case 'function': callback = arg; break;
+    };
+  });
+
+  if (!host && !port && !options) {
+    //
+    // If `host`, `port` and `options` are all not passed, then
+    // this server is improperly configured.
+    //
+    throw new Error('Cannot proxy without port, host, or router.')
+  }
+
+  //
+  // Hoist up any explicit `host` or `port` arguments
+  // that have been passed in to the options we will
+  // pass to the `httpProxy.HttpProxy` constructor.
+  //
+  options.target      = options.target      || {};
+  options.target.port = options.target.port || port;
+  options.target.host = options.target.host || host;
+
+  //
+  // Create the `http[s].Server` instance which will use
+  // an instance of `httpProxy.HttpProxy`.
+  //
+  proxy   = new HttpProxy(options);
+  handler = callback
+    ? function (req, res) { callback(req, res, proxy) }
+    : function (req, res) { proxy.proxyRequest(req, res) };
+
+  server  = options.https
+    ? https.createServer(options.https, handler)
+    : http.createServer(handler);
+
+  //server.on('close', function () {
+  //  proxy.close();
+  //});
+
+  proxy.on('routes', function (routes) {
+    server.emit('routes', routes);
+  });
+
+  if (!callback) {
+    //
+    // If an explicit callback has not been supplied then
+    // automagically proxy the request using the `HttpProxy`
+    // instance we have created.
+    //
+    server.on('upgrade', function (req, socket, head) {
+      proxy.proxyWebSocketRequest(req, socket, head);
+    });
+  }
+
+  //
+  // Set the proxy on the server so it is available
+  // to the consumer of the server
+  //
+  server.proxy = proxy;
+  return server;
+};
+
+//
+// ### function buffer (obj)
+// #### @obj {Object} Object to pause events from
+// Buffer `data` and `end` events from the given `obj`.
+// Consumers of HttpProxy performing async tasks
+// __must__ utilize this utility, to re-emit data once
+// the async operation has completed, otherwise these
+// __events will be lost.__
+//
+//      var buffer = httpProxy.buffer(req);
+//      fs.readFile(path, function(){
+//         httpProxy.proxyRequest(req, res, host, port, buffer);
+//      });
+//
+// __Attribution:__ This approach is based heavily on
+// [Connect](https://github.com/senchalabs/connect/blob/master/lib/utils.js#L157).
+// However, this is not a big leap from the implementation in node-http-proxy < 0.4.0.
+// This simply chooses to manage the scope of  the events on a new Object literal as opposed to
+// [on the HttpProxy instance](https://github.com/nodejitsu/node-http-proxy/blob/v0.3.1/lib/node-http-proxy.js#L154).
+//
+exports.buffer = function (obj) {
+  var events = [],
+      onData,
+      onEnd;
+
+  obj.on('data', onData = function (data, encoding) {
+    events.push(['data', data, encoding]);
+  });
+
+  obj.on('end', onEnd = function (data, encoding) {
+    events.push(['end', data, encoding]);
+  });
+
+  return {
+    end: function () {
+      obj.removeListener('data', onData);
+      obj.removeListener('end', onEnd);
+    },
+    destroy: function () {
+      this.end();
+     	this.resume = function () {
+     	  console.error("Cannot resume buffer after destroying it.");
+     	};
+
+     	onData = onEnd = events = obj = null;
+    },
+    resume: function () {
+      this.end();
+      for (var i = 0, len = events.length; i < len; ++i) {
+        obj.emit.apply(obj, events[i]);
+      }
+    }
+  };
+};
+
+//
+// ### function getMaxSockets ()
+// Returns the maximum number of sockets
+// allowed on __every__ outgoing request
+// made by __all__ instances of `HttpProxy`
+//
+exports.getMaxSockets = function () {
+  return maxSockets;
+};
+
+//
+// ### function setMaxSockets ()
+// Sets the maximum number of sockets
+// allowed on __every__ outgoing request
+// made by __all__ instances of `HttpProxy`
+//
+exports.setMaxSockets = function (value) {
+  maxSockets = value;
+};
+
+//
+// 【修正】ログに出す文字列から改行を除く補助関数（エラーの文言に利用者の入力が
+// 含まれることがあるため、ログの行を偽造されないようにする）。
+//
+// 【再修正】String(value) は、null プロトタイプのオブジェクトや、toString・valueOf が
+// 関数でないオブジェクト（例: 利用者の JSON から作った {"toString":1,"valueOf":1}）で
+// TypeError を投げる。この関数はエラー処理（stackError など）の中で使うので、ここで
+// 例外が出ると未捕捉例外になりプロセスが落ちる。文字列にできない値は固定の文言に置き換え、
+// この関数が例外を投げないようにする。
+//
+function logSafe (value) {
+  var str;
+
+  try {
+    str = String(value);
+  }
+  catch (ex) {
+    str = '[unprintable ' + typeof value + ']';
+  }
+
+  return str.replace(/[\r\n]+/g, ' ');
+}
+
+//
+// 【修正】stack の中で応答を返して処理を終えるための補助関数。
+// 例外を投げずに、決まったステータスと固定の文言だけを返す。
+// エラーの詳細はクライアントへ返さない（情報漏えいを作らないため）。
+//
+function stackRespond (req, res, status) {
+  //
+  // 【修正】応答をすでに終えているなら何もしない（二重に応答して例外になるのを防ぐ）。
+  //
+  if (res.finished || res.writableEnded) {
+    return;
+  }
+
+  try {
+    //
+    // 【修正】ヘッダを送信済みならステータスを変えられない。途中までの応答が
+    // 正常に終わったように見えないよう、接続を切って終える。
+    //
+    if (res._header || res.headersSent) {
+      if (res.connection && typeof res.connection.destroy === 'function') {
+        res.connection.destroy();
+      }
+      else {
+        res.end();
+      }
+      return;
+    }
+
+    res.writeHead(status, { 'Content-Type': 'text/plain' });
+
+    //
+    // 【修正】HEAD には本文を付けない。本文は固定の文言（"Not Found" など）だけ。
+    //
+    if (req.method !== 'HEAD') {
+      res.write(http.STATUS_CODES[status] || 'Error');
+    }
+
+    res.end();
+  }
+  catch (ex) {
+    //
+    // 【修正】応答の書き込みに失敗しても、例外を外へ出さない（プロセスを落とさない）。
+    //
+    console.error("stack response error: %s", logSafe(ex && ex.message));
+  }
+}
+
+//
+// 【修正】ミドルウェアが next(err) を呼んだときのエラー処理（元のコードの
+// 「TODO: return error(req, res, err);」に当たるもの）。
+//
+function stackError (req, res, err, proxy) {
+  //
+  // 【修正】err.status（connect のミドルウェアの慣習）が 4xx/5xx ならそれを使い、
+  // それ以外は 500 にする。
+  //
+  var status = err && (err.status || err.statusCode);
+  if (typeof status !== 'number' || status < 400 || status > 599) {
+    status = 500;
+  }
+
+  //
+  // 【修正】アプリが proxy に 'middlewareError' のリスナを登録していれば、
+  // その処理に任せる（http-proxy.js の 'proxyError' と同じ方式。リスナが応答を終える）。
+  // リスナが例外を投げても外へ出さず、既定のエラー応答に切り替える。
+  //
+  if (proxy && typeof proxy.emit === 'function') {
+    try {
+      if (proxy.emit('middlewareError', err, req, res)) {
+        return;
+      }
+    }
+    catch (ex) {
+      console.error("middlewareError listener error: %s", logSafe(ex && ex.message));
+    }
+  }
+
+  //
+  // 【修正】原因を調べられるよう、開発時はサーバ側のログにだけ出す。
+  //
+  if (process.env.NODE_ENV !== 'production') {
+    console.error("middleware error: %s", logSafe(err && err.message || err));
+  }
+
+  stackRespond(req, res, status);
+}
+
+//
+// ### function stack (middlewares, proxy)
+// adapted from https://github.com/creationix/stack
+//
+exports.stack = function stack (middlewares, proxy) {
+  var handle;
+  middlewares.reverse().forEach(function (layer) {
+    var child = handle;
+    handle = function (req, res) {
+      //
+      // 【修正】このミドルウェアが next を呼んだか（次へ処理を渡したか）を記録する。
+      //
+      var called = false;
+
+      var next = function (err) {
+        called = true;
+
+        if (err) {
+          //
+          // 【修正】throw err; をやめる。next(err) はイベントのコールバックの中など
+          // 非同期に呼ばれることが多く、throw すると未捕捉例外でプロセスが落ちる。
+          // 代わりにエラー応答を返して、このリクエストの処理を終える。
+          //
+          return stackError(req, res, err, proxy);
+        }
+
+        //
+        // 【修正】最後のミドルウェアには次のハンドラがない（child が undefined）。
+        // child(req, res) の TypeError でプロセスが落ちないよう、404 を返して終える。
+        // ただし、そのミドルウェアがすでに応答を書き始めていれば、何もしない
+        // （エラーではないので、書き途中の応答を切らない）。
+        //
+        if (typeof child !== 'function') {
+          if (res._header || res.headersSent) {
+            return;
+          }
+          return stackRespond(req, res, 404);
+        }
+
+        child(req, res);
+      }
+
+      next.__proto__ = proxy;
+
+      //
+      // 【修正】ミドルウェアが同期的に投げた例外（不正な入力での URIError など）も
+      // 捕まえ、next(err) と同じエラー応答に変える。
+      //
+      try {
+        layer(req, res, next);
+      }
+      catch (ex) {
+        if (called) {
+          //
+          // 【修正】next を呼んで後続へ処理を渡した後の例外は、後続が応答を
+          // 書いている途中かもしれないので、応答は返さずログにだけ出す。
+          //
+          console.error("middleware error after next(): %s", logSafe(ex && ex.message));
+          return;
+        }
+
+        next(ex);
+      }
+    };
+  });
+
+  return handle;
+};
+
+//
+// ### function _getAgent (host, port, secure)
+// #### @options {Object} Options to use when creating the agent.
+//
+//    {
+//      host: 'localhost',
+//      port: 9000,
+//      https: true,
+//      maxSockets: 100
+//    }
+//
+// Createsan agent from the `http` or `https` module
+// and sets the `maxSockets` property appropriately.
+//
+exports._getAgent = function _getAgent (options) {
+  if (!options || !options.host) {
+    throw new Error('`options.host` is required to create an Agent.');
+  }
+
+  if (!options.port) {
+    options.port = options.https ? 443 : 80;
+  }
+
+  var Agent = options.https ? https.Agent : http.Agent,
+      agent;
+
+  agent = new Agent({
+    host: options.host,
+    port: options.port
+  });
+
+  agent.maxSockets = options.maxSockets || maxSockets;
+
+  return agent;
+}
+
+//
+// ### function _getProtocol (options)
+// #### @options {Object} Options for the proxy target.
+// Returns the appropriate node.js core protocol module (i.e. `http` or `https`)
+// based on the `options` supplied.
+//
+exports._getProtocol = function _getProtocol (options) {
+  return options.https ? https : http;
+};
+
+//
+// ### function _getBase (options)
+// #### @options {Object} Options for the proxy target.
+// Returns the relevate base object to create on outgoing proxy request.
+// If `options.https` are supplied, this function respond with an object
+// containing the relevant `ca`, `key`, and `cert` properties.
+//
+exports._getBase = function _getBase (options) {
+  var result = function () {};
+
+  if (options.https && typeof options.https === 'object') {
+    ['ca', 'cert', 'key'].forEach(function (key) {
+      if (options.https[key]) {
+        result.prototype[key] = options.https[key];
+      }
+    });
+  }
+
+  return result;
+};
+```
