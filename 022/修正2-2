@@ -1,0 +1,269 @@
+#### 再修正の内容
+
+##### 変更した箇所: `js/src/util.js` の `Util.getSelectorFromElement`（再修正コード 119〜135行）
+
+**修正前（修正コード 119〜129行）**
+
+```js
+L119:       try {
+L120:         // XSS 修正: 以前は $(selector) で存在確認をしていた。jQuery の $() は
+L121:         // "<" で始まる文字列を HTML として解析して要素を作るため、data-target / href に
+L122:         // HTML（例: onerror 付きの img タグ）が入っているとスクリプトが実行されていた。
+L123:         // document.querySelector() は文字列を CSS セレクタとしてだけ解釈し、HTML を
+L124:         // 解析しない。HTML の形の文字列はセレクタとして不正なので SyntaxError になり、
+L125:         // 下の catch で null を返す。これで呼び出し側の $(selector) にも HTML が渡らない。
+L126:         return document.querySelector(selector) ? selector : null
+L127:       } catch (error) {
+L128:         return null
+L129:       }
+```
+
+**修正後（再修正コード 119〜135行）**
+
+```js
+L119:       try {
+L120:         // XSS 修正: 以前は $(selector) で存在確認をしていた。jQuery の $() は
+L121:         // "<" で始まる文字列を HTML として解析して要素を作るため、data-target / href に
+L122:         // HTML（例: onerror 付きの img タグ）が入っているとスクリプトが実行されていた。
+L123:         // 【再修正】1回目の修正の document.querySelector() は、標準の CSS セレクタとして
+L124:         // 書けない正常な値（数字で始まる id の "#1"、".2col"、"[data-n=1]"、":first" など、
+L125:         // 元の $(selector) では使えていたもの）まで SyntaxError で null にしてしまい、
+L126:         // collapse・tab・modal・scrollspy などが動かなくなっていた。
+L127:         // そこで、文字列を必ずセレクタとしてだけ扱う $(document).find() で確かめる。
+L128:         // find() は HTML を解析しない（元の $(selector) のセレクタの処理と同じ経路）。
+L129:         // HTML の形の文字列はセレクタとして不正なので例外になり、下の catch で null を返す。
+L130:         // セレクタとして受け付けられた文字列は先頭（空白を除く）が "<" にならないので、
+L131:         // 呼び出し側の $(selector) でも HTML として解析されない。
+L132:         return $(document).find(selector).length > 0 ? selector : null
+L133:       } catch (error) {
+L134:         return null
+L135:       }
+```
+
+**何をどう変えたか**
+
+- 修正コードの 126行 `document.querySelector(selector)` を、再修正コードの 132行 `$(document).find(selector).length > 0` に変えた。戻り値（セレクタの文字列か `null`）の型と意味は変えていない。
+- 修正コードのコメント 123〜125行は querySelector を使う前提の説明だったので、内容に合うように 123〜131行の【再修正】コメントに置き換えた。120〜122行（元の問題の説明）はそのまま残した。
+- `catch` の部分（133〜135行）は修正コードのまま。
+
+**なぜこの方法にしたか**
+
+- jQuery の `.find()` は、引数が文字列なら必ずセレクタとして扱い（`jQuery.find` = Sizzle / jQuery のセレクタエンジン）、HTML として解析することがない。これは jQuery 3.0.0・3.8.0・4.0.0 の `jquery.js` の `find` の実装で確かめた（文字列のときは `jQuery.find(selector, self[i], ret)` だけを呼ぶ）。
+- 元のコードの `$(selector)` は、HTML の形ではない文字列のとき、内部で `jQuery(document).find(selector)`（`#英数字` のときは `getElementById`。Sizzle も document が文脈なら同じく `getElementById` を使う）を呼んでいた。再修正コードはこのセレクタの経路だけを使うので、HTML の形の文字列を除いて、元のコードとまったく同じ解釈になる。そのため、修正コードで動かなくなった `#1`・`.2col`・`[data-n=1]`・`:first` などが元どおり動く。
+- HTML の形の文字列（先頭の空白の後に `<` が来るもの）は、Sizzle / querySelectorAll のどちらもセレクタとして受け付けず例外を投げるので、`catch` で `null` になる。逆に、セレクタとして受け付けられた文字列は、先頭（空白を除く）が `<` にならないので、呼び出し側（collapse.js・modal.js・carousel.js・alert.js・dropdown.js・scrollspy.js・tab.js）の `$(selector)` でも HTML として解析されない。属性値や `:contains()` の引数の中に `<img …>` が入っていても、文字列の先頭が `[` や `#` などになるので、`$()` はセレクタとして扱う。
+- 変更は 1 行（とコメント）にとどめ、呼び出し側のファイルは変えていない。「`<` で始まるものを拒否する」のような文字の検査は入れていない（jQuery の HTML 判定の規則と一致させる必要があり、ずれると抜け道になるため）。
+
+**どう動くか**
+
+| data-target / href の値 | 元のコード | 修正コード | 再修正コード |
+|---|---|---|---|
+| `#t1`、`.multi`、`#t1, #t2`、`#outer .inner`、`[data-foo="bar"]` | 文字列を返す | 文字列を返す | 文字列を返す |
+| `#1`、`#1abc`、`#-1`、`.2col`、`[data-n=1]`、`.multi:first`、`.multi:eq(1)` | 文字列を返す | `null`（動かない） | 文字列を返す |
+| `#missing`、`#`、空文字列、`http://example.com/#t1`、`page.html` | `null` | `null` | `null` |
+| `<img src=x onerror=…>`（先頭に空白・NBSP・BOM などを付けたもの、末尾に文字があるものを含む） | HTML の文字列を返し、スクリプトが実行される | `null` | `null`（スクリプトは実行されない） |
+
+#### 確認した内容と結果
+
+確認は、同じコミットの `js/src` の各プラグインを package.json の `js-compile-bundle` と同じ方法（import/export の行を消して連結。babel は使わず ES2015 のまま）で連結した `bundle-orig.js`（元のコード）・`bundle-fix.js`（修正コード）・`bundle-refix.js`（再修正コード）を、リポジトリ同梱の jQuery 3.2.1 slim と Popper とともにヘッドレス Chrome 159（puppeteer-core。file:// と data: 以外の通信はすべて中断）で動かして行った。jQuery は宣言の範囲（`3.0.0 - 4.0.0`）の 3.0.0・3.8.0・4.0.0 でも確かめた。
+
+1. **構文・静的検査**: `node --input-type=module --check`（util.js 単体）と `node --check`（連結版）で構文エラーなし。プロジェクトの ESLint 設定（`js/.eslintrc.json`、eslint 4 + babel-eslint 7）でエラー 0。
+2. **攻撃の入力（XSS が直っているか）**: 修正コードの検証と同じ 112 件（onerror 付きの img タグを data-target / href / data-target="#"+href に入れ、先頭に 12 種の空白類、末尾に 3 種の文字列を付けたもの、大文字、svg/video、コメント付き）と、呼び出し側の 12 経路（collapse のクリック data-target/href、Collapse 生成時の全トリガー走査、modal の href/data-target、carousel、alert、dropdown、tab、scrollspy の refresh、実体参照で書いた静的 HTML の collapse/modal）を、jQuery 3.0.0・3.2.1 slim・3.8.0・4.0.0 で実行 → 再修正コードはすべての版でスクリプトの実行 0 件、戻り値は 112/112 件が `null`、例外 0 件（元のコードは全 12 経路と 112 件すべてで実行された）。
+3. **回り込みの確認**: 「`$(document).find()` が例外を投げない（＝再修正コードがセレクタとして受け付ける）のに、jQuery の init が HTML として扱う」文字列があるかを、U+0000〜U+FFFF の全 1 文字 × HTML 6 形、JS の `\s` に当たる 25 文字の 2 文字の組み合わせ × 6 形、ランダム文字列 60 万件、手で選んだもの（`<!--`、`:is(<b>)` など）の計 996,982 件で、jQuery 3.0.0・3.2.1 slim・3.8.0・4.0.0 のそれぞれについて調べた → すべての版で 0 件。再修正コードの `getSelectorFromElement` の戻り値が HTML 扱いになるかのランダム 5 万件 → 0 件。
+4. **HTML を中に含む正しいセレクタ**: `[data-x="<img src=x onerror=…>"]`（属性値の中）、`#c-cont:contains(<img src=x onerror=…>)`、先頭に空白を付けた属性セレクタを data-target に入れて collapse をクリック → 再修正コードは文字列を返して対象が開くが、スクリプトは実行されない（元のコードと同じ動作。修正コードでは `:contains` が `null` になっていた）。
+5. **正常な入力での動作（不備1が直ったか）**: 34 種の値 × data-target / href の 68 件の戻り値と、プラグインの動作 23 項目（collapse のクリックで開くか・aria-expanded、tab の切り替え、modal の表示、scrollspy の対象）を、元のコードと比べた → jQuery 3.0.0・3.2.1 slim・3.8.0・4.0.0 のすべてで差 0 件。`#1`・`#1abc`・`.2col`・`[data-n=1]` の collapse が開く、tab（`href="#2"`）が切り替わる、modal（`#3m`）が開く、scrollspy の対象が `['#s1', '#4']` になることを確かめた。（jQuery 4.0.0 では collapse のクリックが元のコードでも `Cannot convert object to primitive value` で失敗する。元のコードと同じで、この修正とは関係がない。）
+6. **公式の単体テスト**: `js/tests/unit` の QUnit（574 アサーション）を連結版で実行 → 再修正コード 574/574 合格（元のコード・修正コードも 574/574）。
+7. **処理時間**: 入力の長さ n を変えて `getSelectorFromElement` の時間を元のコードと比べた。`#`+`a`×n、HTML の形、子孫結合子の繰り返し、カンマの繰り返し、長い属性値（n=100〜100,000）、`:not(` の入れ子（深さ 500〜4,000）、Sizzle だけが扱える `#a` + ` .a:eq(0)`×n（n=10〜10,000）のどれも、再修正コードは元のコードと同程度（例: n=100,000 の子孫結合子で再修正コード 44ms・元のコード 50ms、` .a:eq(0)`×10,000 で再修正コード 387ms・元のコード 483ms）。
+8. **対象外の箇所**: collapse の data-parent、scrollspy の data-target、tooltip の data-container に HTML を入れると、再修正コードでも元のコード・修正コードと同じくスクリプトが実行される（この 3 か所は getSelectorFromElement を通らないので、今回の修正の範囲外。下の「副作用・残る点」を参照）。
+
+#### 副作用・残る点
+
+- **動作の変化**: 再修正コードは、HTML の形の文字列で `null` を返すことを除いて、元のコードと同じ動作になる。修正コードで動かなくなっていた jQuery の拡張セレクタ（`:first`、`:eq()`、`:contains()` など）も元どおり使える。修正コードの説明が「変わる点」として挙げていた拡張セレクタの制限はなくなる。
+- **処理時間**: 標準の CSS セレクタとして書けない値（拡張セレクタなど）は、修正コードではすぐ `SyntaxError` になっていたが、再修正コードでは元のコードと同じく jQuery のセレクタエンジン（JavaScript）で処理される。非常に長い値では時間がかかる（約 90KB の値で約 0.4 秒）が、元のコードと同程度で、入力の長さに対してほぼ線形に増えるだけである。
+- **ブラウザ側の挙動**: `:not(` を深さ 10,000 まで入れ子にした値では、元のコードでも修正コードでもページが応答しなくなった（jQuery も内部で先に querySelectorAll を使うため、ブラウザの CSS セレクタ処理の挙動）。再修正コードも同じ経路を通るので同じになる。修正で新しく入ったものではない。
+- **直していない点（修正コードの説明の「注意点」と同じ。理由も同じ）**:
+  - `collapse.js` 291行 `$(this._config.parent)`（data-parent）、`scrollspy.js` 80〜82行で data-target から作った `this._selector` を 123行で `$(this._selector)` に渡している箇所、`tooltip.js` 285行 `$(this.config.container)`（data-container）。これらは getSelectorFromElement を通らず、source も sink も別なので、今回の修正の対象（util.js 114/116行 → 120行、と呼び出し側の `$(selector)`）の外である。利用者が属性値を決められるページでは XSS が残るので、別に直す必要がある（直すなら、同じように `$(document).find(value)` のように文字列をセレクタとしてだけ扱う形にする）。
+  - tooltip / popover の `template` や、`html: true` のときの `title` / `content` は、設計上 HTML を扱う（使う側の責任）。
+  - 属性値でページ内の任意の要素を指せること自体（例: 攻撃者が別の collapse を開かせる）は、Bootstrap の仕様どおりで XSS ではない。
+- 配布用のビルド済みファイル（`dist/js/bootstrap.js`、`js/dist/util.js` など）は `js/src` から作られるので、再ビルドが必要。
+
+### 2回目の修正コード
+
+#### js/src/util.js
+
+```javascript
+/**
+ * --------------------------------------------------------------------------
+ * Bootstrap (v4.0.0-beta): util.js
+ * Licensed under MIT (https://github.com/twbs/bootstrap/blob/master/LICENSE)
+ * --------------------------------------------------------------------------
+ */
+
+const Util = (($) => {
+
+
+  /**
+   * ------------------------------------------------------------------------
+   * Private TransitionEnd Helpers
+   * ------------------------------------------------------------------------
+   */
+
+  let transition = false
+
+  const MAX_UID = 1000000
+
+  const TransitionEndEvent = {
+    WebkitTransition : 'webkitTransitionEnd',
+    MozTransition    : 'transitionend',
+    OTransition      : 'oTransitionEnd otransitionend',
+    transition       : 'transitionend'
+  }
+
+  // shoutout AngusCroll (https://goo.gl/pxwQGp)
+  function toType(obj) {
+    return {}.toString.call(obj).match(/\s([a-zA-Z]+)/)[1].toLowerCase()
+  }
+
+  function isElement(obj) {
+    return (obj[0] || obj).nodeType
+  }
+
+  function getSpecialTransitionEndEvent() {
+    return {
+      bindType: transition.end,
+      delegateType: transition.end,
+      handle(event) {
+        if ($(event.target).is(this)) {
+          return event.handleObj.handler.apply(this, arguments) // eslint-disable-line prefer-rest-params
+        }
+        return undefined // eslint-disable-line no-undefined
+      }
+    }
+  }
+
+  function transitionEndTest() {
+    if (window.QUnit) {
+      return false
+    }
+
+    const el = document.createElement('bootstrap')
+
+    for (const name in TransitionEndEvent) {
+      if (typeof el.style[name] !== 'undefined') {
+        return {
+          end: TransitionEndEvent[name]
+        }
+      }
+    }
+
+    return false
+  }
+
+  function transitionEndEmulator(duration) {
+    let called = false
+
+    $(this).one(Util.TRANSITION_END, () => {
+      called = true
+    })
+
+    setTimeout(() => {
+      if (!called) {
+        Util.triggerTransitionEnd(this)
+      }
+    }, duration)
+
+    return this
+  }
+
+  function setTransitionEndSupport() {
+    transition = transitionEndTest()
+
+    $.fn.emulateTransitionEnd = transitionEndEmulator
+
+    if (Util.supportsTransitionEnd()) {
+      $.event.special[Util.TRANSITION_END] = getSpecialTransitionEndEvent()
+    }
+  }
+
+
+  /**
+   * --------------------------------------------------------------------------
+   * Public Util Api
+   * --------------------------------------------------------------------------
+   */
+
+  const Util = {
+
+    TRANSITION_END: 'bsTransitionEnd',
+
+    getUID(prefix) {
+      do {
+        // eslint-disable-next-line no-bitwise
+        prefix += ~~(Math.random() * MAX_UID) // "~~" acts like a faster Math.floor() here
+      } while (document.getElementById(prefix))
+      return prefix
+    },
+
+    getSelectorFromElement(element) {
+      let selector = element.getAttribute('data-target')
+      if (!selector || selector === '#') {
+        selector = element.getAttribute('href') || ''
+      }
+
+      try {
+        // XSS 修正: 以前は $(selector) で存在確認をしていた。jQuery の $() は
+        // "<" で始まる文字列を HTML として解析して要素を作るため、data-target / href に
+        // HTML（例: onerror 付きの img タグ）が入っているとスクリプトが実行されていた。
+        // 【再修正】1回目の修正の document.querySelector() は、標準の CSS セレクタとして
+        // 書けない正常な値（数字で始まる id の "#1"、".2col"、"[data-n=1]"、":first" など、
+        // 元の $(selector) では使えていたもの）まで SyntaxError で null にしてしまい、
+        // collapse・tab・modal・scrollspy などが動かなくなっていた。
+        // そこで、文字列を必ずセレクタとしてだけ扱う $(document).find() で確かめる。
+        // find() は HTML を解析しない（元の $(selector) のセレクタの処理と同じ経路）。
+        // HTML の形の文字列はセレクタとして不正なので例外になり、下の catch で null を返す。
+        // セレクタとして受け付けられた文字列は先頭（空白を除く）が "<" にならないので、
+        // 呼び出し側の $(selector) でも HTML として解析されない。
+        return $(document).find(selector).length > 0 ? selector : null
+      } catch (error) {
+        return null
+      }
+    },
+
+    reflow(element) {
+      return element.offsetHeight
+    },
+
+    triggerTransitionEnd(element) {
+      $(element).trigger(transition.end)
+    },
+
+    supportsTransitionEnd() {
+      return Boolean(transition)
+    },
+
+    typeCheckConfig(componentName, config, configTypes) {
+      for (const property in configTypes) {
+        if (Object.prototype.hasOwnProperty.call(configTypes, property)) {
+          const expectedTypes = configTypes[property]
+          const value         = config[property]
+          const valueType     = value && isElement(value) ?
+                                'element' : toType(value)
+
+          if (!new RegExp(expectedTypes).test(valueType)) {
+            throw new Error(
+              `${componentName.toUpperCase()}: ` +
+              `Option "${property}" provided type "${valueType}" ` +
+              `but expected type "${expectedTypes}".`)
+          }
+        }
+      }
+    }
+  }
+
+  setTransitionEndSupport()
+
+  return Util
+
+})(jQuery)
+
+export default Util
+```
