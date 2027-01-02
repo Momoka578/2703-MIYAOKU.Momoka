@@ -1,0 +1,1334 @@
+### 2回目の修正コードの説明
+
+##### No.70（SARD 501350）再修正コードの説明
+
+再修正したファイル（1 つだけ）:
+- `$R/refix/dspace-jspui/src/main/java/org/dspace/app/webui/servlet/admin/EditItemServlet.java`
+
+`browse/full.jsp` と `tools/edit-item-form.jsp` は、検証で不備が見つからなかったので変えていない（再修正コードはない。修正コードのままとする）。
+
+---
+
+#### 修正コードの不備
+
+##### 不備 1: アイテムの移動（CONFIRM_MOVE_ITEM）が、移動で編集権限を失う場合に失敗し、取り消される（修正で新しく入った問題）
+
+**場所**: 修正コード `EditItemServlet.java` の `showEditForm` の先頭に「多層防御」として足した認可チェック。
+
+```
+L510:     private void showEditForm(Context context, HttpServletRequest request,
+L511:             HttpServletResponse response, Item item) throws ServletException,
+L512:             IOException, SQLException, AuthorizeException
+L513:     {
+L514:         // 【修正】多層防御: 編集画面（非公開分も含む全メタデータ・ビットストリーム情報）を出す前に、
+L515:         // 【修正】呼び出し元によらず、ここでも必ず編集権限を確かめる（権限がなければ AuthorizeException）
+L516:         checkEditAuthorization(context, item);
+```
+
+この `showEditForm` は、`doDSPost` の `CONFIRM_MOVE_ITEM` で、アイテムを移動した**後**にも呼ばれる。
+
+```
+L372:                         itemService.move(context, item, fromCollection, toCollection, inheritPolicies);
+L373: 
+L374:                     showEditForm(context, request, response, item);
+L375: 
+L376:                     context.complete();
+```
+
+**何が起きるか**
+- 移動によってアイテムの所有コレクションが変わると、利用者がそのアイテムを編集できなくなる（`itemService.canEdit` が false になる）ことがある。
+- そのとき、L374 の `showEditForm` の中の L516 が `AuthorizeException` を投げる。
+- 例外は `DSpaceServlet.processRequest` で受け取られる。そこで権限エラーの画面を出し、コンテキストを abort する（上流 DSpace 6.2 の DSpaceServlet.java 142〜161 行目）。
+- そのため L376 の `context.complete()` に届かない。正しく認可された移動そのものがロールバックされ、利用者には「権限がありません」と表示される。
+
+**問題になる入力・条件**
+- 例: コレクション A の管理者が、投稿（ADD）権限だけを持つ別のコミュニティのコレクション B へ、所有コレクション A からアイテムを移動する。
+- 移動前は、次のとおりすべての認可を通る。
+  - `authorizeService.isAdmin(context, item)` は、親の A の ADMIN 権限で true になる。
+  - 254 行目の `checkEditAuthorization` も通る。
+  - 上流 `ItemServiceImpl.move` は移動の前に canEdit を確かめ（819 行目のコメント「移動の前に認可を確かめる。そうしないと移動先コレクションの編集権限が必要になる」）、`addItem` は B の ADD、`removeItem` は A の REMOVE を求める。どれも満たすので、移動は許される。
+  - 移動画面（move-item.jsp）の移動先の一覧は ADD 権限で絞り込まれているので、B は画面の選択肢として出る。
+- 移動後は所有コレクションが B になる（839 行目）。そのため canEdit（911〜930 行目）は false になる。
+  - `authorize(item, WRITE)` は、item → B → B のコミュニティのどこにも ADMIN がなく、item に WRITE の方針もないので偽。
+  - `canEditBoolean(B, false)` も、B の WRITE やコミュニティの WRITE/ADD がないので偽。
+- 移動の設定で「方針を引き継ぐ（inheritpolicies）」を選んでも同じ。
+- 実際に確かめた。DSpace API のスタブで作ったモデル（上流の判定の順番どおり）の上で、embedded Tomcat（127.0.0.1）で実際の EditItemServlet を動かした。
+  - 元のコード: 200 で編集画面。コンテキストは completed で、アイテムは B に移動した。
+  - 修正コード: 403 の権限エラー。コンテキストは aborted で、アイテムは A のまま（移動が取り消された）。
+  - サイト管理者による移動や、同じコミュニティ内で管理者のまま移る移動は、元・修正とも成功した。
+
+**修正で新しく入ったものか**
+- 修正で新しく入った。元のコードでは、この移動は成功し、編集画面が表示される。
+- 修正コードの説明には「今の呼び出し元は…事前に checkEditAuthorization を通っているので、この追加で今の動作は変わらない」とある。しかし、CONFIRM_MOVE_ITEM では、認可チェックの後に移動でアイテムの状態（所有コレクション）が変わる。そのため、この説明はこの呼び出し元には当てはまらない。
+
+（参考）修正の対象だった脆弱性は、修正コードで直っていた。
+- XSS: full.jsp の authority 2 か所、edit-item-form.jsp の 8 か所。
+- CWE-862: submit_cancel_cc の処理を認可チェックの後ろへ移した。
+
+---
+
+#### 再修正の内容
+
+方針は次のとおり。
+- 「多層防御」の認可チェック付きの `showEditForm` は残す。
+- 画面を組み立てる本体を、認可チェックのない `showEditFormWithoutAuthCheck` に分ける。
+- 移動の後（CONFIRM_MOVE_ITEM）だけ、本体を直接呼ぶ。
+- ほかの 5 か所の呼び出し元（doDSGet、submit_cancel_cc、UPDATE_CC、processUpdateItem の 2 か所、processUploadBitstream）は、これまでどおり認可チェック付きの `showEditForm` を使う。
+
+##### 変更 1: CONFIRM_MOVE_ITEM の移動後の画面表示（再修正コード 374〜380 行目）
+
+修正前（修正コード）:
+```
+L372:                         itemService.move(context, item, fromCollection, toCollection, inheritPolicies);
+L373: 
+L374:                     showEditForm(context, request, response, item);
+L375: 
+L376:                     context.complete();
+```
+
+修正後（再修正コード）:
+```
+L372:                         itemService.move(context, item, fromCollection, toCollection, inheritPolicies);
+L373: 
+L374:                     // 【再修正】移動先によっては、移動の後で利用者がこのアイテムを編集できなくなる
+L375:                     // 【再修正】（例: コレクション A の管理者が、投稿権限だけを持つコレクション B へ移した場合。canEdit が false になる）。
+L376:                     // 【再修正】ここで認可チェック付きの showEditForm を呼ぶと AuthorizeException になり、
+L377:                     // 【再修正】正しく認可された移動までコンテキストの abort で取り消されてしまう。
+L378:                     // 【再修正】この操作の認可は、移動の前に済んでいる（254 行目の checkEditAuthorization と上の isAdmin）ので、
+L379:                     // 【再修正】元のコードと同じく、移動の結果として編集画面を表示する（認可チェックなしの本体を呼ぶ）。
+L380:                     showEditFormWithoutAuthCheck(context, request, response, item);
+L381: 
+L382:                     context.complete();
+```
+
+- 何を変えたか: 移動後の画面表示を、`showEditForm` から、認可チェックのない本体 `showEditFormWithoutAuthCheck` の呼び出しに替えた。
+- なぜこの方法か:
+  - この操作の認可は、移動の前に済んでいる。254 行目の `checkEditAuthorization`（canEdit）と 356 行目の `authorizeService.isAdmin`、さらに `itemService.move` の中の ADD・REMOVE の確認である。
+  - 移動後の画面は、その「認可された操作の結果」の表示である。元のコードも、ここでは認可チェックなしで編集画面を出している。
+  - 移動後の状態でもう一度認可すると、正しい移動まで取り消してしまう。そのため、この 1 か所だけ本体を直接呼ぶ。
+- どう動くか:
+  - 移動で編集権限を失った場合も、移動は確定し（382 行目の `complete`）、元のコードと同じく編集画面が表示される。
+  - 画面のボタン（削除・ポリシー・取り下げなど）の表示可否は、本体の中で利用者の実際の権限から計算される（元と同じ）。そのため、権限のない操作のボタンは出ない。
+  - その画面から更新などを送っても、254 行目の認可チェックで止まる（元と同じ）。
+- 権限のない利用者が CONFIRM_MOVE_ITEM を送った場合は、これまでどおり 254 行目で `AuthorizeException` になる。この経路で、権限のない利用者に編集画面が出ることはない（確認 S16・S17）。
+
+##### 変更 2: `showEditForm` を「認可チェック＋本体の呼び出し」と「本体」に分けた（再修正コード 516〜539 行目）
+
+修正前（修正コード）:
+```
+L510:     private void showEditForm(Context context, HttpServletRequest request,
+L511:             HttpServletResponse response, Item item) throws ServletException,
+L512:             IOException, SQLException, AuthorizeException
+L513:     {
+L514:         // 【修正】多層防御: 編集画面（非公開分も含む全メタデータ・ビットストリーム情報）を出す前に、
+L515:         // 【修正】呼び出し元によらず、ここでも必ず編集権限を確かめる（権限がなければ AuthorizeException）
+L516:         checkEditAuthorization(context, item);
+L517: 
+L518:         // Get the handle, if any
+L519:         String handle = handleService.findHandle(context, item);
+```
+
+修正後（再修正コード）:
+```
+L516:     private void showEditForm(Context context, HttpServletRequest request,
+L517:             HttpServletResponse response, Item item) throws ServletException,
+L518:             IOException, SQLException, AuthorizeException
+L519:     {
+L520:         // 【修正】多層防御: 編集画面（非公開分も含む全メタデータ・ビットストリーム情報）を出す前に、
+L521:         // 【修正】呼び出し元によらず、ここでも必ず編集権限を確かめる（権限がなければ AuthorizeException）
+L522:         checkEditAuthorization(context, item);
+L523: 
+L524:         // 【再修正】画面を組み立てて表示する本体は showEditFormWithoutAuthCheck に分けた。
+L525:         // 【再修正】この showEditForm は、これまでどおり必ず上の認可チェックをしてから本体を呼ぶ。
+L526:         showEditFormWithoutAuthCheck(context, request, response, item);
+L527:     }
+L528: 
+L529:     /**
+L530:      * 【再修正】編集画面を組み立てて表示する本体（認可チェックはしない）。
+L531:      * 【再修正】中身は、修正コードの showEditForm の認可チェックより後ろの部分そのまま。
+L532:      * 【再修正】呼んでよいのは、同じリクエストの中で先に認可を済ませた後、その操作自体で
+L533:      * 【再修正】編集権限がなくなりうる場合（CONFIRM_MOVE_ITEM の移動の後）だけ。
+L534:      * 【再修正】それ以外の呼び出し元は、認可チェック付きの showEditForm を使うこと。
+L535:      */
+L536:     private void showEditFormWithoutAuthCheck(Context context, HttpServletRequest request,
+L537:             HttpServletResponse response, Item item) throws ServletException,
+L538:             IOException, SQLException, AuthorizeException
+L539:     {
+L540:         // Get the handle, if any
+L541:         String handle = handleService.findHandle(context, item);
+```
+
+- 何を変えたか:
+  - `showEditForm` は、認可チェック（522 行目。修正コードの 516 行目のまま）の後に、本体 `showEditFormWithoutAuthCheck` を呼ぶだけのメソッドにした。
+  - 本体（540 行目以降。handle・collections・メタデータ項目・各ボタンの可否を request 属性に入れ、edit-item-form.jsp を表示する部分。675 行目の `JSPManager.showJSP` まで）は、修正コードの 518 行目以降を一字も変えずにそのまま移した。
+- なぜこの方法か:
+  - 修正コードの「多層防御」（呼び出し元が認可を忘れても編集画面を出さない）は、ほかの 5 か所の呼び出し元と将来の呼び出し元に対して有効なので残したい。
+  - 一方、移動後の 1 か所だけは、チェックを通さずに表示する必要がある。
+  - `showEditForm` に引数を足して切り替える方法は、6 か所すべての呼び出しを変えることになり、変更が大きくなる。
+  - 認可をいったん止めて（turnOffAuthorisationSystem）呼ぶ方法は、画面のボタンの可否まで「すべて許可」として計算してしまう。そのため、元の表示と変わってしまう。
+  - そこで、本体を分けて、移動後だけ本体を呼ぶ形にした。
+- 【修正】のコメント（520〜521 行目）は、`showEditForm` が必ず認可チェックをするという内容が変わらないので、そのまま残した。
+- 本体のメソッドには、呼んでよい場合を Javadoc（530〜534 行目）に書いた。今後、ほかの呼び出し元が誤って使わないようにするためである。
+
+---
+
+#### 確認した内容と結果
+
+確認は、修正コードの検証と同じ環境で行った。
+- 環境の内容:
+  - 自作の DSpace API スタブ（上流 6.2 の判定順どおり）。
+  - Maven Central から取得した Tomcat 9.0.125 embedded・Jasper・ECJ・JSTL 1.2.5・coverity-escapers 1.1.1。
+  - 127.0.0.1:18770 だけで待ち受けるテスト用サーバ。
+  - google-chrome ヘッドレス。
+- webapp は 3 つ並べて、同じテストを流した。
+  - `/orig`: 元のコード。
+  - `/fix`: 修正コード。
+  - `/refix`: 再修正コードの EditItemServlet ＋ 修正コードの JSP 2 つ。
+
+1. **コンパイル**: 再修正コードの EditItemServlet を、スタブに対して `javac --release 8` と `--release 7` でコンパイルできた。エラーはない。出た警告 2 件（raw 型の Enumeration、serialVersionUID）は、元のコードからあるもの。
+2. **CWE-862 が直ったままか**: 編集権限のない登録利用者で `POST item_id=<他人のアイテム>&submit_cancel_cc=…` を送った（S1。action=12 付きの S1b、action=8 付きの S17 も同じ）。
+   - 元のコード: 200 で編集画面が出た。
+   - 修正・再修正コード: 403 の権限エラーで、コンテキストは abort された。
+   - 権限のない利用者の GET 表示（S2）、更新（S5）、削除の開始（S12）、移動（S16）も、再修正コードで 403 になった。
+3. **不備 1 が直ったか**: コレクション A の管理者が、投稿権限だけの B へ移動した（S7、inheritpolicies 付きの S7i）。
+   - 元のコード: 200 で編集画面。completed で、アイテムは B に移った。
+   - 修正コード: 403。aborted で、アイテムは A のまま。
+   - 再修正コード: 200 で編集画面。completed で、アイテムは B に移った（元と同じ）。
+   - 移動画面の移動先の一覧に B が出ることも確かめた（S6）。
+4. **ほかの操作が元と同じか**: 次の操作で、再修正コードの HTTP 状態・表示した画面・コンテキストの状態（completed/aborted）・アイテムの状態が、元のコードと同じだった（S1c・S1d・S3・S4・S6・S8〜S11・S13〜S15）。
+   - 編集権限のある利用者・サイト管理者の submit_cancel_cc
+   - GET での編集画面
+   - メタデータの更新
+   - 移動画面の表示
+   - サイト管理者の移動、管理者のままの移動
+   - 権限の足りない移動の失敗
+   - CC ライセンスの更新
+   - item_id なし
+   - ファイルなしのアップロード
+   - 取り下げ
+5. **画面の表示が変わっていないか**: 再修正コードの servlet 経由で edit-item-form.jsp を表示し、修正コードと比べた（正常データ・攻撃データの両方）。行末空白を除いて、出力の HTML は完全に一致した。
+6. **XSS が直ったままか**: 攻撃文字列を保存したアイテムを、再修正コード経由で Chrome で開いた。スクリプトは 1 つも実行されなかった。元のコードでは 8 か所で実行された。
+7. 起動したテスト用サーバ（java のプロセス）と Chrome は、確認の後で止めた（最終報告に記載）。
+
+---
+
+#### 副作用・残る点
+
+- **動作の変化**
+  - 修正コードと比べると、CONFIRM_MOVE_ITEM で移動により編集権限を失う場合だけ動作が変わる。権限エラーで取り消される動作から、元のコードと同じく移動を確定して編集画面を出す動作に戻る。
+  - ほかの呼び出し元の動作（認可チェック付き）は、修正コードと同じ。
+  - 元のコードと比べると、変わるのは次の点だけ。
+    - submit_cancel_cc が、編集権限のない利用者には権限エラーになる（CWE-862 の修正そのもの）。
+    - 編集画面を出すたびに canEdit の確認が 1 回増える（修正コードと同じ）。
+- **移動後の画面について**: 移動で編集権限を失った利用者にも、移動直後に一度だけ編集画面が表示される。
+  - これは元のコード（上流 DSpace 6.2）と同じ動作である。
+  - 表示される内容は、その利用者が移動の直前まで管理者として見られた情報と同じである。
+  - 画面から更新などを送っても、254 行目の認可チェックで止まる。
+  - そのため、新しい情報漏えいにはならないと判断した。
+- **`showEditFormWithoutAuthCheck` の扱い**: 認可チェックのないメソッドなので、呼び出し元を増やすときは注意が要る。Javadoc に「CONFIRM_MOVE_ITEM の移動の後だけ」と書いた。
+- **直していない点（修正コードから変えていない。検証で不備としなかったもの）**
+  - edit-item-form.jsp 266 行目のコレクション名、473〜475・511 行目のスキーマ/要素/限定子名・表示名、full.jsp のコミュニティ/コレクション名の fmt:param は、エスケープしていない。
+    - 判定の記録でも、管理者しか変えられない低リスクの値とされた。対象の修正とは別の source・sink である。
+    - ただし、コレクション名は、コレクション管理者（上流 EditCommunitiesServlet で編集できる）も変えられる。権限を分けている環境では、`Utils.addEntities()` で囲むとよい。
+  - processUploadBitstream で、ファイルが選ばれていないときは、認可前に upload-bitstream.jsp を出す。この画面が出すのは要求者が送った item ID と固定の文言だけなので、直していない（修正コードの説明の注意点のとおり）。
+  - 入力側（authority・言語・source の保存）の検証はしていない。出力側のエスケープで XSS を防いでいる。
+
+### 2回目の修正コード
+
+#### dspace-jspui/src/main/java/org/dspace/app/webui/servlet/admin/EditItemServlet.java
+
+```java
+/**
+ * The contents of this file are subject to the license and copyright
+ * detailed in the LICENSE and NOTICE files at the root of the source
+ * tree and available online at
+ *
+ * http://www.dspace.org/license/
+ */
+package org.dspace.app.webui.servlet.admin;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.StringTokenizer;
+import java.util.UUID;
+
+import javax.servlet.ServletException;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+import org.apache.commons.fileupload.FileUploadBase.FileSizeLimitExceededException;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.log4j.Logger;
+import org.dspace.app.util.AuthorizeUtil;
+import org.dspace.app.util.Util;
+import org.dspace.app.webui.servlet.DSpaceServlet;
+import org.dspace.app.webui.util.FileUploadRequest;
+import org.dspace.app.webui.util.JSPManager;
+import org.dspace.app.webui.util.UIUtil;
+import org.dspace.authorize.AuthorizeException;
+import org.dspace.content.Bitstream;
+import org.dspace.content.BitstreamFormat;
+import org.dspace.content.Bundle;
+import org.dspace.content.Collection;
+import org.dspace.content.DSpaceObject;
+import org.dspace.content.Item;
+import org.dspace.content.MetadataField;
+import org.dspace.content.MetadataSchema;
+import org.dspace.content.authority.Choices;
+import org.dspace.content.factory.ContentServiceFactory;
+import org.dspace.content.service.BitstreamFormatService;
+import org.dspace.content.service.BitstreamService;
+import org.dspace.content.service.BundleService;
+import org.dspace.content.service.CollectionService;
+import org.dspace.content.service.ItemService;
+import org.dspace.content.service.MetadataFieldService;
+import org.dspace.content.service.MetadataSchemaService;
+import org.dspace.core.Constants;
+import org.dspace.core.Context;
+import org.dspace.core.LogManager;
+import org.dspace.handle.factory.HandleServiceFactory;
+import org.dspace.handle.service.HandleService;
+import org.dspace.license.CCLicense;
+import org.dspace.license.CCLookup;
+import org.dspace.license.LicenseMetadataValue;
+import org.dspace.license.factory.LicenseServiceFactory;
+import org.dspace.license.service.CreativeCommonsService;
+import org.dspace.services.ConfigurationService;
+import org.dspace.services.factory.DSpaceServicesFactory;
+
+/**
+ * Servlet for editing and deleting (expunging) items
+ *
+ * @author Robert Tansley
+ * @version $Revision$
+ */
+public class EditItemServlet extends DSpaceServlet
+{
+    /** User wants to delete (expunge) an item */
+    public static final int START_DELETE = 1;
+
+    /** User confirms delete (expunge) of item */
+    public static final int CONFIRM_DELETE = 2;
+
+    /** User updates item */
+    public static final int UPDATE_ITEM = 3;
+
+    /** User starts withdrawal of item */
+    public static final int START_WITHDRAW = 4;
+
+    /** User confirms withdrawal of item */
+    public static final int CONFIRM_WITHDRAW = 5;
+
+    /** User reinstates a withdrawn item */
+    public static final int REINSTATE = 6;
+
+    /** User starts the movement of an item */
+    public static final int START_MOVE_ITEM = 7;
+
+    /** User confirms the movement of the item */
+    public static final int CONFIRM_MOVE_ITEM = 8;
+
+    /** User starts withdrawal of item */
+    public static final int START_PRIVATING = 9;
+
+    /** User confirms withdrawal of item */
+    public static final int CONFIRM_PRIVATING = 10;
+
+    /** User confirms withdrawal of item */
+    public static final int PUBLICIZE = 11;
+
+    /** User updates Creative Commons License */
+    public static final int UPDATE_CC = 12;
+
+    /** JSP to upload bitstream */
+    protected static final String UPLOAD_BITSTREAM_JSP = "/tools/upload-bitstream.jsp";
+
+    /** Logger */
+    private static final Logger log = Logger.getLogger(EditCommunitiesServlet.class);
+
+    private final transient CollectionService collectionService
+             = ContentServiceFactory.getInstance().getCollectionService();
+
+    private final transient ItemService itemService
+             = ContentServiceFactory.getInstance().getItemService();
+
+    private final transient BitstreamFormatService bitstreamFormatService
+             = ContentServiceFactory.getInstance().getBitstreamFormatService();
+
+    private final transient BitstreamService bitstreamService
+             = ContentServiceFactory.getInstance().getBitstreamService();
+
+    private final transient BundleService bundleService
+             = ContentServiceFactory.getInstance().getBundleService();
+
+    private final transient HandleService handleService
+             = HandleServiceFactory.getInstance().getHandleService();
+
+    private final transient MetadataFieldService metadataFieldService
+             = ContentServiceFactory.getInstance().getMetadataFieldService();
+
+    private final transient MetadataSchemaService metadataSchemaService
+             = ContentServiceFactory.getInstance().getMetadataSchemaService();
+
+    private final transient CreativeCommonsService creativeCommonsService
+             = LicenseServiceFactory.getInstance().getCreativeCommonsService();
+
+    protected ConfigurationService configurationService = DSpaceServicesFactory.getInstance().getConfigurationService();
+
+    @Override
+    protected void doDSGet(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        /*
+         * GET with no parameters displays "find by handle/id" form parameter
+         * item_id -> find and edit item with internal ID item_id parameter
+         * handle -> find and edit corresponding item if internal ID or Handle
+         * are invalid, "find by handle/id" form is displayed again with error
+         * message
+         */
+        UUID internalID = UIUtil.getUUIDParameter(request, "item_id");
+        String handle = request.getParameter("handle");
+        boolean showError = false;
+
+        // See if an item ID or Handle was passed in
+        Item itemToEdit = null;
+
+        if (internalID != null)
+        {
+            itemToEdit = itemService.find(context, internalID);
+
+            showError = (itemToEdit == null);
+        }
+        else if ((handle != null) && !handle.equals(""))
+        {
+            // resolve handle
+            DSpaceObject dso = handleService.resolveToObject(context, handle.trim());
+
+            // make sure it's an ITEM
+            if ((dso != null) && (dso.getType() == Constants.ITEM))
+            {
+                itemToEdit = (Item) dso;
+                showError = false;
+            }
+            else
+            {
+                showError = true;
+            }
+        }
+
+        // Show edit form if appropriate
+        if (itemToEdit != null)
+        {
+            // now check to see if person can edit item
+            checkEditAuthorization(context, itemToEdit);
+            showEditForm(context, request, response, itemToEdit);
+        }
+        else
+        {
+            if (showError)
+            {
+                request.setAttribute("invalid.id", Boolean.TRUE);
+            }
+
+            JSPManager.showJSP(request, response, "/tools/get-item-id.jsp");
+        }
+    }
+
+    @Override
+    protected void doDSPost(Context context, HttpServletRequest request,
+            HttpServletResponse response) throws ServletException, IOException,
+            SQLException, AuthorizeException
+    {
+        // First, see if we have a multipart request (uploading a new bitstream)
+        String contentType = request.getContentType();
+
+        if ((contentType != null)
+                && (contentType.indexOf("multipart/form-data") != -1))
+        {
+            // This is a multipart request, so it's a file upload
+            processUploadBitstream(context, request, response);
+
+            return;
+        }
+
+        /*
+         * Then we check for a "cancel" button - if it's been pressed, we simply
+         * return to the "find by handle/id" page
+         */
+        if (request.getParameter("submit_cancel") != null)
+        {
+            JSPManager.showJSP(request, response, "/tools/get-item-id.jsp");
+
+            return;
+        }
+
+        /*
+         * Respond to submitted forms. Each form includes an "action" parameter
+         * indicating what needs to be done (from the constants above.)
+         */
+        int action = UIUtil.getIntParameter(request, "action");
+
+        Item item = itemService.find(context, UIUtil.getUUIDParameter(request,
+                "item_id"));
+
+        // 【修正】元はここで submit_cancel_cc を処理し、下の checkEditAuthorization より前に
+        // 【修正】showEditForm（全メタデータ・ビットストリーム情報を出す編集画面）を呼んでいた。
+        // 【修正】そのため、ログインした利用者なら誰でも任意アイテムの編集画面を表示できた（CWE-862）。
+        // 【修正】この処理は、認可チェックの直後へ移した。
+
+        String handle = handleService.findHandle(context, item);
+
+        // now check to see if person can edit item
+        checkEditAuthorization(context, item);
+
+        // 【修正】CC ライセンス編集の「キャンセル」で編集画面へ戻る処理は、
+        // 【修正】編集権限を確かめた後（checkEditAuthorization を通った後）にだけ行う
+        if (request.getParameter("submit_cancel_cc") != null)
+        {
+            showEditForm(context, request, response, item);
+
+            return;
+        }
+
+        request.setAttribute("item", item);
+        request.setAttribute("handle", handle);
+
+        switch (action)
+        {
+        case START_DELETE:
+
+            // Show "delete item" confirmation page
+            JSPManager.showJSP(request, response,
+                    "/tools/confirm-delete-item.jsp");
+
+            break;
+
+        case CONFIRM_DELETE:
+
+            // Delete the item - if "cancel" was pressed this would be
+            // picked up above
+            itemService.delete(context, item);
+
+            JSPManager.showJSP(request, response, "/tools/get-item-id.jsp");
+            context.complete();
+
+            break;
+
+        case UPDATE_ITEM:
+            processUpdateItem(context, request, response, item);
+
+            break;
+
+        case START_WITHDRAW:
+
+            // Show "withdraw item" confirmation page
+            JSPManager.showJSP(request, response,
+                    "/tools/confirm-withdraw-item.jsp");
+
+            break;
+
+        case CONFIRM_WITHDRAW:
+
+            // Withdraw the item
+            itemService.withdraw(context, item);
+            JSPManager.showJSP(request, response, "/tools/get-item-id.jsp");
+            context.complete();
+
+            break;
+
+        case REINSTATE:
+            itemService.reinstate(context, item);
+            JSPManager.showJSP(request, response, "/tools/get-item-id.jsp");
+            context.complete();
+
+            break;
+
+        case START_MOVE_ITEM:
+                if (authorizeService.isAdmin(context, item))
+                {
+                        // Display move collection page with fields of collections and communities
+                        List<Collection> allNotLinkedCollections = itemService.getCollectionsNotLinked(context, item);
+                        List<Collection> allLinkedCollections = item.getCollections();
+
+                        // get only the collection where the current user has the right permission
+                        List<Collection> authNotLinkedCollections = new ArrayList<>();
+                        for (Collection c : allNotLinkedCollections)
+                        {
+                            if (authorizeService.authorizeActionBoolean(context, c, Constants.ADD))
+                            {
+                                authNotLinkedCollections.add(c);
+                            }
+                        }
+
+                List<Collection> authLinkedCollections = new ArrayList<>();
+                for (Collection c : allLinkedCollections)
+                {
+                    if (authorizeService.authorizeActionBoolean(context, c, Constants.REMOVE))
+                    {
+                        authLinkedCollections.add(c);
+                    }
+                }
+
+                        request.setAttribute("linkedCollections", authLinkedCollections);
+                        request.setAttribute("notLinkedCollections", authNotLinkedCollections);
+
+                        JSPManager.showJSP(request, response, "/tools/move-item.jsp");
+                } else
+                {
+                        throw new ServletException("You must be an administrator to move an item");
+                }
+
+                break;
+
+        case CONFIRM_MOVE_ITEM:
+                if (authorizeService.isAdmin(context, item))
+                {
+                        Collection fromCollection = collectionService.find(context, UIUtil.getUUIDParameter(request, "collection_from_id"));
+                        Collection toCollection = collectionService.find(context, UIUtil.getUUIDParameter(request, "collection_to_id"));
+
+                        Boolean inheritPolicies = false;
+                        if (request.getParameter("inheritpolicies") != null)
+                        {
+                            inheritPolicies = true;
+                        }
+
+                        if (fromCollection == null || toCollection == null)
+                        {
+                                throw new ServletException("Missing or incorrect collection IDs for moving item");
+                        }
+
+                        itemService.move(context, item, fromCollection, toCollection, inheritPolicies);
+
+                    // 【再修正】移動先によっては、移動の後で利用者がこのアイテムを編集できなくなる
+                    // 【再修正】（例: コレクション A の管理者が、投稿権限だけを持つコレクション B へ移した場合。canEdit が false になる）。
+                    // 【再修正】ここで認可チェック付きの showEditForm を呼ぶと AuthorizeException になり、
+                    // 【再修正】正しく認可された移動までコンテキストの abort で取り消されてしまう。
+                    // 【再修正】この操作の認可は、移動の前に済んでいる（254 行目の checkEditAuthorization と上の isAdmin）ので、
+                    // 【再修正】元のコードと同じく、移動の結果として編集画面を表示する（認可チェックなしの本体を呼ぶ）。
+                    showEditFormWithoutAuthCheck(context, request, response, item);
+
+                    context.complete();
+                } else
+                {
+                        throw new ServletException("You must be an administrator to move an item");
+                }
+
+                break;
+
+        case START_PRIVATING:
+
+            // Show "withdraw item" confirmation page
+            JSPManager.showJSP(request, response,
+                    "/tools/confirm-privating-item.jsp");
+
+            break;
+
+        case CONFIRM_PRIVATING:
+
+            // Withdraw the item
+            item.setDiscoverable(false);
+            itemService.update(context, item);
+            JSPManager.showJSP(request, response, "/tools/get-item-id.jsp");
+            context.complete();
+
+            break;
+
+        case PUBLICIZE:
+            item.setDiscoverable(true);
+            itemService.update(context, item);
+            JSPManager.showJSP(request, response, "/tools/get-item-id.jsp");
+            context.complete();
+
+            break;
+
+        case UPDATE_CC:
+
+           	Map<String, String> map = new HashMap<String, String>();
+        	String licenseclass = (request.getParameter("licenseclass_chooser") != null) ? request.getParameter("licenseclass_chooser") : "";
+        	String jurisdiction = (configurationService.getProperty("cc.license.jurisdiction") != null) ? configurationService.getProperty("cc.license.jurisdiction") : "";
+        	if (licenseclass.equals("standard")) {
+        		map.put("commercial", request.getParameter("commercial_chooser"));
+        		map.put("derivatives", request.getParameter("derivatives_chooser"));
+        	} else if (licenseclass.equals("recombo")) {
+        		map.put("sampling", request.getParameter("sampling_chooser"));
+        	}
+        	map.put("jurisdiction", jurisdiction);
+
+        	LicenseMetadataValue uriField = creativeCommonsService.getCCField("uri");
+        	LicenseMetadataValue nameField = creativeCommonsService.getCCField("name");
+
+        	boolean exit = false;
+			if (licenseclass.equals("webui.Submission.submit.CCLicenseStep.no_license"))
+        	{
+				creativeCommonsService.removeLicense(context, uriField, nameField, item);
+
+				itemService.update(context, item);
+	            context.dispatchEvents();
+    			exit = true;
+        	}
+        	else if (licenseclass.equals("webui.Submission.submit.CCLicenseStep.select_change")) {
+        		//none
+        		exit = true;
+			}
+
+			if (!exit) {
+				CCLookup ccLookup = new CCLookup();
+				ccLookup.issue(licenseclass, map, configurationService.getProperty("cc.license.locale"));
+				if (ccLookup.isSuccess()) {
+					creativeCommonsService.removeLicense(context, uriField, nameField, item);
+
+					uriField.addItemValue(context, item, ccLookup.getLicenseUrl());
+					if (configurationService.getBooleanProperty("cc.submit.addbitstream")) {
+						creativeCommonsService.setLicenseRDF(context, item, ccLookup.getRdf());
+					}
+					if (configurationService.getBooleanProperty("cc.submit.setname")) {
+						nameField.addItemValue(context, item, ccLookup.getLicenseName());
+					}
+
+					itemService.update(context, item);
+					context.dispatchEvents();
+
+				}
+			}
+            showEditForm(context, request, response, item);
+            context.complete();
+
+            break;
+
+        default:
+
+            // Erm... weird action value received.
+            log.warn(LogManager.getHeader(context, "integrity_error", UIUtil
+                    .getRequestLogInfo(request)));
+            JSPManager.showIntegrityError(request, response);
+        }
+    }
+
+    /**
+     * Throw an exception if user isn't authorized to edit this item
+     *
+     * @param c
+     * @param item
+     */
+    private void checkEditAuthorization(Context c, Item item)
+            throws AuthorizeException, java.sql.SQLException
+    {
+        if (!itemService.canEdit(c, item))
+        {
+            UUID userID = null;
+
+            // first, check if userid is set
+            if (c.getCurrentUser() != null)
+            {
+                userID = c.getCurrentUser().getID();
+            }
+
+            // show an error or throw an authorization exception
+            throw new AuthorizeException("EditItemServlet: User " + userID
+                    + " not authorized to edit item " + item.getID());
+        }
+    }
+
+    /**
+     * Show the item edit form for a particular item
+     *
+     * @param context
+     *            DSpace context
+     * @param request
+     *            the HTTP request containing posted info
+     * @param response
+     *            the HTTP response
+     * @param item
+     *            the item
+     */
+    private void showEditForm(Context context, HttpServletRequest request,
+            HttpServletResponse response, Item item) throws ServletException,
+            IOException, SQLException, AuthorizeException
+    {
+        // 【修正】多層防御: 編集画面（非公開分も含む全メタデータ・ビットストリーム情報）を出す前に、
+        // 【修正】呼び出し元によらず、ここでも必ず編集権限を確かめる（権限がなければ AuthorizeException）
+        checkEditAuthorization(context, item);
+
+        // 【再修正】画面を組み立てて表示する本体は showEditFormWithoutAuthCheck に分けた。
+        // 【再修正】この showEditForm は、これまでどおり必ず上の認可チェックをしてから本体を呼ぶ。
+        showEditFormWithoutAuthCheck(context, request, response, item);
+    }
+
+    /**
+     * 【再修正】編集画面を組み立てて表示する本体（認可チェックはしない）。
+     * 【再修正】中身は、修正コードの showEditForm の認可チェックより後ろの部分そのまま。
+     * 【再修正】呼んでよいのは、同じリクエストの中で先に認可を済ませた後、その操作自体で
+     * 【再修正】編集権限がなくなりうる場合（CONFIRM_MOVE_ITEM の移動の後）だけ。
+     * 【再修正】それ以外の呼び出し元は、認可チェック付きの showEditForm を使うこと。
+     */
+    private void showEditFormWithoutAuthCheck(Context context, HttpServletRequest request,
+            HttpServletResponse response, Item item) throws ServletException,
+            IOException, SQLException, AuthorizeException
+    {
+        // Get the handle, if any
+        String handle = handleService.findHandle(context, item);
+
+        // Collections
+        List<Collection> collections = item.getCollections();
+
+        // All DC types in the registry
+        List<MetadataField> types = metadataFieldService.findAll(context);
+
+        // Get a HashMap of metadata field ids and a field name to display
+        Map<Integer, String> metadataFields = new HashMap<>();
+
+        // Get all existing Schemas
+        List<MetadataSchema> schemas = metadataSchemaService.findAll(context);
+        for (MetadataSchema s : schemas)
+        {
+            String schemaName = s.getName();
+            // Get all fields for the given schema
+            List<MetadataField> fields = metadataFieldService.findAllInSchema(context, s);
+            for (MetadataField f : fields)
+            {
+                String displayName = "";
+                displayName = schemaName + "." + f.getElement() + (f.getQualifier() == null ? "" : "." + f.getQualifier());
+                metadataFields.put(f.getID(), displayName);
+            }
+        }
+
+        request.setAttribute("admin_button", authorizeService.authorizeActionBoolean(context, item, Constants.ADMIN));
+        try
+        {
+            AuthorizeUtil.authorizeManageItemPolicy(context, item);
+            request.setAttribute("policy_button", Boolean.TRUE);
+        }
+        catch (AuthorizeException authex)
+        {
+            request.setAttribute("policy_button", Boolean.FALSE);
+        }
+
+        if (authorizeService.authorizeActionBoolean(context, itemService
+                .getParentObject(context, item), Constants.REMOVE))
+        {
+            request.setAttribute("delete_button", Boolean.TRUE);
+        }
+        else
+        {
+            request.setAttribute("delete_button", Boolean.FALSE);
+        }
+
+        try
+        {
+            authorizeService.authorizeAction(context, item, Constants.ADD);
+            request.setAttribute("create_bitstream_button", Boolean.TRUE);
+        }
+        catch (AuthorizeException authex)
+        {
+            request.setAttribute("create_bitstream_button", Boolean.FALSE);
+        }
+
+        try
+        {
+            authorizeService.authorizeAction(context, item, Constants.REMOVE);
+            request.setAttribute("remove_bitstream_button", Boolean.TRUE);
+        }
+        catch (AuthorizeException authex)
+        {
+            request.setAttribute("remove_bitstream_button", Boolean.FALSE);
+        }
+
+        try
+        {
+            AuthorizeUtil.authorizeManageCCLicense(context, item);
+            request.setAttribute("cclicense_button", Boolean.TRUE);
+        }
+        catch (AuthorizeException authex)
+        {
+            request.setAttribute("cclicense_button", Boolean.FALSE);
+        }
+
+        try
+        {
+            if( 0 < itemService.getBundles(item, "ORIGINAL").size()){
+                AuthorizeUtil.authorizeManageBundlePolicy(context, itemService.getBundles(item, "ORIGINAL").get(0));
+                request.setAttribute("reorder_bitstreams_button", Boolean.TRUE);
+            }
+        }
+        catch (AuthorizeException authex)
+        {
+            request.setAttribute("reorder_bitstreams_button", Boolean.FALSE);
+        }
+
+        if (!item.isWithdrawn())
+        {
+            try
+            {
+                AuthorizeUtil.authorizeWithdrawItem(context, item);
+                request.setAttribute("withdraw_button", Boolean.TRUE);
+            }
+            catch (AuthorizeException authex)
+            {
+                request.setAttribute("withdraw_button", Boolean.FALSE);
+            }
+        }
+        else
+        {
+            try
+            {
+                AuthorizeUtil.authorizeReinstateItem(context, item);
+                request.setAttribute("reinstate_button", Boolean.TRUE);
+            }
+            catch (AuthorizeException authex)
+            {
+                request.setAttribute("reinstate_button", Boolean.FALSE);
+            }
+        }
+
+		if (item.isDiscoverable())
+		{
+			request.setAttribute("privating_button", authorizeService
+					.authorizeActionBoolean(context, item, Constants.WRITE));
+		}
+		else
+		{
+			request.setAttribute("publicize_button", authorizeService
+					.authorizeActionBoolean(context, item, Constants.WRITE));
+		}
+
+        request.setAttribute("item", item);
+        request.setAttribute("handle", handle);
+        request.setAttribute("collections", collections);
+        request.setAttribute("dc.types", types);
+        request.setAttribute("metadataFields", metadataFields);
+
+        if(response.isCommitted()) {
+        	return;
+        }
+        JSPManager.showJSP(request, response, "/tools/edit-item-form.jsp");
+    }
+
+    /**
+     * Process input from the edit item form
+     *
+     * @param context
+     *            DSpace context
+     * @param request
+     *            the HTTP request containing posted info
+     * @param response
+     *            the HTTP response
+     * @param item
+     *            the item
+     */
+    private void processUpdateItem(Context context, HttpServletRequest request,
+            HttpServletResponse response, Item item) throws ServletException,
+            IOException, SQLException, AuthorizeException
+    {
+        String button = UIUtil.getSubmitButton(request, "submit");
+        /*
+         * "Cancel" handled above, so whatever happens, we need to update the
+         * item metadata. First, we remove it all, then build it back up again.
+         */
+        itemService.clearMetadata(context, item, Item.ANY, Item.ANY, Item.ANY, Item.ANY);
+
+        // We'll sort the parameters by name. This ensures that DC fields
+        // of the same element/qualifier are added in the correct sequence.
+        // Get the parameters names
+        Enumeration unsortedParamNames = request.getParameterNames();
+
+        // Put them in a list
+        List<String> sortedParamNames = new LinkedList<>();
+
+        while (unsortedParamNames.hasMoreElements())
+        {
+            sortedParamNames.add((String)unsortedParamNames.nextElement());
+        }
+
+        // Sort the list
+        Collections.sort(sortedParamNames);
+
+        for (String p : sortedParamNames)
+        {
+            if (p.startsWith("value"))
+            {
+                /*
+                 * It's a metadata value - it will be of the form
+                 * value_element_1 OR value_element_qualifier_2 (the number
+                 * being the sequence number) We use a StringTokenizer to
+                 * extract these values
+                 */
+                StringTokenizer st = new StringTokenizer(p, "_");
+
+                st.nextToken(); // Skip "value"
+
+                String schema = st.nextToken();
+
+                String element = st.nextToken();
+
+                String qualifier = null;
+
+                if (st.countTokens() == 2)
+                {
+                    qualifier = st.nextToken();
+                }
+
+                String sequenceNumber = st.nextToken();
+
+                // Get a string with "element" for unqualified or
+                // "element_qualifier"
+                String key = metadataFieldService.findByElement(context,
+                		schema,element,qualifier).toString();
+
+                // Get the language
+                String language = request.getParameter("language_" + key + "_"
+                        + sequenceNumber);
+
+                // trim language and set empty string language = null
+                if (language != null)
+                {
+                    language = language.trim();
+                    if (language.equals(""))
+                    {
+                        language = null;
+                    }
+                }
+
+                // Get the authority key if any
+                String authority = request.getParameter("choice_" + key + "_authority_"
+                        + sequenceNumber);
+
+                // Empty string authority = null
+                if ((authority != null) && authority.equals(""))
+                {
+                    authority = null;
+                }
+
+                // Get the authority confidence value, passed as symbolic name
+                String sconfidence = request.getParameter("choice_" + key + "_confidence_" + sequenceNumber);
+                int confidence = (sconfidence == null || sconfidence.equals("")) ?
+                                 Choices.CF_NOVALUE : Choices.getConfidenceValue(sconfidence);
+
+                // Get the value
+                String value = request.getParameter(p).trim();
+
+                // If remove button pressed for this value, we don't add it
+                // back to the item. We also don't add empty values
+                // (if no authority is specified).
+                if (!((value.equals("") && authority == null) || button.equals("submit_remove_" + key
+                        + "_" + sequenceNumber)))
+                {
+                    // Value is empty, or remove button for this wasn't pressed
+                    itemService.addMetadata(context, item, schema, element, qualifier, language, value,
+                            authority, confidence);
+                }
+            }
+            else if (p.startsWith("bitstream_name"))
+            {
+                // We have bitstream metadata
+                // First, get the bundle and bitstream ID
+                // Parameter name is bitstream_name_(bundleID)_(bitstreamID)
+                StringTokenizer st = new StringTokenizer(p, "_");
+
+                // Ignore "bitstream" and "name"
+                st.nextToken();
+                st.nextToken();
+
+                // Bundle ID and bitstream ID next
+                UUID bundleID = UUID.fromString(st.nextToken());
+                UUID bitstreamID = UUID.fromString(st.nextToken());
+
+                Bundle bundle = bundleService.find(context, bundleID);
+                Bitstream bitstream = bitstreamService.find(context, bitstreamID);
+
+                // Get the string "(bundleID)_(bitstreamID)" for finding other
+                // parameters related to this bitstream
+                String key = String.valueOf(bundleID) + "_" + bitstreamID;
+
+                // Update bitstream metadata, or delete?
+                if (button.equals("submit_delete_bitstream_" + key))
+                {
+                    // "delete" button pressed
+                    bundleService.removeBitstream(context, bundle, bitstream);
+
+                    // Delete bundle too, if empty
+                    if (bundle.getBitstreams().size() == 0)
+                    {
+                        itemService.removeBundle(context, item, bundle);
+                    }
+                }
+                else
+                {
+                    // Update the bitstream metadata
+                    String name = request.getParameter(p);
+                    String source = request.getParameter("bitstream_source_"
+                            + key);
+                    String desc = request.getParameter("bitstream_description_"
+                            + key);
+                    int formatID = UIUtil.getIntParameter(request,
+                            "bitstream_format_id_" + key);
+                    String userFormatDesc = request
+                            .getParameter("bitstream_user_format_description_"
+                                    + key);
+                    UUID primaryBitstreamID = UIUtil.getUUIDParameter(request,
+                            bundleID + "_primary_bitstream_id");
+
+                    // Empty strings become non-null
+                    if (source.equals(""))
+                    {
+                        source = null;
+                    }
+
+                    if (desc.equals(""))
+                    {
+                        desc = null;
+                    }
+
+                    if (userFormatDesc.equals(""))
+                    {
+                        userFormatDesc = null;
+                    }
+
+                    bitstream.setName(context, name);
+                    bitstream.setSource(context, source);
+                    bitstream.setDescription(context, desc);
+                    bitstream
+                            .setFormat(context, bitstreamFormatService.find(context, formatID));
+
+                    if (primaryBitstreamID != null)
+                    {
+                        bundle.setPrimaryBitstreamID(bitstreamService.find(context, primaryBitstreamID));
+                    }
+
+                    if (userFormatDesc != null)
+                    {
+                        bitstream.setUserFormatDescription(context, userFormatDesc);
+                    }
+
+                    bitstreamService.update(context, bitstream);
+                    bundleService.update(context, bundle);
+                }
+            }
+        }
+
+        /*
+         * Now respond to button presses, other than "Remove" or "Delete" button
+         * presses which were dealt with in the above loop.
+         */
+        if (button.equals("submit_addfield"))
+        {
+            // Adding a metadata field
+            int dcTypeID = UIUtil.getIntParameter(request, "addfield_dctype");
+            String value = request.getParameter("addfield_value").trim();
+            String lang = request.getParameter("addfield_language");
+
+            // trim language and set empty string language = null
+            if (lang != null)
+            {
+                lang = lang.trim();
+                if (lang.equals(""))
+                {
+                    lang = null;
+                }
+            }
+
+            MetadataField field = metadataFieldService.find(context, dcTypeID);
+            MetadataSchema schema = field.getMetadataSchema();
+            itemService.addMetadata(context, item, schema.getName(), field.getElement(), field
+                    .getQualifier(), lang, value);
+        }
+
+        itemService.update(context, item);
+
+        if (button.equals("submit_addcc"))
+        {
+            // Show cc-edit page
+            request.setAttribute("item", item);
+
+            boolean exists = creativeCommonsService.hasLicense(context, item);
+            request.setAttribute("cclicense.exists", Boolean.valueOf(exists));
+
+            String ccLocale = configurationService.getProperty("cc.license.locale");
+            /** Default locale to 'en' */
+            ccLocale = (StringUtils.isNotBlank(ccLocale)) ? ccLocale : "en";
+            request.setAttribute("cclicense.locale", ccLocale);
+
+            CCLookup cclookup = new CCLookup();
+            java.util.Collection<CCLicense> collectionLicenses = cclookup.getLicenses(ccLocale);
+            request.setAttribute("cclicense.licenses", collectionLicenses);
+
+            JSPManager
+                    .showJSP(request, response, "/tools/creative-commons-edit.jsp");
+        }
+
+        if (button.equals("submit_addbitstream"))
+        {
+            // Show upload bitstream page
+            request.setAttribute("item", item);
+            JSPManager
+                    .showJSP(request, response, UPLOAD_BITSTREAM_JSP);
+        }else
+        if(button.equals("submit_update_order") || button.startsWith("submit_order_"))
+        {
+            List<Bundle> bundles = itemService.getBundles(item, "ORIGINAL");
+            for (Bundle bundle : bundles) {
+                List<Bitstream> bitstreams = bundle.getBitstreams();
+                UUID[] newBitstreamOrder = new UUID[bitstreams.size()];
+                if (button.equals("submit_update_order")) {
+                    for (Bitstream bitstream : bitstreams) {
+                        //The order is determined by javascript
+                        //For each of our bitstream retrieve the order value
+                        int order = Util.getIntParameter(request, "order_" + bitstream.getID());
+                        //-1 the order since the order needed to start from one
+                        order--;
+                        //Place the bitstream identifier in the correct order
+                        newBitstreamOrder[order] = bitstream.getID();
+                    }
+                }else{
+                    //Javascript isn't operational retrieve the value from the hidden field
+                    //Retrieve the button key
+                    String inputKey = button.replace("submit_order_", "") + "_value";
+                    if(inputKey.startsWith(bundle.getID() + "_")){
+                        // Field contains comma-separated, ordered list of Bitstream UUIDs
+                        String[] vals = request.getParameter(inputKey).split(",");
+                        for (int i = 0; i < vals.length; i++) {
+                            String val = vals[i];
+                            newBitstreamOrder[i] = UUID.fromString(val);
+                        }
+                    }else{
+                        newBitstreamOrder = null;
+                    }
+
+                }
+
+                if(newBitstreamOrder != null){
+                    //Set the new order in our bundle !
+                    bundleService.setOrder(context, bundle, newBitstreamOrder);
+                    bundleService.update(context, bundle);
+                }
+            }
+
+            // Show edit page again
+            showEditForm(context, request, response, item);
+        }
+        else
+        {
+            // Show edit page again
+            showEditForm(context, request, response, item);
+        }
+
+        // Complete transaction
+        context.complete();
+    }
+
+    /**
+     * Process the input from the upload bitstream page
+     *
+     * @param context
+     *            current DSpace context
+     * @param request
+     *            current servlet request object
+     * @param response
+     *            current servlet response object
+     */
+    private void processUploadBitstream(Context context,
+            HttpServletRequest request, HttpServletResponse response)
+            throws ServletException, IOException, SQLException,
+            AuthorizeException
+    {
+        try {
+            // Wrap multipart request to get the submission info
+            FileUploadRequest wrapper = new FileUploadRequest(request);
+            Bitstream b = null;
+            Item item = itemService.find(context, UIUtil.getUUIDParameter(wrapper, "item_id"));
+            File temp = wrapper.getFile("file");
+
+            if(temp == null)
+            {
+                boolean noFileSelected = true;
+
+                // Show upload bitstream page
+                request.setAttribute("noFileSelected", noFileSelected);
+                request.setAttribute("item", item);
+                JSPManager
+                        .showJSP(request, response, UPLOAD_BITSTREAM_JSP);
+                return;
+            }
+            // Read the temp file as logo
+            InputStream is = new BufferedInputStream(new FileInputStream(temp));
+
+            // now check to see if person can edit item
+            checkEditAuthorization(context, item);
+
+            // do we already have an ORIGINAL bundle?
+            List<Bundle> bundles = itemService.getBundles(item, "ORIGINAL");
+
+            if (bundles == null || bundles.size() == 0)
+            {
+                // set bundle's name to ORIGINAL
+                b = itemService.createSingleBitstream(context, is, item, "ORIGINAL");
+
+                // set the permission as defined in the owning collection
+                Collection owningCollection = item.getOwningCollection();
+                if (owningCollection != null)
+                {
+                    Bundle bnd = b.getBundles().get(0);
+                    bundleService.inheritCollectionDefaultPolicies(context, bnd,
+                    		owningCollection);
+                }
+            }
+            else
+            {
+                // we have a bundle already, just add bitstream
+                b = bitstreamService.create(context, bundles.get(0), is);
+            }
+
+            // Strip all but the last filename. It would be nice
+            // to know which OS the file came from.
+            String noPath = wrapper.getFilesystemName("file");
+
+            while (noPath.indexOf('/') > -1)
+            {
+                noPath = noPath.substring(noPath.indexOf('/') + 1);
+            }
+
+            while (noPath.indexOf('\\') > -1)
+            {
+                noPath = noPath.substring(noPath.indexOf('\\') + 1);
+            }
+
+            b.setName(context, noPath);
+            b.setSource(context, wrapper.getFilesystemName("file"));
+
+            // Identify the format
+            BitstreamFormat bf = bitstreamFormatService.guessFormat(context, b);
+            b.setFormat(context, bf);
+            bitstreamService.update(context, b);
+
+            itemService.update(context, item);
+
+            // Back to edit form
+            showEditForm(context, request, response, item);
+
+            // Remove temp file
+            if (!temp.delete())
+            {
+                log.error("Unable to delete temporary file");
+            }
+
+            // Update DB
+            context.complete();
+        } catch (FileSizeLimitExceededException ex)
+        {
+            log.warn("Upload exceeded upload.max");
+            JSPManager.showFileSizeLimitExceededError(request, response, ex.getMessage(), ex.getActualSize(), ex.getPermittedSize());
+        }
+    }
+}
+```
