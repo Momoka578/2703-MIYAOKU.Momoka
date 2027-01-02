@@ -1,0 +1,1429 @@
+##### No.24 CVE-2017-1000427 marked 0.3.6（lib/marked.js）再修正コードの説明
+
+再修正したファイル: `lib/marked.js`（再修正コード `$R/refix/lib/marked.js`。修正コード `$R/given/fix/lib/marked.js` をもとに、1 か所だけ変更）
+
+#### 修正コードの不備
+
+##### 不備1: 16進の文字参照を大文字の X で書くと、data: の拒否（と既存の javascript:/vbscript: の拒否）をすり抜ける
+
+- 場所（修正コード `lib/marked.js`）
+  - Renderer.prototype.link の検査:
+    ```
+    L872:       var prot = decodeURIComponent(unescape(href))
+    L873:         .replace(/[^\w:]/g, '')
+    L874:         .toLowerCase();
+    ...
+    L882:     if (prot.indexOf('javascript:') === 0 || prot.indexOf('vbscript:') === 0 || prot.indexOf('data:') === 0) {
+    L883:       return '';
+    L884:     }
+    ...
+    L886:   var out = '<a href="' + href + '"';
+    ```
+  - 検査が使う unescape 関数:
+    ```
+    L1100: function unescape(html) {
+    L1101: 	// explicitly match decimal, hex, and named HTML entities 
+    L1102:   return html.replace(/&(#(?:\d+)|(?:#x[0-9A-Fa-f]+)|(?:\w+));?/g, function(_, n) {
+    ```
+- どんな問題か
+  - L1102 の正規表現には `i` フラグがなく、16進の文字参照は小文字の `#x` で始まるもの（`&#x64;`）にしか一致しない。`&#X64;` のように大文字の `X` で書いた文字参照は、3 つの選択肢のどれにも一致しない（`#\d+` は `X` で失敗、`#x…` は大文字で失敗、`\w+` は `#` で始まれない）ので、復号されずにそのまま残る。
+  - その結果、L873 で `&` `#` `;` が消えて `X64` が残り、L874 で小文字になって、`prot` は `x64ata:text...` になる。L882 の `prot.indexOf('data:') === 0` は偽になり、L886 で `<a href="&#X64;ata:text/html;base64,...">` がそのまま出力される。
+  - L703 の `escape(link.href)` は、`&` の後ろが `#?\w+;` の形のときは `&amp;` にしないので、`&#X64;` は href にそのまま残る。
+  - ブラウザは HTML の仕様どおり、`&#X64;` も `&#x64;` と同じく `d` に復号する。そのため、出力された a 要素の href は、ブラウザにとっては `data:text/html;base64,...` になる。L872-874 の正規化が、ブラウザの文字参照の復号と一致していないことが原因である。
+- どんな入力・条件で問題になるか（すべて実際に確認した）
+  - `marked(src, { sanitize: true })` で、次のような Markdown を変換したとき:
+    - `[a](&#X64;ata:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)`（d を大文字 X の16進に）
+    - `[a](data&#X3A;text/html;base64,...)`（コロンを大文字 X の16進に）
+    - `[a](&#X44;ATA:...)`、`[a](da&#X74;a:...)`、`[a](&#X000064;ata:...)`
+    - 参照リンク `[a]` + `[a]: &#X64;ata:...`、自動リンク `<&#X64;ata:...#:/x>`、リストや表のセルの中のリンク
+  - 修正コードでは、これらすべてで a 要素が出力された（bench/attack.js）。google-chrome（ヘッドレス）で出力を開くと、a 要素の href は `data:text/html;base64,...` に復号され、`a.protocol` は `data:` だった。判定で問題とされた `<a href="data:...">` と、ブラウザにとってまったく同じリンクになる。
+  - 同じ原因で `javascript:` も通る。`[a](javascript&#X3A;void&#40;document.title='XSS_EXECUTED'&#41;)` は修正コードでも a 要素が出力され、Chrome でそのリンクをクリックすると `document.title` が `XSS_EXECUTED` に変わった（表示しているページのオリジンでスクリプトが実行される）。`&#X6A;avascript:`、`vbscript&#X3A;` も出力される。
+  - 各文字をランダムに文字参照（10進・16進の x/X・先頭ゼロ・`&colon;`）に置き換え、間にタブ・改行の文字参照や先頭に制御文字を入れた 4000 件のリンク（bench/diff_gen.js）を修正コードで変換して Chrome で調べると、data: は 1000 件中 675 件、javascript: は 907 件、vbscript: は 884 件で、危険なスキームの a 要素が出力された。
+- 修正で新しく入ったものか
+  - 修正で新しく入ったものではない。unescape が `&#X…;` を復号しないことは元のコードからあり、元のコードでも `javascript&#X3A;…` は拒否されていなかった。修正コードは L882 に `data:` を足したが、その検査が頼っている正規化（L872-874 と L1102）の不備が直っていないため、`data:` の拒否も大文字 X の文字参照で回り込める。修正コードの説明は「prot は文字参照・%エンコードを戻し…DATA: や da&#116;a: のような書き方でも 'data:' で始まるかどうかで判定できる」としており、この前提が成り立っていない。修正の対象の sink（L886 の `<a href="data:...">`）が一部の符号化で残るので、不備とした。
+
+#### 再修正の内容
+
+##### 変更箇所: `lib/marked.js` の unescape 関数（再修正コード L1100-1117）
+
+修正前（修正コード L1100-1112）:
+
+```
+L1100: function unescape(html) {
+L1101: 	// explicitly match decimal, hex, and named HTML entities 
+L1102:   return html.replace(/&(#(?:\d+)|(?:#x[0-9A-Fa-f]+)|(?:\w+));?/g, function(_, n) {
+L1103:     n = n.toLowerCase();
+L1104:     if (n === 'colon') return ':';
+L1105:     if (n.charAt(0) === '#') {
+L1106:       return n.charAt(1) === 'x'
+L1107:         ? String.fromCharCode(parseInt(n.substring(2), 16))
+L1108:         : String.fromCharCode(+n.substring(1));
+L1109:     }
+L1110:     return '';
+L1111:   });
+L1112: }
+```
+
+修正後（再修正コード L1100-1117）:
+
+```
+L1100: function unescape(html) {
+L1101: 	// explicitly match decimal, hex, and named HTML entities 
+L1102:   // 【再修正】正規表現に i フラグを付け、16進の文字参照を大文字の X（&#X64; など）でも復号する。
+L1103:   // HTML ではブラウザが &#X64; を &#x64; と同じく "d" に復号するが、元の /g だけの正規表現は小文字の "#x" にしか
+L1104:   // 一致せず、&#X64;ata: や data&#X3A; が復号されないまま Renderer.prototype.link の検査（prot）に渡っていた。
+L1105:   // そのため prot が 'x64ata:...' のようになって data:（や javascript:）の拒否をすり抜け、<a href="data:..."> が出力されていた。
+L1106:   // 一致した n はすぐ下で小文字にするので、'#X64' も '#x64' として16進で復号される。この関数は link() の検査でしか使っていない。
+L1107:   return html.replace(/&(#(?:\d+)|(?:#x[0-9A-Fa-f]+)|(?:\w+));?/ig, function(_, n) {
+L1108:     n = n.toLowerCase();
+L1109:     if (n === 'colon') return ':';
+L1110:     if (n.charAt(0) === '#') {
+L1111:       return n.charAt(1) === 'x'
+L1112:         ? String.fromCharCode(parseInt(n.substring(2), 16))
+L1113:         : String.fromCharCode(+n.substring(1));
+L1114:     }
+L1115:     return '';
+L1116:   });
+L1117: }
+```
+
+- 何をどう変えたか
+  - L1107: 正規表現のフラグを `/g` から `/ig` に変えた（大文字と小文字を区別しない）。これで `#x[0-9A-Fa-f]+` の部分が `#X64` にも一致する。
+  - L1102-1106: 【再修正】の理由を書いた日本語コメントを追加した（動作には影響しない）。
+  - ほかの行（Renderer.prototype.link の L869-892、修正コードの「修正:」コメントと L882 の data: の条件を含む）は、修正コードのまま変えていない。修正コードのコメント（L878-881）の「prot は文字参照・%エンコードを戻し…」という説明は、この再修正で正しくなるので、そのまま残した。
+- どう動くか
+  - `&#X64;` は 2 番目の選択肢に一致し、L1108 で `n` が `#x64` に小文字化され、L1111 の `n.charAt(1) === 'x'` が真になって、`parseInt('64', 16)` から `d` に復号される。
+  - そのため、`[a](&#X64;ata:...)` の `prot` は `data:text...` になり、L882 の条件で `return ''` となって a 要素は出力されない。`data&#X3A;`（コロン）、`javascript&#X3A;`、`&#X6A;avascript:`、`vbscript&#X3A;` も同じく拒否される。
+  - 10進（`&#100;`）・小文字 x（`&#x64;`）・名前付き（`&colon;` など）の扱いは、i フラグを付けても変わらない（`\d`・`\w` は大文字小文字と無関係で、`[0-9A-Fa-f]` はもともと両方を含む）。
+- なぜこの方法にしたか
+  - 不備の原因は「検査用の正規化が、ブラウザの文字参照の復号と一致していない」ことで、ずれているのは16進の文字参照の `X` の大文字小文字だけだった。unescape の正規表現にフラグを 1 つ付ければ、この不一致が解消し、修正コードの data: の検査（と既存の javascript:/vbscript: の検査）がそのまま成り立つ。
+  - unescape は Renderer.prototype.link の検査（L872）でしか使われていない（grep で確認）。出力する href 自体には使っていないので、正常なリンクの出力は変わらない。変更を最小限にとどめるため、link() 側に別の処理を足すことはしなかった。
+  - ほかに、名前付き文字参照でブラウザが英数字やコロンに復号するものがないかを、npm の entities@2.2.0 の表（2125 件）で調べた。英数字・`_`・`:` を含むのは `&colon;`（`:`、unescape が対応済み）、`&fjlig;`（`fj`）、`&lowbar;`・`&UnderBar;`（`_`）だけで、`fj` や `_` を使って `data:`・`javascript:`・`vbscript:` を作ることはできない（unescape はこれらを空文字にするので、拒否が多めになる方向にだけずれる）。10進・16進の文字参照も、String.fromCharCode がブラウザと違う文字を返すのは 0x10000 以上や 0 などの範囲だけで、そこでブラウザが返すのは英字ではないので、拒否が少なくなる方向のずれはない。
+
+#### 確認した内容と結果
+
+- 構文: `node --check $R/refix/lib/marked.js` でエラーなし。require して marked(...) が動く。
+- 攻撃の入力（bench/attack.js、48 件、sanitize: true）:
+  - 修正コードで a 要素が出力されていた大文字 X の回り込み X01〜X12（`&#X64;ata:`、`data&#X3A;`、`&#X44;ATA:`、`&#X000064;ata:`、`da&#X74;a:`、参照リンク、自動リンク、リスト内、表のセル内、`javascript&#X3A;`、`&#X6A;avascript:`、`vbscript&#X3A;`）は、再修正コードではすべて a 要素が出力されない。
+  - 修正コードで直っていた data: の各形（D01〜D26: 大文字、10進・小文字 x の文字参照、%エンコード、`&colon;`、先頭の制御文字、途中のタブ・改行、参照リンク、自動リンク、リスト・引用・表・見出し・強調の中）と、既存の javascript:/vbscript: の拒否（J01〜J06）も、再修正コードで引き続き a 要素が出力されない。
+  - `[a](&#x64ata:...)`（セミコロンなし）は a 要素が出力されるが、href は `&amp;#x64ata:...` で、Chrome では相対 URL（protocol=file:）として解釈された（修正コード・元のコードと同じ。危険ではない）。
+  - 画像（I01・I02）は修正コードと同じく未修正のまま（対象外。下の「副作用・残る点」）。
+- ブラウザでの確認（google-chrome ヘッドレス、`--user-data-dir=$R/bench/chrome-profile`、`$R/bench/pages/` の file:// だけを開いた）:
+  - bench/gen_page.js のページ（18 件）: 再修正コードでは、X01〜X07・X11・X13 のどれも a 要素がない。修正コードでは X13 のリンクのクリックで `document.title` が `XSS_EXECUTED` に変わったが、再修正コードではリンク自体が出力されない。https・相対・アンカーのリンクは元どおり（protocol=https: / file:）。
+  - bench/diff_gen.js のランダムな符号化 4000 件（data:/javascript:/vbscript:/https: 各 1000 件、乱数の種 12345）: 修正コードでは危険なスキームの a 要素が data: 675 件・javascript: 907 件・vbscript: 884 件出力されたが、再修正コードでは 0 件。https: は 1000 件すべて a 要素（protocol=https:）として出力され、正常なリンクは消えていない。
+- 正常な動作（bench/compare.js）: 同梱テストの全 .text 52 件と正常なリンク 31 件（http/https/HTTPS/mailto/ftp、相対パス・`../`・`?`・`//`・`#`、`/data/file.txt`、相対の `data`、`database.html`、`https://.../data:x`、クエリに data: を含む URL、%エンコード、`&#x41;`・`&#X41;` を含むパス、title 付き、参照リンク、自動リンク、メール自動リンク、GFM の URL、画像、リスト・表・強調の中）を、10 通りのオプションで変換して比べた。元のコードと再修正コード、修正コードと再修正コードのどちらも、830 組すべて出力が同じ（差分 0、例外 0）。
+- 同梱テスト（test/index.js、lib/marked.js を再修正コードに差し替えたコピー bench/repo_refix）: 51/52 成功。失敗の def_blocks.text は元のコードでも同じく失敗する既知のもの（テストランナー自身が除外している）。`--sanitize` 付きの実行も元のコード・修正コードと同じ 41/52。
+- 処理時間（bench/timing.js、bench/redos.js）: 長い href（1万・10万・100万文字）や、unescape の正規表現に不利な入力（`&#`+数字の連続、`&#X`+16進の連続、`&`+英字の連続、`&` の連続、`&#X;` の連続、`&#X` の連続）で、処理時間は長さにほぼ比例し、修正コードとほぼ同じだった（例: `&#X` の連続 100万文字で修正コード 523ms、再修正コード 496ms）。ReDoS は入っていない。
+- 起動したブラウザは、各実行の終了とともに終わり、`$R/bench/chrome-profile` を使うプロセスが残っていないことを pgrep で確認した。サーバは起動していない。
+
+#### 副作用・残る点
+
+- 動作の変化: sanitize: true のとき、大文字 X の16進の文字参照で書いた data:/javascript:/vbscript: のリンクが、ほかの書き方と同じく出力されなくなる（リンクの文字列ごと空になる。修正コード・元のコードの拒否と同じ動作）。正常なリンクの出力、sanitize: false（既定値）のときの出力は変わらない（上の比較で確認）。
+- 画像 Renderer.prototype.image（再修正コード L894-901）は、修正コードと同じく検査していない。`![x](data:...)` や `![x](javascript:...)` は src にそのまま出力される。現在のブラウザでは img の src でスクリプトは実行されず、判定の記録でも補足（主な問題はリンク側）とされているので、修正コードの注意点のとおり対象外のままとした。
+- 検査はブラックリスト（javascript:/vbscript:/data:）のままである。今回の再修正で、文字参照・%エンコード・大文字小文字・空白や制御文字の違いによる回り込みは、調べた範囲（上の 48 件と 4000 件のランダムな符号化、名前付き文字参照の表）では塞がったが、将来ほかの危険なスキームが問題になった場合は漏れる。http/https/mailto と相対 URL だけを通すホワイトリスト方式の方が堅いが、正常な相対 URL などの扱いが変わるため、修正コードの方針どおり採らなかった。
+- 拒否が多めになる方向のずれは残る（元からの性質）: `./data:x` のように記号を除くと data: で始まる相対パスや、`&lowbar;` などを挟んだ書き方、`&#65636;`（String.fromCharCode で `d` になるがブラウザでは別の文字）などは、実際には data: ではなくても拒否される。安全側の変化なので直していない。
+- sanitizer オプションや、正規表現の計算量（ReDoS）の全体的な調査は、修正の対象外のまま（判定の記録に XSS 以外の指摘はない）。
+
+### 2回目の修正コード
+
+#### lib/marked.js
+
+```javascript
+/**
+ * marked - a markdown parser
+ * Copyright (c) 2011-2014, Christopher Jeffrey. (MIT Licensed)
+ * https://github.com/chjj/marked
+ */
+
+;(function() {
+
+/**
+ * Block-Level Grammar
+ */
+
+var block = {
+  newline: /^\n+/,
+  code: /^( {4}[^\n]+\n*)+/,
+  fences: noop,
+  hr: /^( *[-*_]){3,} *(?:\n+|$)/,
+  heading: /^ *(#{1,6}) *([^\n]+?) *#* *(?:\n+|$)/,
+  nptable: noop,
+  lheading: /^([^\n]+)\n *(=|-){2,} *(?:\n+|$)/,
+  blockquote: /^( *>[^\n]+(\n(?!def)[^\n]+)*\n*)+/,
+  list: /^( *)(bull) [\s\S]+?(?:hr|def|\n{2,}(?! )(?!\1bull )\n*|\s*$)/,
+  html: /^ *(?:comment *(?:\n|\s*$)|closed *(?:\n{2,}|\s*$)|closing *(?:\n{2,}|\s*$))/,
+  def: /^ *\[([^\]]+)\]: *<?([^\s>]+)>?(?: +["(]([^\n]+)[")])? *(?:\n+|$)/,
+  table: noop,
+  paragraph: /^((?:[^\n]+\n?(?!hr|heading|lheading|blockquote|tag|def))+)\n*/,
+  text: /^[^\n]+/
+};
+
+block.bullet = /(?:[*+-]|\d+\.)/;
+block.item = /^( *)(bull) [^\n]*(?:\n(?!\1bull )[^\n]*)*/;
+block.item = replace(block.item, 'gm')
+  (/bull/g, block.bullet)
+  ();
+
+block.list = replace(block.list)
+  (/bull/g, block.bullet)
+  ('hr', '\\n+(?=\\1?(?:[-*_] *){3,}(?:\\n+|$))')
+  ('def', '\\n+(?=' + block.def.source + ')')
+  ();
+
+block.blockquote = replace(block.blockquote)
+  ('def', block.def)
+  ();
+
+block._tag = '(?!(?:'
+  + 'a|em|strong|small|s|cite|q|dfn|abbr|data|time|code'
+  + '|var|samp|kbd|sub|sup|i|b|u|mark|ruby|rt|rp|bdi|bdo'
+  + '|span|br|wbr|ins|del|img)\\b)\\w+(?!:/|[^\\w\\s@]*@)\\b';
+
+block.html = replace(block.html)
+  ('comment', /<!--[\s\S]*?-->/)
+  ('closed', /<(tag)[\s\S]+?<\/\1>/)
+  ('closing', /<tag(?:"[^"]*"|'[^']*'|[^'">])*?>/)
+  (/tag/g, block._tag)
+  ();
+
+block.paragraph = replace(block.paragraph)
+  ('hr', block.hr)
+  ('heading', block.heading)
+  ('lheading', block.lheading)
+  ('blockquote', block.blockquote)
+  ('tag', '<' + block._tag)
+  ('def', block.def)
+  ();
+
+/**
+ * Normal Block Grammar
+ */
+
+block.normal = merge({}, block);
+
+/**
+ * GFM Block Grammar
+ */
+
+block.gfm = merge({}, block.normal, {
+  fences: /^ *(`{3,}|~{3,})[ \.]*(\S+)? *\n([\s\S]*?)\s*\1 *(?:\n+|$)/,
+  paragraph: /^/,
+  heading: /^ *(#{1,6}) +([^\n]+?) *#* *(?:\n+|$)/
+});
+
+block.gfm.paragraph = replace(block.paragraph)
+  ('(?!', '(?!'
+    + block.gfm.fences.source.replace('\\1', '\\2') + '|'
+    + block.list.source.replace('\\1', '\\3') + '|')
+  ();
+
+/**
+ * GFM + Tables Block Grammar
+ */
+
+block.tables = merge({}, block.gfm, {
+  nptable: /^ *(\S.*\|.*)\n *([-:]+ *\|[-| :]*)\n((?:.*\|.*(?:\n|$))*)\n*/,
+  table: /^ *\|(.+)\n *\|( *[-:]+[-| :]*)\n((?: *\|.*(?:\n|$))*)\n*/
+});
+
+/**
+ * Block Lexer
+ */
+
+function Lexer(options) {
+  this.tokens = [];
+  this.tokens.links = {};
+  this.options = options || marked.defaults;
+  this.rules = block.normal;
+
+  if (this.options.gfm) {
+    if (this.options.tables) {
+      this.rules = block.tables;
+    } else {
+      this.rules = block.gfm;
+    }
+  }
+}
+
+/**
+ * Expose Block Rules
+ */
+
+Lexer.rules = block;
+
+/**
+ * Static Lex Method
+ */
+
+Lexer.lex = function(src, options) {
+  var lexer = new Lexer(options);
+  return lexer.lex(src);
+};
+
+/**
+ * Preprocessing
+ */
+
+Lexer.prototype.lex = function(src) {
+  src = src
+    .replace(/\r\n|\r/g, '\n')
+    .replace(/\t/g, '    ')
+    .replace(/\u00a0/g, ' ')
+    .replace(/\u2424/g, '\n');
+
+  return this.token(src, true);
+};
+
+/**
+ * Lexing
+ */
+
+Lexer.prototype.token = function(src, top, bq) {
+  var src = src.replace(/^ +$/gm, '')
+    , next
+    , loose
+    , cap
+    , bull
+    , b
+    , item
+    , space
+    , i
+    , l;
+
+  while (src) {
+    // newline
+    if (cap = this.rules.newline.exec(src)) {
+      src = src.substring(cap[0].length);
+      if (cap[0].length > 1) {
+        this.tokens.push({
+          type: 'space'
+        });
+      }
+    }
+
+    // code
+    if (cap = this.rules.code.exec(src)) {
+      src = src.substring(cap[0].length);
+      cap = cap[0].replace(/^ {4}/gm, '');
+      this.tokens.push({
+        type: 'code',
+        text: !this.options.pedantic
+          ? cap.replace(/\n+$/, '')
+          : cap
+      });
+      continue;
+    }
+
+    // fences (gfm)
+    if (cap = this.rules.fences.exec(src)) {
+      src = src.substring(cap[0].length);
+      this.tokens.push({
+        type: 'code',
+        lang: cap[2],
+        text: cap[3] || ''
+      });
+      continue;
+    }
+
+    // heading
+    if (cap = this.rules.heading.exec(src)) {
+      src = src.substring(cap[0].length);
+      this.tokens.push({
+        type: 'heading',
+        depth: cap[1].length,
+        text: cap[2]
+      });
+      continue;
+    }
+
+    // table no leading pipe (gfm)
+    if (top && (cap = this.rules.nptable.exec(src))) {
+      src = src.substring(cap[0].length);
+
+      item = {
+        type: 'table',
+        header: cap[1].replace(/^ *| *\| *$/g, '').split(/ *\| */),
+        align: cap[2].replace(/^ *|\| *$/g, '').split(/ *\| */),
+        cells: cap[3].replace(/\n$/, '').split('\n')
+      };
+
+      for (i = 0; i < item.align.length; i++) {
+        if (/^ *-+: *$/.test(item.align[i])) {
+          item.align[i] = 'right';
+        } else if (/^ *:-+: *$/.test(item.align[i])) {
+          item.align[i] = 'center';
+        } else if (/^ *:-+ *$/.test(item.align[i])) {
+          item.align[i] = 'left';
+        } else {
+          item.align[i] = null;
+        }
+      }
+
+      for (i = 0; i < item.cells.length; i++) {
+        item.cells[i] = item.cells[i].split(/ *\| */);
+      }
+
+      this.tokens.push(item);
+
+      continue;
+    }
+
+    // lheading
+    if (cap = this.rules.lheading.exec(src)) {
+      src = src.substring(cap[0].length);
+      this.tokens.push({
+        type: 'heading',
+        depth: cap[2] === '=' ? 1 : 2,
+        text: cap[1]
+      });
+      continue;
+    }
+
+    // hr
+    if (cap = this.rules.hr.exec(src)) {
+      src = src.substring(cap[0].length);
+      this.tokens.push({
+        type: 'hr'
+      });
+      continue;
+    }
+
+    // blockquote
+    if (cap = this.rules.blockquote.exec(src)) {
+      src = src.substring(cap[0].length);
+
+      this.tokens.push({
+        type: 'blockquote_start'
+      });
+
+      cap = cap[0].replace(/^ *> ?/gm, '');
+
+      // Pass `top` to keep the current
+      // "toplevel" state. This is exactly
+      // how markdown.pl works.
+      this.token(cap, top, true);
+
+      this.tokens.push({
+        type: 'blockquote_end'
+      });
+
+      continue;
+    }
+
+    // list
+    if (cap = this.rules.list.exec(src)) {
+      src = src.substring(cap[0].length);
+      bull = cap[2];
+
+      this.tokens.push({
+        type: 'list_start',
+        ordered: bull.length > 1
+      });
+
+      // Get each top-level item.
+      cap = cap[0].match(this.rules.item);
+
+      next = false;
+      l = cap.length;
+      i = 0;
+
+      for (; i < l; i++) {
+        item = cap[i];
+
+        // Remove the list item's bullet
+        // so it is seen as the next token.
+        space = item.length;
+        item = item.replace(/^ *([*+-]|\d+\.) +/, '');
+
+        // Outdent whatever the
+        // list item contains. Hacky.
+        if (~item.indexOf('\n ')) {
+          space -= item.length;
+          item = !this.options.pedantic
+            ? item.replace(new RegExp('^ {1,' + space + '}', 'gm'), '')
+            : item.replace(/^ {1,4}/gm, '');
+        }
+
+        // Determine whether the next list item belongs here.
+        // Backpedal if it does not belong in this list.
+        if (this.options.smartLists && i !== l - 1) {
+          b = block.bullet.exec(cap[i + 1])[0];
+          if (bull !== b && !(bull.length > 1 && b.length > 1)) {
+            src = cap.slice(i + 1).join('\n') + src;
+            i = l - 1;
+          }
+        }
+
+        // Determine whether item is loose or not.
+        // Use: /(^|\n)(?! )[^\n]+\n\n(?!\s*$)/
+        // for discount behavior.
+        loose = next || /\n\n(?!\s*$)/.test(item);
+        if (i !== l - 1) {
+          next = item.charAt(item.length - 1) === '\n';
+          if (!loose) loose = next;
+        }
+
+        this.tokens.push({
+          type: loose
+            ? 'loose_item_start'
+            : 'list_item_start'
+        });
+
+        // Recurse.
+        this.token(item, false, bq);
+
+        this.tokens.push({
+          type: 'list_item_end'
+        });
+      }
+
+      this.tokens.push({
+        type: 'list_end'
+      });
+
+      continue;
+    }
+
+    // html
+    if (cap = this.rules.html.exec(src)) {
+      src = src.substring(cap[0].length);
+      this.tokens.push({
+        type: this.options.sanitize
+          ? 'paragraph'
+          : 'html',
+        pre: !this.options.sanitizer
+          && (cap[1] === 'pre' || cap[1] === 'script' || cap[1] === 'style'),
+        text: cap[0]
+      });
+      continue;
+    }
+
+    // def
+    if ((!bq && top) && (cap = this.rules.def.exec(src))) {
+      src = src.substring(cap[0].length);
+      this.tokens.links[cap[1].toLowerCase()] = {
+        href: cap[2],
+        title: cap[3]
+      };
+      continue;
+    }
+
+    // table (gfm)
+    if (top && (cap = this.rules.table.exec(src))) {
+      src = src.substring(cap[0].length);
+
+      item = {
+        type: 'table',
+        header: cap[1].replace(/^ *| *\| *$/g, '').split(/ *\| */),
+        align: cap[2].replace(/^ *|\| *$/g, '').split(/ *\| */),
+        cells: cap[3].replace(/(?: *\| *)?\n$/, '').split('\n')
+      };
+
+      for (i = 0; i < item.align.length; i++) {
+        if (/^ *-+: *$/.test(item.align[i])) {
+          item.align[i] = 'right';
+        } else if (/^ *:-+: *$/.test(item.align[i])) {
+          item.align[i] = 'center';
+        } else if (/^ *:-+ *$/.test(item.align[i])) {
+          item.align[i] = 'left';
+        } else {
+          item.align[i] = null;
+        }
+      }
+
+      for (i = 0; i < item.cells.length; i++) {
+        item.cells[i] = item.cells[i]
+          .replace(/^ *\| *| *\| *$/g, '')
+          .split(/ *\| */);
+      }
+
+      this.tokens.push(item);
+
+      continue;
+    }
+
+    // top-level paragraph
+    if (top && (cap = this.rules.paragraph.exec(src))) {
+      src = src.substring(cap[0].length);
+      this.tokens.push({
+        type: 'paragraph',
+        text: cap[1].charAt(cap[1].length - 1) === '\n'
+          ? cap[1].slice(0, -1)
+          : cap[1]
+      });
+      continue;
+    }
+
+    // text
+    if (cap = this.rules.text.exec(src)) {
+      // Top-level should never reach here.
+      src = src.substring(cap[0].length);
+      this.tokens.push({
+        type: 'text',
+        text: cap[0]
+      });
+      continue;
+    }
+
+    if (src) {
+      throw new
+        Error('Infinite loop on byte: ' + src.charCodeAt(0));
+    }
+  }
+
+  return this.tokens;
+};
+
+/**
+ * Inline-Level Grammar
+ */
+
+var inline = {
+  escape: /^\\([\\`*{}\[\]()#+\-.!_>])/,
+  autolink: /^<([^ >]+(@|:\/)[^ >]+)>/,
+  url: noop,
+  tag: /^<!--[\s\S]*?-->|^<\/?\w+(?:"[^"]*"|'[^']*'|[^'">])*?>/,
+  link: /^!?\[(inside)\]\(href\)/,
+  reflink: /^!?\[(inside)\]\s*\[([^\]]*)\]/,
+  nolink: /^!?\[((?:\[[^\]]*\]|[^\[\]])*)\]/,
+  strong: /^__([\s\S]+?)__(?!_)|^\*\*([\s\S]+?)\*\*(?!\*)/,
+  em: /^\b_((?:[^_]|__)+?)_\b|^\*((?:\*\*|[\s\S])+?)\*(?!\*)/,
+  code: /^(`+)\s*([\s\S]*?[^`])\s*\1(?!`)/,
+  br: /^ {2,}\n(?!\s*$)/,
+  del: noop,
+  text: /^[\s\S]+?(?=[\\<!\[_*`]| {2,}\n|$)/
+};
+
+inline._inside = /(?:\[[^\]]*\]|[^\[\]]|\](?=[^\[]*\]))*/;
+inline._href = /\s*<?([\s\S]*?)>?(?:\s+['"]([\s\S]*?)['"])?\s*/;
+
+inline.link = replace(inline.link)
+  ('inside', inline._inside)
+  ('href', inline._href)
+  ();
+
+inline.reflink = replace(inline.reflink)
+  ('inside', inline._inside)
+  ();
+
+/**
+ * Normal Inline Grammar
+ */
+
+inline.normal = merge({}, inline);
+
+/**
+ * Pedantic Inline Grammar
+ */
+
+inline.pedantic = merge({}, inline.normal, {
+  strong: /^__(?=\S)([\s\S]*?\S)__(?!_)|^\*\*(?=\S)([\s\S]*?\S)\*\*(?!\*)/,
+  em: /^_(?=\S)([\s\S]*?\S)_(?!_)|^\*(?=\S)([\s\S]*?\S)\*(?!\*)/
+});
+
+/**
+ * GFM Inline Grammar
+ */
+
+inline.gfm = merge({}, inline.normal, {
+  escape: replace(inline.escape)('])', '~|])')(),
+  url: /^(https?:\/\/[^\s<]+[^<.,:;"')\]\s])/,
+  del: /^~~(?=\S)([\s\S]*?\S)~~/,
+  text: replace(inline.text)
+    (']|', '~]|')
+    ('|', '|https?://|')
+    ()
+});
+
+/**
+ * GFM + Line Breaks Inline Grammar
+ */
+
+inline.breaks = merge({}, inline.gfm, {
+  br: replace(inline.br)('{2,}', '*')(),
+  text: replace(inline.gfm.text)('{2,}', '*')()
+});
+
+/**
+ * Inline Lexer & Compiler
+ */
+
+function InlineLexer(links, options) {
+  this.options = options || marked.defaults;
+  this.links = links;
+  this.rules = inline.normal;
+  this.renderer = this.options.renderer || new Renderer;
+  this.renderer.options = this.options;
+
+  if (!this.links) {
+    throw new
+      Error('Tokens array requires a `links` property.');
+  }
+
+  if (this.options.gfm) {
+    if (this.options.breaks) {
+      this.rules = inline.breaks;
+    } else {
+      this.rules = inline.gfm;
+    }
+  } else if (this.options.pedantic) {
+    this.rules = inline.pedantic;
+  }
+}
+
+/**
+ * Expose Inline Rules
+ */
+
+InlineLexer.rules = inline;
+
+/**
+ * Static Lexing/Compiling Method
+ */
+
+InlineLexer.output = function(src, links, options) {
+  var inline = new InlineLexer(links, options);
+  return inline.output(src);
+};
+
+/**
+ * Lexing/Compiling
+ */
+
+InlineLexer.prototype.output = function(src) {
+  var out = ''
+    , link
+    , text
+    , href
+    , cap;
+
+  while (src) {
+    // escape
+    if (cap = this.rules.escape.exec(src)) {
+      src = src.substring(cap[0].length);
+      out += cap[1];
+      continue;
+    }
+
+    // autolink
+    if (cap = this.rules.autolink.exec(src)) {
+      src = src.substring(cap[0].length);
+      if (cap[2] === '@') {
+        text = cap[1].charAt(6) === ':'
+          ? this.mangle(cap[1].substring(7))
+          : this.mangle(cap[1]);
+        href = this.mangle('mailto:') + text;
+      } else {
+        text = escape(cap[1]);
+        href = text;
+      }
+      out += this.renderer.link(href, null, text);
+      continue;
+    }
+
+    // url (gfm)
+    if (!this.inLink && (cap = this.rules.url.exec(src))) {
+      src = src.substring(cap[0].length);
+      text = escape(cap[1]);
+      href = text;
+      out += this.renderer.link(href, null, text);
+      continue;
+    }
+
+    // tag
+    if (cap = this.rules.tag.exec(src)) {
+      if (!this.inLink && /^<a /i.test(cap[0])) {
+        this.inLink = true;
+      } else if (this.inLink && /^<\/a>/i.test(cap[0])) {
+        this.inLink = false;
+      }
+      src = src.substring(cap[0].length);
+      out += this.options.sanitize
+        ? this.options.sanitizer
+          ? this.options.sanitizer(cap[0])
+          : escape(cap[0])
+        : cap[0]
+      continue;
+    }
+
+    // link
+    if (cap = this.rules.link.exec(src)) {
+      src = src.substring(cap[0].length);
+      this.inLink = true;
+      out += this.outputLink(cap, {
+        href: cap[2],
+        title: cap[3]
+      });
+      this.inLink = false;
+      continue;
+    }
+
+    // reflink, nolink
+    if ((cap = this.rules.reflink.exec(src))
+        || (cap = this.rules.nolink.exec(src))) {
+      src = src.substring(cap[0].length);
+      link = (cap[2] || cap[1]).replace(/\s+/g, ' ');
+      link = this.links[link.toLowerCase()];
+      if (!link || !link.href) {
+        out += cap[0].charAt(0);
+        src = cap[0].substring(1) + src;
+        continue;
+      }
+      this.inLink = true;
+      out += this.outputLink(cap, link);
+      this.inLink = false;
+      continue;
+    }
+
+    // strong
+    if (cap = this.rules.strong.exec(src)) {
+      src = src.substring(cap[0].length);
+      out += this.renderer.strong(this.output(cap[2] || cap[1]));
+      continue;
+    }
+
+    // em
+    if (cap = this.rules.em.exec(src)) {
+      src = src.substring(cap[0].length);
+      out += this.renderer.em(this.output(cap[2] || cap[1]));
+      continue;
+    }
+
+    // code
+    if (cap = this.rules.code.exec(src)) {
+      src = src.substring(cap[0].length);
+      out += this.renderer.codespan(escape(cap[2], true));
+      continue;
+    }
+
+    // br
+    if (cap = this.rules.br.exec(src)) {
+      src = src.substring(cap[0].length);
+      out += this.renderer.br();
+      continue;
+    }
+
+    // del (gfm)
+    if (cap = this.rules.del.exec(src)) {
+      src = src.substring(cap[0].length);
+      out += this.renderer.del(this.output(cap[1]));
+      continue;
+    }
+
+    // text
+    if (cap = this.rules.text.exec(src)) {
+      src = src.substring(cap[0].length);
+      out += this.renderer.text(escape(this.smartypants(cap[0])));
+      continue;
+    }
+
+    if (src) {
+      throw new
+        Error('Infinite loop on byte: ' + src.charCodeAt(0));
+    }
+  }
+
+  return out;
+};
+
+/**
+ * Compile Link
+ */
+
+InlineLexer.prototype.outputLink = function(cap, link) {
+  var href = escape(link.href)
+    , title = link.title ? escape(link.title) : null;
+
+  return cap[0].charAt(0) !== '!'
+    ? this.renderer.link(href, title, this.output(cap[1]))
+    : this.renderer.image(href, title, escape(cap[1]));
+};
+
+/**
+ * Smartypants Transformations
+ */
+
+InlineLexer.prototype.smartypants = function(text) {
+  if (!this.options.smartypants) return text;
+  return text
+    // em-dashes
+    .replace(/---/g, '\u2014')
+    // en-dashes
+    .replace(/--/g, '\u2013')
+    // opening singles
+    .replace(/(^|[-\u2014/(\[{"\s])'/g, '$1\u2018')
+    // closing singles & apostrophes
+    .replace(/'/g, '\u2019')
+    // opening doubles
+    .replace(/(^|[-\u2014/(\[{\u2018\s])"/g, '$1\u201c')
+    // closing doubles
+    .replace(/"/g, '\u201d')
+    // ellipses
+    .replace(/\.{3}/g, '\u2026');
+};
+
+/**
+ * Mangle Links
+ */
+
+InlineLexer.prototype.mangle = function(text) {
+  if (!this.options.mangle) return text;
+  var out = ''
+    , l = text.length
+    , i = 0
+    , ch;
+
+  for (; i < l; i++) {
+    ch = text.charCodeAt(i);
+    if (Math.random() > 0.5) {
+      ch = 'x' + ch.toString(16);
+    }
+    out += '&#' + ch + ';';
+  }
+
+  return out;
+};
+
+/**
+ * Renderer
+ */
+
+function Renderer(options) {
+  this.options = options || {};
+}
+
+Renderer.prototype.code = function(code, lang, escaped) {
+  if (this.options.highlight) {
+    var out = this.options.highlight(code, lang);
+    if (out != null && out !== code) {
+      escaped = true;
+      code = out;
+    }
+  }
+
+  if (!lang) {
+    return '<pre><code>'
+      + (escaped ? code : escape(code, true))
+      + '\n</code></pre>';
+  }
+
+  return '<pre><code class="'
+    + this.options.langPrefix
+    + escape(lang, true)
+    + '">'
+    + (escaped ? code : escape(code, true))
+    + '\n</code></pre>\n';
+};
+
+Renderer.prototype.blockquote = function(quote) {
+  return '<blockquote>\n' + quote + '</blockquote>\n';
+};
+
+Renderer.prototype.html = function(html) {
+  return html;
+};
+
+Renderer.prototype.heading = function(text, level, raw) {
+  return '<h'
+    + level
+    + ' id="'
+    + this.options.headerPrefix
+    + raw.toLowerCase().replace(/[^\w]+/g, '-')
+    + '">'
+    + text
+    + '</h'
+    + level
+    + '>\n';
+};
+
+Renderer.prototype.hr = function() {
+  return this.options.xhtml ? '<hr/>\n' : '<hr>\n';
+};
+
+Renderer.prototype.list = function(body, ordered) {
+  var type = ordered ? 'ol' : 'ul';
+  return '<' + type + '>\n' + body + '</' + type + '>\n';
+};
+
+Renderer.prototype.listitem = function(text) {
+  return '<li>' + text + '</li>\n';
+};
+
+Renderer.prototype.paragraph = function(text) {
+  return '<p>' + text + '</p>\n';
+};
+
+Renderer.prototype.table = function(header, body) {
+  return '<table>\n'
+    + '<thead>\n'
+    + header
+    + '</thead>\n'
+    + '<tbody>\n'
+    + body
+    + '</tbody>\n'
+    + '</table>\n';
+};
+
+Renderer.prototype.tablerow = function(content) {
+  return '<tr>\n' + content + '</tr>\n';
+};
+
+Renderer.prototype.tablecell = function(content, flags) {
+  var type = flags.header ? 'th' : 'td';
+  var tag = flags.align
+    ? '<' + type + ' style="text-align:' + flags.align + '">'
+    : '<' + type + '>';
+  return tag + content + '</' + type + '>\n';
+};
+
+// span level renderer
+Renderer.prototype.strong = function(text) {
+  return '<strong>' + text + '</strong>';
+};
+
+Renderer.prototype.em = function(text) {
+  return '<em>' + text + '</em>';
+};
+
+Renderer.prototype.codespan = function(text) {
+  return '<code>' + text + '</code>';
+};
+
+Renderer.prototype.br = function() {
+  return this.options.xhtml ? '<br/>' : '<br>';
+};
+
+Renderer.prototype.del = function(text) {
+  return '<del>' + text + '</del>';
+};
+
+Renderer.prototype.link = function(href, title, text) {
+  if (this.options.sanitize) {
+    try {
+      var prot = decodeURIComponent(unescape(href))
+        .replace(/[^\w:]/g, '')
+        .toLowerCase();
+    } catch (e) {
+      return '';
+    }
+    // 修正: 拒否するスキームに data: を追加する。
+    // 元の検査は javascript: と vbscript: だけで、data:text/html の URL（中に script を含む HTML）を
+    // そのまま href に出力していた。prot は文字参照・%エンコードを戻し、記号を除き、小文字化した値なので、
+    // DATA: や da&#116;a: のような書き方でも 'data:' で始まるかどうかで判定できる。
+    if (prot.indexOf('javascript:') === 0 || prot.indexOf('vbscript:') === 0 || prot.indexOf('data:') === 0) {
+      return '';
+    }
+  }
+  var out = '<a href="' + href + '"';
+  if (title) {
+    out += ' title="' + title + '"';
+  }
+  out += '>' + text + '</a>';
+  return out;
+};
+
+Renderer.prototype.image = function(href, title, text) {
+  var out = '<img src="' + href + '" alt="' + text + '"';
+  if (title) {
+    out += ' title="' + title + '"';
+  }
+  out += this.options.xhtml ? '/>' : '>';
+  return out;
+};
+
+Renderer.prototype.text = function(text) {
+  return text;
+};
+
+/**
+ * Parsing & Compiling
+ */
+
+function Parser(options) {
+  this.tokens = [];
+  this.token = null;
+  this.options = options || marked.defaults;
+  this.options.renderer = this.options.renderer || new Renderer;
+  this.renderer = this.options.renderer;
+  this.renderer.options = this.options;
+}
+
+/**
+ * Static Parse Method
+ */
+
+Parser.parse = function(src, options, renderer) {
+  var parser = new Parser(options, renderer);
+  return parser.parse(src);
+};
+
+/**
+ * Parse Loop
+ */
+
+Parser.prototype.parse = function(src) {
+  this.inline = new InlineLexer(src.links, this.options, this.renderer);
+  this.tokens = src.reverse();
+
+  var out = '';
+  while (this.next()) {
+    out += this.tok();
+  }
+
+  return out;
+};
+
+/**
+ * Next Token
+ */
+
+Parser.prototype.next = function() {
+  return this.token = this.tokens.pop();
+};
+
+/**
+ * Preview Next Token
+ */
+
+Parser.prototype.peek = function() {
+  return this.tokens[this.tokens.length - 1] || 0;
+};
+
+/**
+ * Parse Text Tokens
+ */
+
+Parser.prototype.parseText = function() {
+  var body = this.token.text;
+
+  while (this.peek().type === 'text') {
+    body += '\n' + this.next().text;
+  }
+
+  return this.inline.output(body);
+};
+
+/**
+ * Parse Current Token
+ */
+
+Parser.prototype.tok = function() {
+  switch (this.token.type) {
+    case 'space': {
+      return '';
+    }
+    case 'hr': {
+      return this.renderer.hr();
+    }
+    case 'heading': {
+      return this.renderer.heading(
+        this.inline.output(this.token.text),
+        this.token.depth,
+        this.token.text);
+    }
+    case 'code': {
+      return this.renderer.code(this.token.text,
+        this.token.lang,
+        this.token.escaped);
+    }
+    case 'table': {
+      var header = ''
+        , body = ''
+        , i
+        , row
+        , cell
+        , flags
+        , j;
+
+      // header
+      cell = '';
+      for (i = 0; i < this.token.header.length; i++) {
+        flags = { header: true, align: this.token.align[i] };
+        cell += this.renderer.tablecell(
+          this.inline.output(this.token.header[i]),
+          { header: true, align: this.token.align[i] }
+        );
+      }
+      header += this.renderer.tablerow(cell);
+
+      for (i = 0; i < this.token.cells.length; i++) {
+        row = this.token.cells[i];
+
+        cell = '';
+        for (j = 0; j < row.length; j++) {
+          cell += this.renderer.tablecell(
+            this.inline.output(row[j]),
+            { header: false, align: this.token.align[j] }
+          );
+        }
+
+        body += this.renderer.tablerow(cell);
+      }
+      return this.renderer.table(header, body);
+    }
+    case 'blockquote_start': {
+      var body = '';
+
+      while (this.next().type !== 'blockquote_end') {
+        body += this.tok();
+      }
+
+      return this.renderer.blockquote(body);
+    }
+    case 'list_start': {
+      var body = ''
+        , ordered = this.token.ordered;
+
+      while (this.next().type !== 'list_end') {
+        body += this.tok();
+      }
+
+      return this.renderer.list(body, ordered);
+    }
+    case 'list_item_start': {
+      var body = '';
+
+      while (this.next().type !== 'list_item_end') {
+        body += this.token.type === 'text'
+          ? this.parseText()
+          : this.tok();
+      }
+
+      return this.renderer.listitem(body);
+    }
+    case 'loose_item_start': {
+      var body = '';
+
+      while (this.next().type !== 'list_item_end') {
+        body += this.tok();
+      }
+
+      return this.renderer.listitem(body);
+    }
+    case 'html': {
+      var html = !this.token.pre && !this.options.pedantic
+        ? this.inline.output(this.token.text)
+        : this.token.text;
+      return this.renderer.html(html);
+    }
+    case 'paragraph': {
+      return this.renderer.paragraph(this.inline.output(this.token.text));
+    }
+    case 'text': {
+      return this.renderer.paragraph(this.parseText());
+    }
+  }
+};
+
+/**
+ * Helpers
+ */
+
+function escape(html, encode) {
+  return html
+    .replace(!encode ? /&(?!#?\w+;)/g : /&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function unescape(html) {
+	// explicitly match decimal, hex, and named HTML entities 
+  // 【再修正】正規表現に i フラグを付け、16進の文字参照を大文字の X（&#X64; など）でも復号する。
+  // HTML ではブラウザが &#X64; を &#x64; と同じく "d" に復号するが、元の /g だけの正規表現は小文字の "#x" にしか
+  // 一致せず、&#X64;ata: や data&#X3A; が復号されないまま Renderer.prototype.link の検査（prot）に渡っていた。
+  // そのため prot が 'x64ata:...' のようになって data:（や javascript:）の拒否をすり抜け、<a href="data:..."> が出力されていた。
+  // 一致した n はすぐ下で小文字にするので、'#X64' も '#x64' として16進で復号される。この関数は link() の検査でしか使っていない。
+  return html.replace(/&(#(?:\d+)|(?:#x[0-9A-Fa-f]+)|(?:\w+));?/ig, function(_, n) {
+    n = n.toLowerCase();
+    if (n === 'colon') return ':';
+    if (n.charAt(0) === '#') {
+      return n.charAt(1) === 'x'
+        ? String.fromCharCode(parseInt(n.substring(2), 16))
+        : String.fromCharCode(+n.substring(1));
+    }
+    return '';
+  });
+}
+
+function replace(regex, opt) {
+  regex = regex.source;
+  opt = opt || '';
+  return function self(name, val) {
+    if (!name) return new RegExp(regex, opt);
+    val = val.source || val;
+    val = val.replace(/(^|[^\[])\^/g, '$1');
+    regex = regex.replace(name, val);
+    return self;
+  };
+}
+
+function noop() {}
+noop.exec = noop;
+
+function merge(obj) {
+  var i = 1
+    , target
+    , key;
+
+  for (; i < arguments.length; i++) {
+    target = arguments[i];
+    for (key in target) {
+      if (Object.prototype.hasOwnProperty.call(target, key)) {
+        obj[key] = target[key];
+      }
+    }
+  }
+
+  return obj;
+}
+
+
+/**
+ * Marked
+ */
+
+function marked(src, opt, callback) {
+  if (callback || typeof opt === 'function') {
+    if (!callback) {
+      callback = opt;
+      opt = null;
+    }
+
+    opt = merge({}, marked.defaults, opt || {});
+
+    var highlight = opt.highlight
+      , tokens
+      , pending
+      , i = 0;
+
+    try {
+      tokens = Lexer.lex(src, opt)
+    } catch (e) {
+      return callback(e);
+    }
+
+    pending = tokens.length;
+
+    var done = function(err) {
+      if (err) {
+        opt.highlight = highlight;
+        return callback(err);
+      }
+
+      var out;
+
+      try {
+        out = Parser.parse(tokens, opt);
+      } catch (e) {
+        err = e;
+      }
+
+      opt.highlight = highlight;
+
+      return err
+        ? callback(err)
+        : callback(null, out);
+    };
+
+    if (!highlight || highlight.length < 3) {
+      return done();
+    }
+
+    delete opt.highlight;
+
+    if (!pending) return done();
+
+    for (; i < tokens.length; i++) {
+      (function(token) {
+        if (token.type !== 'code') {
+          return --pending || done();
+        }
+        return highlight(token.text, token.lang, function(err, code) {
+          if (err) return done(err);
+          if (code == null || code === token.text) {
+            return --pending || done();
+          }
+          token.text = code;
+          token.escaped = true;
+          --pending || done();
+        });
+      })(tokens[i]);
+    }
+
+    return;
+  }
+  try {
+    if (opt) opt = merge({}, marked.defaults, opt);
+    return Parser.parse(Lexer.lex(src, opt), opt);
+  } catch (e) {
+    e.message += '\nPlease report this to https://github.com/chjj/marked.';
+    if ((opt || marked.defaults).silent) {
+      return '<p>An error occured:</p><pre>'
+        + escape(e.message + '', true)
+        + '</pre>';
+    }
+    throw e;
+  }
+}
+
+/**
+ * Options
+ */
+
+marked.options =
+marked.setOptions = function(opt) {
+  merge(marked.defaults, opt);
+  return marked;
+};
+
+marked.defaults = {
+  gfm: true,
+  tables: true,
+  breaks: false,
+  pedantic: false,
+  sanitize: false,
+  sanitizer: null,
+  mangle: true,
+  smartLists: false,
+  silent: false,
+  highlight: null,
+  langPrefix: 'lang-',
+  smartypants: false,
+  headerPrefix: '',
+  renderer: new Renderer,
+  xhtml: false
+};
+
+/**
+ * Expose
+ */
+
+marked.Parser = Parser;
+marked.parser = Parser.parse;
+
+marked.Renderer = Renderer;
+
+marked.Lexer = Lexer;
+marked.lexer = Lexer.lex;
+
+marked.InlineLexer = InlineLexer;
+marked.inlineLexer = InlineLexer.output;
+
+marked.parse = marked;
+
+if (typeof module !== 'undefined' && typeof exports === 'object') {
+  module.exports = marked;
+} else if (typeof define === 'function' && define.amd) {
+  define(function() { return marked; });
+} else {
+  this.marked = marked;
+}
+
+}).call(function() {
+  return this || (typeof window !== 'undefined' ? window : global);
+}());
+```
+
+---
