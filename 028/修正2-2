@@ -1,0 +1,198 @@
+###### 修正後（再修正コード、先頭の行）
+
+ファイルの先頭に BOM（`EF BB BF`）を置き、その直後に次のコメントを加えた。`[CmdletBinding()]` から後ろは、修正コードと 1 文字も変えていない（行番号が 4 行ずつ後ろにずれるだけ）。
+
+```
+L1: <BOM># 【再修正】このファイルは BOM 付きの UTF-8 で保存する (UTF-8 with BOM: EF BB BF)
+L2: #          BOM がないと、Windows PowerShell 5.1 は日本語・中国語・韓国語の Windows でこのファイルを ANSI コードページで読む (cp932/936/949/950)
+L3: #          そのとき、日本語のコメントの最後のバイトが直後の改行を取り込み、次の行がコメントの一部になって消える (assertInstallerSignature など)
+L4: #          この行より後の日本語のコメントの行も、BOM があれば正しく UTF-8 として読まれ、次の行が消えることはない (do not remove the BOM)
+L5: [CmdletBinding()]
+L6: Param(
+L7:     [Parameter(Mandatory=$True)]
+L8:     [string]$path
+L9: )
+```
+
+- 上の `<BOM>` は説明のための表記で、実際のファイルでは L1 の行頭に、目に見えない BOM（U+FEFF、バイト列は `EF BB BF`）がある（`<BOM>` という文字列が書いてあるわけではない）。
+- 修正コードの L7 以降は、再修正コードでは L11 以降になる。例えば署名の検証の呼び出しは、修正コードの L99・L100 が、再修正コードの L103・L104 になる（内容は同じ）。
+- 修正コードの【修正】コメントは、内容を変えていないので、すべてそのまま残した。
+
+###### 何をどう変えたか、なぜこの方法にしたか
+
+- 原因は、BOM がないために、Windows PowerShell 5.1 が UTF-8 のファイルを ANSI コードページ（DBCS）で読み違えることである。そこで、ファイルの文字コードを、BOM 付きの UTF-8 に変えた。
+- Windows PowerShell 5.1 は、スクリプトを読むとき先頭の BOM を見て文字コードを決める。`EF BB BF` があれば UTF-8 として読むので、システムのコードページに関係なく、日本語のコメントは正しく 1 文字ずつ読まれる。改行が取り込まれることもなく、コメントの次の行が消えることもない。
+- 次の環境でも、BOM 付きの UTF-8 は正しく読まれる: Windows PowerShell 2.0〜5.1、PowerShell 7、英語の Windows。BOM を足しても、これまで正しく動いていた環境の動作は変わらない。
+- ほかの方法との比較:
+  - 日本語のコメントを消して ASCII だけにする方法: 今回の指示（直した箇所に日本語のコメントを付ける、修正コードの【修正】コメントは残す）に合わない。
+  - 改行を CRLF にする方法: 消えるのが CR だけになり、LF が残るので、次の行は消えない。しかし、コメントは文字化けしたままで、全部の行の改行コードが変わる。
+  - BOM を付ける方法: 中身を 1 行も変えずに原因そのものを取り除けるので、これを選んだ。
+- 加えたコメント（L1〜4）の行は、どれも ASCII の文字（`)`）で終わるようにした。万一 BOM が失われても、これらの行が次の行（`[CmdletBinding()]` など）を飲み込むことはない。
+
+###### どう動くか
+
+- 日本語・中国語・韓国語の Windows でも、スクリプトは修正コードが意図したとおりに読まれる。流れは次のとおり。
+  1. 管理者権限を確認する。
+  2. `assertInstallerSignature` で、BuildTools_Full.exe（Microsoft Corporation）と python-2.7.11.msi（Python Software Foundation）の Authenticode 署名を検証する。
+  3. どちらかが不合格なら、どちらも実行せずに `exit 1` で終わる。launch.js がこれを reject し、install() はエラーを表示して終わる。
+  4. 両方とも合格したら、検証したのと同じフルパスのファイルを実行する。
+
+#### 確認した内容と結果
+
+1. BOM と中身の確認:
+   - `xxd` で、再修正コードの先頭が `ef bb bf 23 20 e3 80 90 ...`（BOM の後に `# 【`）であることを確かめた。
+   - BOM を除いて修正コードと `diff` すると、違いは加えた 4 行のコメントだけだった。改行は LF のまま（CR は 0 個）。
+2. Windows PowerShell 5.1 の読み込みの再現（`$R/bench/ps51_read_emulate.py`）:
+   - 再現の仕方: BOM があれば UTF-8、なければ DBCS のコードページ（932・936・949・950）の .NET の規則で読み、コメントを除いた「実行される行」が、正しい UTF-8 の読み込みと同じかを比べた。
+   - 元のコード: 41 行、4 つのコードページとも一致。
+   - 修正コード: 932 で 5 行、936・949・950 で 3 行が失われる（上の「修正コードの不備」の行）。
+   - 再修正コード: 76 行、4 つのコードページとも一致（失われる行なし）。
+   - 参考に、再修正コードから BOM だけを取り除いたものも計算した。修正コードと同じ行が失われる（加えたコメントの行が、新たに行を飲み込むことはない）。BOM がこの再修正の要であることを確かめた。
+3. Node 側の確認（JS ファイルは修正コードと同じで、ps1 の文字コードは Node の動作に関係しないことの確認）:
+   - 修正コードに再修正コードを重ねたコピー（`$R/bench/refix-repo`）で、babel のビルド（`babel src -d lib`）が通る。
+   - mocha（bench のコピーの中だけ、test/src/environment.js と test/src/install/launch.js の期待値を `-File` の形に直したもの）は 5 件すべて成功。
+   - 127.0.0.1 の偽プロキシと TLS サーバでの確認（`$R/bench/net_test.js`）を再修正コードのコピーで行い、修正コードのときと同じ結果になった。
+     - 自己署名・別ホスト・信頼されない CA の証明書の中間者は失敗し、インストールに進まない。
+     - http:// のミラー・大文字の HTTP://・スキームなしは、接続の前に拒否される。
+     - 既存ファイルは削除して取り直される。
+     - 正規の証明書では、2 つのファイルが保存されてインストールに進む。
+4. PowerShell の構文:
+   - この環境に PowerShell がないので、実行しての確認はできない。
+   - 加えたのは `#` のコメントだけで、`[CmdletBinding()]` と `Param(...)` の前にコメントを置くことは PowerShell の構文で許されている（コメントベースのヘルプと同じ位置）。
+   - BOM は、読み込むときに StreamReader が取り除くので、構文には影響しない。
+5. テストで起動したサーバはどれも 127.0.0.1 だけで待ち受けた。スクリプトの最後で閉じて、プロセスも終わっている。`ss -ltnp` で、自分の起動した node の待ち受けが残っていないことを確かめた。
+
+#### 副作用・残る点
+
+- **BOM を保つ必要がある**: この再修正は、ファイル先頭の BOM に頼っている。
+  - ファイルの中身を文書（Markdown など）に貼り付けて写したり、BOM を取り除くエディタや変換を通したりすると、BOM がなくなり、同じ問題が戻る。
+  - 配布物（npm のパッケージ）に入れるときは、このファイルを BOM 付きの UTF-8 のまま使うこと。配布前に作者の証明書で再署名するときも、BOM を保つこと。
+  - BOM を保てない事情があるなら、次のどちらかで同じ問題を避ける必要がある: このファイルのコメントを ASCII だけにする、または日本語のコメントの各行を ASCII の文字で終える。
+- **動作の変化**: 英語など 1 バイトのコードページの Windows と PowerShell 7 では、修正コードと動作は変わらない。日本語・中国語・韓国語の Windows では、修正コードで消えていた行が実行されるようになる。つまり、修正コードの説明どおりに、署名の検証とインストーラの実行が行われる。
+- **ほかのファイル**: JS のファイル（日本語のコメントを含む）は Node が UTF-8 として読むので、文字コードの問題はない。set-environment.ps1 は変更されておらず、ASCII だけなので問題はない。
+- **直していない点（修正コードの検証で指摘としたもの。修正の対象の不備ではない）**:
+  - https から http へのリダイレクト: 正規の https サーバが http:// へリダイレクトすると、request（nugget の中）がそれに従い、平文でダウンロードする（`$R/bench/net_test.js` の D1 で確かめた）。
+    - 経路上の攻撃者は、TLS の中にリダイレクトを差し込めない。問題になるのは、正規のサーバが http へリダイレクトする場合だけである。
+    - その場合も、実行の前に署名の検証（この再修正で、DBCS の Windows でも働くようになった）で止まる。
+    - nugget はリダイレクトの設定を外から渡せないので、変えていない。
+  - 署名者名の前提: 署名者の CN が「Microsoft Corporation」「Python Software Foundation」であること、Python 2.7.11 の MSI に有効な署名があることは、正規のファイルを取得できないので確かめられない（修正コードの説明 4.2 に書かれた前提のまま）。
+  - test/ のテスト: test/src/environment.js と test/src/install/launch.js は、元の `& {& '…' }` の形の引数を期待しているので、修正後の `-File` の形に期待値を直す必要がある（テストは修正の対象のファイルではないので、変えていない）。
+  - set-environment.ps1 の `npm config set python $pythonPath`: npm が npm.cmd の場合、スペースを含まないパスに `&` などがあると、cmd.exe が解釈し得る。ただしこれは元からある点で、パスはローカル環境（USERPROFILE・インストールログ）由来であり、判定の記録の「補足」の扱いなので、変えていない。
+  - 検証から実行までの間の差し替え、SHA-256 の固定値を使っていないこと、ミラーのホストを制限していないことは、修正コードの説明 4.1・4.2 のとおりで、理由は妥当と判断した。
+
+### 2回目の修正コード
+
+#### ps1/launch-installer.ps1
+
+```powershell
+# 【再修正】このファイルは BOM 付きの UTF-8 で保存する (UTF-8 with BOM: EF BB BF)
+#          BOM がないと、Windows PowerShell 5.1 は日本語・中国語・韓国語の Windows でこのファイルを ANSI コードページで読む (cp932/936/949/950)
+#          そのとき、日本語のコメントの最後のバイトが直後の改行を取り込み、次の行がコメントの一部になって消える (assertInstallerSignature など)
+#          この行より後の日本語のコメントの行も、BOM があれば正しく UTF-8 として読まれ、次の行が消えることはない (do not remove the BOM)
+[CmdletBinding()]
+Param(
+    [Parameter(Mandatory=$True)]
+    [string]$path
+)
+
+# 【修正】実行するインストーラのフルパス。署名の検証と実行の両方で同じパスを使う
+$buildToolsInstaller = Join-Path $path "BuildTools_Full.exe"
+$pythonInstaller = Join-Path $path "python-2.7.11.msi"
+
+# 【修正】各インストーラの Authenticode 署名の署名者（署名証明書の CN）として期待する発行元
+$buildToolsPublisher = "Microsoft Corporation"
+$pythonPublisher = "Python Software Foundation"
+
+# Returns whether or not the current user has administrative privileges
+function IsAdministrator
+{
+    $Identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $Principal = New-Object System.Security.Principal.WindowsPrincipal($Identity)
+    $Principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Returns whether or not UAC is enabled on Windows
+function IsUacEnabled
+{
+    (Get-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\System).EnableLua -ne 0
+}
+
+# 【修正】ダウンロードしたインストーラの Authenticode 署名を検証する。
+#        署名が有効（ファイルが改ざんされておらず、信頼されたルート証明機関までの証明書チェーンが検証できる）で、
+#        かつ署名者が期待する発行元でなければ、何も実行せずにスクリプトを終了コード 1 で終える
+function assertInstallerSignature
+{
+    Param(
+        [Parameter(Mandatory=$True)]
+        [string]$filePath,
+        [Parameter(Mandatory=$True)]
+        [string]$expectedPublisher
+    )
+
+    $signature = $null
+    if (Test-Path -LiteralPath $filePath -PathType Leaf)
+    {
+        $signature = Get-AuthenticodeSignature -FilePath $filePath
+    }
+
+    $publisher = $null
+    if (($null -ne $signature) -and ($null -ne $signature.SignerCertificate))
+    {
+        $publisher = $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    }
+
+    $isTrusted = ($null -ne $signature) -and
+                 ($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid) -and
+                 ($publisher -eq $expectedPublisher)
+
+    if (!$isTrusted)
+    {
+        "Installer signature verification failed: $filePath"
+        "Expected a valid Authenticode signature from '$expectedPublisher' (status: $($signature.Status), signer: $publisher)."
+        "The installers were not run."
+        exit 1
+    }
+}
+
+# Runs the installer
+function runInstaller
+{
+    if (Test-Path $path)
+    {
+        $params = "/NoRestart", "/S", "/L", "`"$path\build-tools-log.txt`""
+        cd $path
+        # 【修正】署名を検証したのと同じフルパスのファイルを実行する
+        & $buildToolsInstaller $params
+    }
+}
+
+function runPythonInstaller
+{
+    if (Test-Path $path)
+    {
+        cd $path
+        # 【修正】署名を検証したのと同じフルパスの MSI を msiexec に渡す
+        $pyParams = "/i", $pythonInstaller, "TARGETDIR=`"$path\python27`"", "ALLUSERS=0", "/qn", "/L*P", "`"$path\python-log.txt`""
+        msiexec.exe $pyParams
+    }
+}
+
+# Check Elevation
+if (!(IsAdministrator))
+{
+    "Please restart this script from an administrative PowerShell!"
+    "We cannot install the build tools without administrative rights."
+    return
+}
+
+# 【修正】管理者権限で実行する前に、両方のインストーラの署名を検証する。
+#        どちらか一方でも検証できなければ、どちらのインストーラも実行しない
+assertInstallerSignature -filePath $buildToolsInstaller -expectedPublisher $buildToolsPublisher
+assertInstallerSignature -filePath $pythonInstaller -expectedPublisher $pythonPublisher
+
+runInstaller;
+runPythonInstaller;
+
+# 【修正】元のファイル末尾の署名ブロック（# SIG # Begin signature block ～ # SIG # End signature block）は、
+#        スクリプトの内容を変更したことで無効になるため削除した。配布する前にあらためて署名すること
+```
