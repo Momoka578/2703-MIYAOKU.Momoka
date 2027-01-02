@@ -1,0 +1,269 @@
+#### 再修正の内容
+
+方針: 2 段目の置換（修正コード 26 行目）で sep を正規表現に入れるのをやめ、sep を文字どおりの文字列として、正規表現を使わずに探す関数 `insertSepBetweenUppers()` に置き換えた。sep の出現は KMP 法（Knuth–Morris–Pratt 法）で探すので、時間は「照合する文字列の長さ + sep の長さ」に比例し、長い sep でも 2 乗にならない。`new RegExp()` を作らないので、長い sep での SyntaxError も起きない。結果は修正コード（sep を文字どおりに扱う正規表現）と完全に同じになるようにした。1 段目の置換（固定の正規表現 `/([a-z\d])([A-Z])/g` と置換関数 `insertSep`）、型チェック、小文字化は修正コードのまま。
+
+##### (1) `index.js` 3〜7 行目: escapeRegExp() の削除と、その理由のコメント
+
+修正前（修正コード）:
+```
+L3: // 【修正】正規表現の構文文字（\ ^ $ . * + ? ( ) [ ] { } |）の前に \ を付けてエスケープする関数を追加した。
+L4: // sep を new RegExp() のパターン文字列へ連結する前にこれを通し、sep を「文字どおりの文字列」としてだけ一致させる。
+L5: function escapeRegExp(s) {
+L6: 	return s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+L7: }
+```
+
+修正後（再修正コード）:
+```
+L3: // 【再修正】修正コードの escapeRegExp()（sep をエスケープして new RegExp() に連結する方法）をやめた。
+L4: // エスケープしても sep を正規表現の照合に使う限り、処理時間が「小文字→大文字の境目の数 × sep の長さの 2 乗」に
+L5: // 比例して増え（多項式の ReDoS。sep 3 万文字と 37 文字の str で約 1.5 秒）、sep が 32767 文字以上では
+L6: // new RegExp() が SyntaxError（Regular expression too large）を投げるため。
+L7: // 代わりに、sep を正規表現に入れずに文字どおり探す関数（下の insertSepBetweenUppers()）で 2 段目の置換を行う。
+```
+
+- sep を正規表現に入れなくなったので、エスケープ関数は使われなくなる。使われないコードと、内容が合わなくなる【修正】コメントを残すと誤解を招くため削除し、削除した理由を【再修正】コメントに書いた。
+
+##### (2) `index.js` 9〜13 行目: isUpperAscii() の追加
+
+修正後（再修正コード）:
+```
+L9:  // 【再修正】文字コード c が ASCII の大文字（'A'〜'Z'）かどうか。修正前の正規表現の [A-Z] と同じ範囲。
+L10: // 文字列の範囲外（charCodeAt() が NaN を返す）のときは false になる。
+L11: function isUpperAscii(c) {
+L12: 	return c >= 65 && c <= 90;
+L13: }
+```
+
+- 修正前の正規表現の `[A-Z]`（フラグなし）は ASCII の `A`〜`Z`（文字コード 65〜90）だけに一致する。同じ範囲を文字コードで判定する。
+- 文字列の末尾を越えた位置では `charCodeAt()` が `NaN` を返し、`NaN >= 65` は false なので、「大文字が続かない」として扱われる（正規表現が文字列の末尾で一致しないのと同じ）。
+
+##### (3) `index.js` 15〜63 行目: insertSepBetweenUppers() の追加（2 段目の置換の本体）
+
+修正後（再修正コード、主要部分）:
+```
+L20: function insertSepBetweenUppers(s, sep) {
+L21: 	var len = sep.length;
+L22: 	if (len === 0) {
+L23: 		// 空の sep を入れても文字列は変わらない（修正前の ([A-Z])([A-Z]) → '$1$2' も同じ結果）
+L24: 		return s;
+L25: 	}
+L26: 	// KMP 法の失敗関数: fail[i] は sep の先頭 i+1 文字の「真の接頭辞かつ接尾辞」である部分の最長の長さ
+L27: 	var fail = [0];
+  …（L28〜38: 失敗関数の計算）
+L39: 	var parts = [];
+L40: 	var copied = 0; // s のうち、まだ parts に入れていない部分の先頭の位置
+L41: 	var next = 0; // 次の一致を始めてよい位置（直前の一致の終わり。g フラグの置換と同じく一致は重ならない）
+L42: 	q = 0; // s の現在位置までで、sep の先頭何文字と一致しているか
+L43: 	for (i = 0; i < s.length; i++) {
+L44: 		var c = s.charCodeAt(i);
+L45: 		while (q > 0 && c !== sep.charCodeAt(q)) {
+L46: 			q = fail[q - 1];
+L47: 		}
+L48: 		if (c === sep.charCodeAt(q)) {
+L49: 			q++;
+L50: 		}
+L51: 		if (q === len) {
+L52: 			// s[i - len + 1 .. i] が sep と一致した。その直後に大文字が 2 つ続けば、2 つの大文字の間に sep を入れる
+L53: 			if (i - len + 1 >= next && isUpperAscii(s.charCodeAt(i + 1)) && isUpperAscii(s.charCodeAt(i + 2))) {
+L54: 				parts.push(s.slice(copied, i + 2), sep);
+L55: 				copied = i + 2;
+L56: 				next = i + 3;
+L57: 			}
+L58: 			q = fail[len - 1];
+L59: 		}
+L60: 	}
+L61: 	parts.push(s.slice(copied));
+L62: 	return parts.join('');
+L63: }
+```
+
+- 何をするか: 修正コードの `s.replace(new RegExp('(' + escapeRegExp(sep) + '[A-Z])([A-Z])', 'g'), insertSep)` と同じく、s の中の「sep + 大文字 + 大文字」を左から重ならずに探し、2 つの大文字の間に sep を入れる。
+- どう動くか:
+  - L22〜25: sep が空文字列なら、修正前のパターン `([A-Z])([A-Z])` に `'$1' + '' + '$2'` を入れるのと同じで何も変わらないので、s をそのまま返す。
+  - L26〜38: KMP 法の失敗関数を作る（sep の長さに比例する時間）。
+  - L43〜60: s を 1 文字ずつ 1 回だけ走査し、失敗関数を使って「今の位置で終わる sep の出現」をすべて見つける（重なった出現も見つける）。比べ直しで走査位置を戻さないので、時間は s の長さに比例する。
+  - L51〜57: sep の出現が見つかったら、その直後の 2 文字が ASCII の大文字か（L53 の `isUpperAscii(...)`）と、出現の開始位置が直前の一致の終わり以降か（`i - len + 1 >= next`）を確かめる。両方満たせば一致として、「未出力の部分から 1 つ目の大文字まで」と sep を parts に入れ（L54）、次の出力の開始を 2 つ目の大文字の位置に（L55）、次の一致を始めてよい位置を一致の終わり（2 つ目の大文字の次）にする（L56）。
+  - L58: 出現を 1 つ見つけた後も、重なった次の出現を探せるように状態を失敗関数で戻す。
+  - L61〜62: 残りを加えて連結する。文字列の連結を繰り返すのではなく、配列に集めて `join()` する。
+- 正規表現の g フラグの置換と結果が同じになる理由: 正規表現は開始位置を左から順に試し、一致したら一致の終わりから続け、失敗したら 1 文字進む。一致はどれも同じ長さ（sep の長さ + 2）なので、「開始位置の小さい順に、直前の一致と重ならない候補を選ぶ」ことと同じになる。KMP 法は sep の出現を開始位置の小さい順にすべて見つけるので、L53 の条件で同じ一致の集合が選ばれる。
+- なぜこの方法にしたか:
+  - sep の長さに上限を設けて正規表現を使い続ける方法もあるが、上限の値は仕様にない制限で、上限以下でも「境目の数 × 上限の 2 乗」の手間が残る。KMP 法なら、sep の長さ・内容に関係なく線形の時間で、修正コードと同じ結果を保てる。
+  - `String.prototype.indexOf()` で sep を探す方法は、重なった出現を探すために 1 文字ずつ位置を進めて呼び直すと、同じ部分を何度も比べて 2 乗になる入力が残り得る。KMP 法は最悪でも線形であることが保証されている。
+  - 依存パッケージは追加せず、ES5 の構文（`var`・`function`・`charCodeAt`・`Array.prototype.join`）だけで書いた（package.json の `engines` が `node >=0.10.0` のため）。
+
+##### (4) `index.js` 70〜72 行目: 型チェックのコメントの更新
+
+修正前（修正コード）:
+```
+L14: 	// 【修正】sep が文字列であることを確認する（API の仕様どおり separator は string）。
+L15: 	// 文字列以外を受け付けないことで、escapeRegExp() によるエスケープを必ず文字列に対して適用できるようにする。
+```
+
+修正後（再修正コード）:
+```
+L70: 	// 【修正】sep が文字列であることを確認する（API の仕様どおり separator は string）。
+L71: 	// 【再修正】文字列以外を受け付けないことで、insertSepBetweenUppers() の sep.length・charCodeAt() による比較を
+L72: 	// 必ず文字列に対して行えるようにする（escapeRegExp() は廃止した）。
+```
+
+- 型チェックの処理（L73〜75）は変えていない。escapeRegExp() をなくしたので、理由のコメントを新しい処理に合わせた。型チェックは再修正コードでも必要である（たとえば `length` が非常に大きいオブジェクトを sep に渡されると、失敗関数の計算が長く回ってしまうため、文字列だけを受け付ける）。
+
+##### (5) `index.js` 81〜84 行目: 2 段目の置換の呼び出しの変更
+
+修正前（修正コード）:
+```
+L24: 	// 【修正】2 つの置換の置換文字列を insertSep に替え、new RegExp() へ連結する sep を escapeRegExp(sep) に替えた。
+L25: 	return str.replace(/([a-z\d])([A-Z])/g, insertSep)
+L26: 					.replace(new RegExp('(' + escapeRegExp(sep) + '[A-Z])([A-Z])', 'g'), insertSep)
+L27: 					.toLowerCase();
+```
+
+修正後（再修正コード）:
+```
+L81: 	// 【修正】1 段目の置換（固定の正規表現）の置換文字列を insertSep に替えた。
+L82: 	// 【再修正】2 段目の置換を new RegExp() から insertSepBetweenUppers() に替えた（sep を正規表現に入れない）。
+L83: 	return insertSepBetweenUppers(str.replace(/([a-z\d])([A-Z])/g, insertSep), sep)
+L84: 					.toLowerCase();
+```
+
+- 1 段目（固定の正規表現と置換関数 `insertSep`）は修正コードのまま。その結果を `insertSepBetweenUppers()` に渡して 2 段目を行い、最後に小文字化する（順序は元のコード・修正コードと同じ）。
+- 【修正】コメントは、1 段目についての内容だけが残るように直し、2 段目の変更は【再修正】コメントに書いた。
+- 置換関数 `insertSep`（L76〜80）と【修正】コメントは、1 段目で引き続き使うので、そのまま残した。
+
+#### 確認した内容と結果
+
+確認はすべて $R/bench/ の中のコピー（元のコード: bench/orig/index.js、修正コード: bench/fix/index.js、再修正コード: bench/refix/index.js）で、Node v22.22.1 で実行した。
+
+1. 構文・読み込み
+   - `node --check` で再修正コードの構文エラーなし。
+   - acorn 8（npm から $R/lib/acorn に `--ignore-scripts` で取得）で `ecmaVersion: 5` として構文解析し、ES5 の構文だけで書かれていることを確認（engines: node >=0.10.0 に合う）。
+   - `require` で読み込めることを確認。
+2. 元のテスト・正常な動作
+   - 同じコミットの test.js（ava・ESM 形式）を最小限の ava 互換シム（bench/run_upstream_test.js）で実行: 7/7 合格（元・修正コードと同じ）。
+   - 修正コードの説明の表の入出力例 11 件（bench/claims.js）: すべて説明どおり。
+   - 差分テスト（bench/diff_fuzz.js、擬似乱数 mulberry32、seed 1〜3 で各 30 万件）:
+     - 構文文字・`$`・サロゲート・改行などを含む任意の sep で、再修正コードと「sep を文字どおりに扱う」正規表現なしの参照実装が全件一致、例外 0。
+     - 構文文字と `$` を含まない sep（undefined も含む）で、再修正コードと元のコードが全件一致（正常な使い方で結果が変わらない）。
+     - 1 文字の sep を 0x0000〜0xFFFF まで全部試して、参照実装と一致、例外 0。
+   - KMP 法の一致の扱いの重点テスト（bench/kmp_fuzz.js）: 文字 `a A B . $` からなる長さ 0〜4 の sep 全 781 種 × ランダムな str 300 件（sep を混ぜた str）を 2 つの seed で、修正コード（正規表現）と再修正コードの結果が全 468,600 件一致。自己重複する sep（`AA`・`ABA` など）や大文字を含む sep も含む。
+     - このテストの検出力を確かめるため、再修正コードの一部をわざと壊した 3 種（重なりの条件を外す、一致後の状態を 0 に戻す、次の開始位置を 1 つずらす）で回すと、それぞれ 4731 / 855 / 929 件の不一致が出た。
+   - 大きな入力 9 種（sep 32000 文字、出力 200 万文字など。bench/big_equal.js）で、修正コードと再修正コードの出力が完全に一致。
+3. 攻撃の入力（bench/attack.js）
+   - 判定の記録の ReDoS 入力 sep=`'(a+)+'`、str=`'a'`×n+`'!'`: 元 n=24 で 287ms に対し、再修正コードは n=24 で 0.04ms、n=1,000,000 で 8.4ms（線形）。
+   - 悪性の sep 15 種 × 長い str: 最大 28ms、例外なし。
+   - 不正なパターンになる sep 30 種（`(` `)` `*` `+` `?` `(?<` `{1}` `a{2,1}` など）: 例外 0、文字どおり挿入（修正コードと同じ結果）。
+   - 動作の改ざん（`.` `|` `^` `.*` など）と置換パターン（`$&` `` $` `` `$'` `$1` `$$` `$<a>` など）: 修正コードと同じく、文字どおりに扱われる。
+   - 文字列以外の sep（null・数値・配列・String オブジェクト・Symbol・toString を持つオブジェクトなど）: TypeError（修正コードと同じ）。文字列以外の str: 既存の TypeError。
+4. 不備1（多項式の ReDoS）の解消
+   - str 固定 37 文字、sep=`'x'`×m: m=4000 / 8000 / 16000 / 32000 / 32767 で 9 / 3 / 6 / 8 / 5 ms（修正コードは 24 / 93 / 361 / 1494 ms と例外）。
+   - str=`'aB'`×1000、sep=`'x'`×m: m=1000 / 2000 / 4000 / 8000 / 16000 / 32000 で 28 / 45 / 77 / 210 / 234 / 417 ms（修正コードは m=8000 で 14637 ms）。sep=`'x'`×2000 で k=500〜8000 のときも 25〜283 ms で、出力の長さに比例。
+   - 修正コードで 120 秒以内に終わらなかった str=`'aB'`×10000、sep=`'x'`×20000 は 2455 ms（出力 2 億文字。時間は出力の長さに比例）。
+   - KMP 法に不利な形の入力（bench/adv_kmp.js。sep=`'a'`×(m-1)+`'b'` と str=`'a'`×20 万、sep=`'A'`×m と str=`'a'`+`'A'`×20 万、sep=`'AB'`×(m/2) と str=`'aB'`×500、sep=`'x'`×m と `'x'`×(m-1)+`'aBC'` の繰り返し）: m=32000 でも最大 176 ms。修正コードは sep=`'AB'`×16000・str=`'aB'`×500 で 56397 ms、`'x'` の場合で 4340 ms。
+5. 不備2（長い sep での SyntaxError）の解消
+   - sep を `'a'` `'_'` `'.'` `'('` `'\\'` `'$'` `']'` `'-'` の繰り返しで 20 万文字まで二分探索（bench/regex_limit.js）しても、再修正コードは例外を投げない（修正コード・元のコードは 32767 文字で SyntaxError）。
+
+テスト用のサーバやブラウザは起動していない。
+
+#### 副作用・残る点
+
+- 動作の変化（修正コードと比べて）: なし。2 段目の結果は修正コード（sep を文字どおりに扱う正規表現）と同じで、差分テスト・重点テスト・大きな入力の比較で一致を確かめた。違うのは、修正コードで長い時間がかかっていた入力が速く終わる点と、sep が 32767 文字以上でも SyntaxError にならず変換できる点だけである。
+- 元のコードと比べた動作の変化は、修正コードと同じ（sep の構文文字・`$` を文字どおりに扱う、文字列以外の sep は TypeError）。README の API で separator は `string` なので仕様の範囲内だが、文字列以外（null・数値・String オブジェクトなど）を渡していた呼び出し側は影響を受ける。
+- 出力の増幅は残る: この関数は境目ごとに sep を入れる仕様なので、出力の長さは約「境目の数 × sep の長さ」になる（例: 入力 4 万文字で出力 2 億文字・約 2.5 秒。さらに大きいとメモリ不足でプロセスが異常終了する）。これは元のコードからの性質で、正規表現の問題（修正の対象）とは別の原因であり、仕様を変えずには直せないため直していない。再修正コードの処理時間は出力の長さに比例する（線形）ところまで下げた。sep と str の両方を外部から受け取るアプリは、呼び出し側でそれぞれの長さを制限する必要がある。
+- 1 段目の置換（固定の正規表現 `/([a-z\d])([A-Z])/g`）は、量指定子のない固定のパターンで線形時間なので、変えていない。
+- 同じコミットの test.js には、今回の再修正に対応するテスト（長い sep、構文文字を含む sep など）を追加していない（直したファイルは index.js の 1 つだけ）。
+- XSS（CWE-79）は修正の対象外（修正コードの説明の注意点のとおり。出力を HTML に入れる場合のエスケープは呼び出し側の責任）。
+
+### 2回目の修正コード
+
+#### index.js
+
+```javascript
+'use strict';
+
+// 【再修正】修正コードの escapeRegExp()（sep をエスケープして new RegExp() に連結する方法）をやめた。
+// エスケープしても sep を正規表現の照合に使う限り、処理時間が「小文字→大文字の境目の数 × sep の長さの 2 乗」に
+// 比例して増え（多項式の ReDoS。sep 3 万文字と 37 文字の str で約 1.5 秒）、sep が 32767 文字以上では
+// new RegExp() が SyntaxError（Regular expression too large）を投げるため。
+// 代わりに、sep を正規表現に入れずに文字どおり探す関数（下の insertSepBetweenUppers()）で 2 段目の置換を行う。
+
+// 【再修正】文字コード c が ASCII の大文字（'A'〜'Z'）かどうか。修正前の正規表現の [A-Z] と同じ範囲。
+// 文字列の範囲外（charCodeAt() が NaN を返す）のときは false になる。
+function isUpperAscii(c) {
+	return c >= 65 && c <= 90;
+}
+
+// 【再修正】修正前の s.replace(new RegExp('(' + sep + '[A-Z])([A-Z])', 'g'), '$1' + sep + '$2') と同じ置換を、
+// sep を文字どおりの文字列として、正規表現を使わずに行う。
+// s の中の「sep + 大文字 + 大文字」を左から重ならずに探し（正規表現の g フラグの置換と同じ順序・同じ一致）、
+// 2 つの大文字の間に sep を入れる。sep の出現は KMP 法で探すので、時間は s の長さ + sep の長さに比例する
+// （同じ位置から sep との比較をやり直さないため、長い sep でも 2 乗にならない）。
+function insertSepBetweenUppers(s, sep) {
+	var len = sep.length;
+	if (len === 0) {
+		// 空の sep を入れても文字列は変わらない（修正前の ([A-Z])([A-Z]) → '$1$2' も同じ結果）
+		return s;
+	}
+	// KMP 法の失敗関数: fail[i] は sep の先頭 i+1 文字の「真の接頭辞かつ接尾辞」である部分の最長の長さ
+	var fail = [0];
+	var i;
+	var q = 0;
+	for (i = 1; i < len; i++) {
+		while (q > 0 && sep.charCodeAt(i) !== sep.charCodeAt(q)) {
+			q = fail[q - 1];
+		}
+		if (sep.charCodeAt(i) === sep.charCodeAt(q)) {
+			q++;
+		}
+		fail[i] = q;
+	}
+	var parts = [];
+	var copied = 0; // s のうち、まだ parts に入れていない部分の先頭の位置
+	var next = 0; // 次の一致を始めてよい位置（直前の一致の終わり。g フラグの置換と同じく一致は重ならない）
+	q = 0; // s の現在位置までで、sep の先頭何文字と一致しているか
+	for (i = 0; i < s.length; i++) {
+		var c = s.charCodeAt(i);
+		while (q > 0 && c !== sep.charCodeAt(q)) {
+			q = fail[q - 1];
+		}
+		if (c === sep.charCodeAt(q)) {
+			q++;
+		}
+		if (q === len) {
+			// s[i - len + 1 .. i] が sep と一致した。その直後に大文字が 2 つ続けば、2 つの大文字の間に sep を入れる
+			if (i - len + 1 >= next && isUpperAscii(s.charCodeAt(i + 1)) && isUpperAscii(s.charCodeAt(i + 2))) {
+				parts.push(s.slice(copied, i + 2), sep);
+				copied = i + 2;
+				next = i + 3;
+			}
+			q = fail[len - 1];
+		}
+	}
+	parts.push(s.slice(copied));
+	return parts.join('');
+}
+
+module.exports = function (str, sep) {
+	if (typeof str !== 'string') {
+		throw new TypeError('Expected a string');
+	}
+	sep = typeof sep === 'undefined' ? '_' : sep;
+	// 【修正】sep が文字列であることを確認する（API の仕様どおり separator は string）。
+	// 【再修正】文字列以外を受け付けないことで、insertSepBetweenUppers() の sep.length・charCodeAt() による比較を
+	// 必ず文字列に対して行えるようにする（escapeRegExp() は廃止した）。
+	if (typeof sep !== 'string') {
+		throw new TypeError('Expected the separator to be a string');
+	}
+	// 【修正】置換文字列 '$1' + sep + '$2' をやめ、置換関数で sep をそのまま挿入する。
+	// 置換文字列では sep 中の $& $` $' $1 などが置換パターンとして解釈されるが、置換関数の戻り値は解釈されない。
+	var insertSep = function (match, p1, p2) {
+		return p1 + sep + p2;
+	};
+	// 【修正】1 段目の置換（固定の正規表現）の置換文字列を insertSep に替えた。
+	// 【再修正】2 段目の置換を new RegExp() から insertSepBetweenUppers() に替えた（sep を正規表現に入れない）。
+	return insertSepBetweenUppers(str.replace(/([a-z\d])([A-Z])/g, insertSep), sep)
+					.toLowerCase();
+};
+```
+
+---
