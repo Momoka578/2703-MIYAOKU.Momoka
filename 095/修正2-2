@@ -1,0 +1,1022 @@
+### 2回目の修正コードの説明
+
+##### No.95 CVE-2020-15092 TimelineJS3 `source/js/media/TL.Media.js` 再修正コードの説明
+
+- 再修正したファイル: `$R/refix/source/js/media/TL.Media.js`（元のコードの中の置き場所: `source/js/media/TL.Media.js`）
+- もとにした修正コード: `$R/given/fix/source/js/media/TL.Media.js`（説明の中の `fix01_TL.Media.js`）
+- 変更したのは、修正コードで追加した無害化の部分（`_sanitizeHTML()` と `_sanitizeNode()`）と、新しく追加した `_sanitizeDomApi()` だけ。showMeta()・updateMeta() など、ほかの部分は修正コードのまま。
+
+---
+
+#### 修正コードの不備
+
+##### 不備1: form 要素の名前付きプロパティ（DOM clobbering）で無害化をすり抜けられる（修正で入ったもの）
+
+**場所**（修正コード `TL.Media.js` の `_sanitizeNode()`）:
+
+```
+L375: 		var child = node.firstChild;
+L376: 		while (child) {
+L377: 			var next = child.nextSibling;
+L378: 			if (child.nodeType === 1) {
+L379: 				var tag = child.nodeName.toUpperCase();
+...
+L401: 					node.removeChild(child);
+...
+L404: 					this._sanitizeNode(child);
+L405: 					while (child.firstChild) {
+L406: 						node.insertBefore(child.firstChild, child);
+L407: 					}
+L408: 					node.removeChild(child);
+...
+L410: 			} else if (child.nodeType !== 3) {
+L412: 				node.removeChild(child);
+```
+
+**問題**: `_sanitizeNode()` は、ノードを辿るための `firstChild`・`nextSibling`・`nodeType`・`nodeName`、ノードを動かすための `removeChild`・`insertBefore` を、要素から直接読んでいる。ところが HTML の `form` 要素は、中にある input・button・select・output・fieldset・img などの `name` / `id` を、同じ名前のプロパティとして返す（本来のプロパティより優先される）。そのため form の中に `name="firstChild"` の input があると、`form.firstChild` は本当の最初の子ではなく、その input を返す。
+
+**問題になる入力と条件**（credit・caption・credit_alternate・caption_alternate のどれでも。autolink の有無は関係ない）:
+
+```html
+<form><img src=x onerror="（スクリプト）"><input name="firstChild"></form>
+```
+
+1. form は許可リストにも削除リストにもないので、L404 で form の中を無害化する。このとき L375 の `node.firstChild`（node は form）が input を返すため、input から調べ始め、その前にある img は一度も調べない。input は L408 で削除される。
+2. 次に L405 で form の子を親へ移す。input がもう無いので、今度は `child.firstChild` が本当の最初の子（img）を返し、img は `onerror` 付きのまま root に移される。
+3. その結果、`_sanitizeHTML()` は `<img src="x" onerror="（スクリプト）">` を返し、それが credit / caption の innerHTML に入ってスクリプトが実行される。
+
+`id="firstChild"`、`<img name="firstChild">`・`<select>`・`<fieldset>`・`<output>`・`<button>` を使ったもの、`<b>` や `<a href="https://…">` の中に入れた form、大文字の `<FORM>` でも同じように成立する。
+
+**確かめたこと**: ヘッドレス Chrome 159 で実行して確認した。TL.Media.Image を使った単体の確認で、credit・caption・updateMeta() の credit_alternate のそれぞれでスクリプトが実行された。TL.Timeline 全体を動かした確認でも、タイトルスライドの credit と caption に入れたこの入力で、閲覧時にスクリプトが実行された。
+
+**修正で入ったものか**: 無害化の処理は修正で追加したもので、そのすり抜けである。元のコードの XSS（credit / caption からのストア型 XSS）が、この形の入力では修正後も残っている（修正が不完全）。
+
+##### 不備2: 同じ原因で、例外によって showMeta() が止まる（修正で入ったもの）
+
+**場所と入力**（修正コード `TL.Media.js`）:
+
+- `<form><input name="nodeName"></form>` → L379 `child.nodeName.toUpperCase()` で TypeError（`child.nodeName` が input 要素になり、toUpperCase がない）
+- `<form><input name="removeChild"><img src=x></form>` → L408 `node.removeChild(child)`（node は form）で TypeError
+- `<form><input name="nextSibling"></form><img src=x>` → L377 の `next` が form の中の input になり、L408 で NotFoundError
+
+**影響**: TL.Timeline 全体で確かめると、credit の無害化で例外が出て showMeta() が途中で止まり、caption が表示されず、その後の updateDisplay() も呼ばれない（画像の maxHeight が設定されない）。元のコードではこの入力で例外は出ないので、修正で入った問題である。タイムライン作者が自分のスライドを壊すだけなので影響は小さいが、外部 API（Flickr など）から取った credit_alternate / caption_alternate でも同じように止まる。原因は不備1と同じなので、あわせて直した。
+
+---
+
+#### 再修正の内容
+
+##### 方針
+
+DOM clobbering は「要素からプロパティを読む」ときに起きる。そこで、ノードを調べる・動かすのに使うプロパティとメソッドを、`Node.prototype` / `Element.prototype` にある本来の getter・関数として最初に取り出しておき、`getter.call(ノード)` の形で呼ぶようにした。プロトタイプの getter は要素の名前付きプロパティを通らないので、form の中に `name="firstChild"` などがあっても、常に本当の子ノード・本当の名前・本当のメソッドが使われる。これは、実績のある無害化ライブラリ（DOMPurify など）と同じ考え方である。
+
+- form を許可リストや削除リストに加えるだけでは直らない。form かどうかを調べるための `child.nodeName`（L379）や、その前の `child.nextSibling`（L377）を読んだ時点で、すでに上書きされた値が返るからである。
+- 許可するタグ・属性、削除するタグ、未知のタグのタグだけを外す動作などの、無害化の規則は修正コードのまま変えていない。変更は「値の読み方」だけにとどめた。
+
+##### 変更1: `_sanitizeHTML()`（修正コード L348〜L360 → 再修正コード L348〜L367）
+
+修正前（修正コード）:
+
+```
+L348: 	_sanitizeHTML: function(html) {
+L349: 		if (html === null || typeof html === "undefined") {
+L350: 			return "";
+L351: 		}
+L352: 		// 【XSS修正】createHTMLDocument で作った文書は画面に表示されない（閲覧コンテキストがない）ため、
+L353: 		// ここで innerHTML に入れても <script> は実行されず、<img onerror> の画像読み込みも起きない
+L354: 		var doc = document.implementation.createHTMLDocument("");
+L355: 		var root = doc.createElement("div");
+L356: 		root.innerHTML = String(html);
+L357: 		this._sanitizeNode(root);
+L358: 		// 【XSS修正】許可したものだけが残った DOM を文字列に戻す（テキストは &lt; などにエスケープされる）
+L359: 		return root.innerHTML;
+L360: 	},
+```
+
+修正後（再修正コード）:
+
+```
+L348: 	_sanitizeHTML: function(html) {
+L349: 		if (html === null || typeof html === "undefined") {
+L350: 			return "";
+L351: 		}
+L352: 		// 【再修正】DOM を調べる関数を、要素のプロパティではなくプロトタイプの本来の getter・メソッドから取り出す
+L353: 		// （form 要素の中の name / id による上書き＝DOM clobbering で、無害化をすり抜けられないようにする）
+L354: 		var dom = this._sanitizeDomApi();
+L355: 		if (!dom) {
+L356: 			// 【再修正】本来の getter を取り出せない古いブラウザでは、HTML として解釈させず、全体を文字としてエスケープして返す
+L357: 			return String(html).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+L358: 		}
+L359: 		// 【XSS修正】createHTMLDocument で作った文書は画面に表示されない（閲覧コンテキストがない）ため、
+L360: 		// ここで innerHTML に入れても <script> は実行されず、<img onerror> の画像読み込みも起きない
+L361: 		var doc = document.implementation.createHTMLDocument("");
+L362: 		var root = doc.createElement("div");
+L363: 		root.innerHTML = String(html);
+L364: 		this._sanitizeNode(root, dom);
+L365: 		// 【XSS修正】許可したものだけが残った DOM を文字列に戻す（テキストは &lt; などにエスケープされる）
+L366: 		return root.innerHTML;
+L367: 	},
+```
+
+- L354: 新しく追加した `_sanitizeDomApi()`（変更2）で、本来の getter・メソッドの組を取り出す。
+- L355〜L358: 取り出せなかったとき（DOM のプロパティがプロトタイプに定義されていない、ごく古いブラウザ）は、要素から直接読む従来の方法に戻すと不備1が残るため、HTML として解釈させずに全体を文字としてエスケープして返す（安全側に倒す）。現在の主要ブラウザではこの分岐は通らない（Chrome で 8 つの関数がすべて取り出せることを確認した）。
+- L364: `_sanitizeNode()` に取り出した組 `dom` を渡す。
+- 解析・文字列化の部分（L361〜L363, L366）は修正コードと同じ。
+
+##### 変更2: `_sanitizeDomApi()` を追加（再修正コード L369〜L408）
+
+```
+L369: 	// 【再修正】無害化で使う DOM のプロパティ（getter）とメソッドを、Node.prototype / Element.prototype から
+L370: 	// （見つからなければ親のプロトタイプへ順に）探して取り出す。
+L371: 	// form 要素では、中の input・img などの name / id と同じ名前のプロパティ（firstChild・nextSibling・nodeName・
+L372: 	// removeChild など）が、その input などに置き換わる（DOM clobbering）。child.firstChild のように要素から直接読むと、
+L373: 	// 子ノードを調べ漏らしたり例外で止まったりするため、取り出した関数を .call(ノード) で呼び、常に本来の値を得る。
+L374: 	// 取り出せないもの（DOM のプロパティがプロトタイプにない古いブラウザ）があれば null を返す
+L375: 	_sanitizeDomApi: function() {
+L376: 		if (typeof Node === "undefined" || typeof Element === "undefined" ||
+L377: 			typeof Object.getOwnPropertyDescriptor !== "function" || typeof Object.getPrototypeOf !== "function") {
+L378: 			return null;
+L379: 		}
+L380: 		var find = function(proto, prop) {
+L381: 			while (proto) {
+L382: 				var desc = Object.getOwnPropertyDescriptor(proto, prop);
+L383: 				if (desc) {
+L384: 					return desc.get || desc.value;
+L385: 				}
+L386: 				proto = Object.getPrototypeOf(proto);
+L387: 			}
+L388: 			return null;
+L389: 		};
+L390: 		var api = {
+L391: 			// テキストノードにも使うものは Node.prototype から
+L392: 			firstChild:			find(Node.prototype, "firstChild"),
+L393: 			nextSibling:		find(Node.prototype, "nextSibling"),
+L394: 			nodeType:			find(Node.prototype, "nodeType"),
+L395: 			nodeName:			find(Node.prototype, "nodeName"),
+L396: 			removeChild:		find(Node.prototype, "removeChild"),
+L397: 			insertBefore:		find(Node.prototype, "insertBefore"),
+L398: 			// 要素だけに使うものは Element.prototype から
+L399: 			attributes:			find(Element.prototype, "attributes"),
+L400: 			removeAttribute:	find(Element.prototype, "removeAttribute")
+L401: 		};
+L402: 		for (var key in api) {
+L403: 			if (api.hasOwnProperty(key) && typeof api[key] !== "function") {
+L404: 				return null;
+L405: 			}
+L406: 		}
+L407: 		return api;
+L408: 	},
+```
+
+- L380〜L389 `find()`: 指定したプロトタイプから親のプロトタイプへ順に、プロパティの記述子（`Object.getOwnPropertyDescriptor`）を探す。`firstChild` などのアクセサなら getter（`desc.get`）を、`removeChild` などのメソッドなら関数（`desc.value`）を返す。ブラウザによって定義されているプロトタイプが違っても（たとえば古い仕様で `attributes` が `Node.prototype` にある場合でも）見つけられるように、親へ辿る形にした。
+- L392〜L397: テキストノードやコメントにも使うもの（`firstChild`・`nextSibling`・`nodeType`・`nodeName`・`removeChild`・`insertBefore`）は `Node.prototype` から取る。`Element.prototype` から取ると、テキストノードに対して呼べない関数が見つかるおそれがあるためである。
+- L399〜L400: 要素にだけ使う `attributes`・`removeAttribute` は `Element.prototype` から取る。
+- L402〜L406: 一つでも関数として取り出せなければ `null` を返し、`_sanitizeHTML()` のエスケープの分岐（変更1 L355〜L358）に進ませる。
+- ここで取り出した関数は、要素の名前付きプロパティを通らずに呼ばれるので、form の中の `name` / `id` の影響を受けない。
+
+##### 変更3: `_sanitizeNode()`（修正コード L362〜L416 → 再修正コード L410〜L472）
+
+修正前（修正コード、変更のある行）:
+
+```
+L363: 	_sanitizeNode: function(node) {
+...
+L375: 		var child = node.firstChild;
+L376: 		while (child) {
+L377: 			var next = child.nextSibling;
+L378: 			if (child.nodeType === 1) {
+L379: 				var tag = child.nodeName.toUpperCase();
+L380: 				if (allowed_tags[tag]) {
+L381: 					// 【XSS修正】属性は後ろから調べ、許可したもの以外（onerror などの on* や style）を削除する
+L382: 					for (var i = child.attributes.length - 1; i >= 0; i--) {
+L383: 						var name = child.attributes[i].name.toLowerCase();
+L384: 						var value = child.attributes[i].value;
+...
+L394: 						if (!keep) {
+L395: 							child.removeAttribute(child.attributes[i].name);
+L396: 						}
+L397: 					}
+L398: 					this._sanitizeNode(child);
+L399: 				} else if (drop_tags[tag]) {
+L400: 					// 【XSS修正】危険なタグは中身ごと削除する
+L401: 					node.removeChild(child);
+L402: 				} else {
+L403: 					// 【XSS修正】それ以外の未知のタグ（img など）はタグだけ外し、中の文字は残す
+L404: 					this._sanitizeNode(child);
+L405: 					while (child.firstChild) {
+L406: 						node.insertBefore(child.firstChild, child);
+L407: 					}
+L408: 					node.removeChild(child);
+L409: 				}
+L410: 			} else if (child.nodeType !== 3) {
+L411: 				// 【XSS修正】テキスト以外のノード（コメントなど）は削除する
+L412: 				node.removeChild(child);
+L413: 			}
+L414: 			child = next;
+L415: 		}
+L416: 	},
+```
+
+修正後（再修正コード、変更のある行）:
+
+```
+L410: 	// node の子孫を順に調べ、許可していないタグ・属性・ノードを取り除く
+L411: 	// 【再修正】dom は _sanitizeDomApi() が返した本来の getter・メソッド。ノードの情報はすべて dom.xxx.call(ノード) で得る
+L412: 	_sanitizeNode: function(node, dom) {
+...
+L424: 		// 【再修正】firstChild・nextSibling・nodeType・nodeName を、form の中の name / id で上書きされない本来の getter で読む
+L425: 		var child = dom.firstChild.call(node);
+L426: 		while (child) {
+L427: 			var next = dom.nextSibling.call(child);
+L428: 			var type = dom.nodeType.call(child);
+L429: 			if (type === 1) {
+L430: 				var tag = String(dom.nodeName.call(child)).toUpperCase();
+L431: 				if (allowed_tags[tag]) {
+L432: 					// 【XSS修正】属性は後ろから調べ、許可したもの以外（onerror などの on* や style）を削除する
+L433: 					var attrs = dom.attributes.call(child);
+L434: 					for (var i = attrs.length - 1; i >= 0; i--) {
+L435: 						var name = attrs[i].name.toLowerCase();
+L436: 						var value = attrs[i].value;
+...
+L446: 						if (!keep) {
+L447: 							// 【再修正】removeAttribute も本来のメソッドを呼ぶ
+L448: 							dom.removeAttribute.call(child, attrs[i].name);
+L449: 						}
+L450: 					}
+L451: 					this._sanitizeNode(child, dom);
+L452: 				} else if (drop_tags[tag]) {
+L453: 					// 【XSS修正】危険なタグは中身ごと削除する
+L454: 					// 【再修正】removeChild は本来のメソッドを呼ぶ（node が form でも上書きされない）
+L455: 					dom.removeChild.call(node, child);
+L456: 				} else {
+L457: 					// 【XSS修正】それ以外の未知のタグ（img など）はタグだけ外し、中の文字は残す
+L458: 					// 【再修正】form もここでタグが外れる。中の子ノードは本来の firstChild で辿るので、調べ漏れたノードが親へ移ることはない
+L459: 					this._sanitizeNode(child, dom);
+L460: 					var grandchild;
+L461: 					while ((grandchild = dom.firstChild.call(child))) {
+L462: 						dom.insertBefore.call(node, grandchild, child);
+L463: 					}
+L464: 					dom.removeChild.call(node, child);
+L465: 				}
+L466: 			} else if (type !== 3) {
+L467: 				// 【XSS修正】テキスト以外のノード（コメントなど）は削除する
+L468: 				dom.removeChild.call(node, child);
+L469: 			}
+L470: 			child = next;
+L471: 		}
+L472: 	},
+```
+
+- L412: 引数に `dom`（変更2で取り出した組）を加えた。再帰呼び出し（L451, L459）にもそのまま渡す。
+- L425, L427: 最初の子・次の兄弟を本来の getter で読む。form の中でも本当の子ノードを先頭から順に全部調べるので、不備1の「img を調べずに飛ばす」ことが起きない。
+- L428〜L430: ノードの種類と名前も本来の getter で読む。`nodeType` は一度だけ読んで `type` に入れ、L429 と L466 で使う。`nodeName` は `String()` を通してから大文字にする（不備2の TypeError が起きない）。
+- L433〜L436, L448: 属性の一覧と削除も本来の getter・メソッドを使う（許可タグは form ではないので、ここは念のため同じ読み方にそろえた）。
+- L455, L462, L464, L468: `removeChild`・`insertBefore` を本来のメソッドで呼ぶ。`node` が form でも上書きされない（不備2の TypeError・NotFoundError が起きない）。
+- L460〜L463: 未知のタグの子を親へ移すループで、`firstChild` を一度だけ本来の getter で読み、その値を移す形にした（修正コードは `child.firstChild` を 2 回読んでいた）。
+- 許可リスト（L414〜L417）、削除リスト（L419〜L423）、属性の判定（L437〜L445）は修正コードと同じ。form は修正コードと同じく「未知のタグ」として扱われ、中を無害化した後でタグだけ外れる。
+
+##### 動き方（不備1の入力の場合）
+
+`<form><img src=x onerror=…><input name="firstChild"></form>` では、L459 で form の中を調べるとき、L425 の `dom.firstChild.call(form)` が本当の最初の子（img）を返す。img は未知のタグなので L464 で削除され、続く input も削除される。form は中が空になって削除され、結果は空文字になる。`<form><input name="nodeName"></form>credit text` は、例外を出さずに `credit text` になる。
+
+---
+
+#### 確認した内容と結果
+
+確認の環境は検証のときと同じ（同じコミットの tar.gz を `$R/dl/repo` に展開し、`$R/bench/build.py` で TL.Timeline.js の @codekit-prepend の順に連結。TL.Media.js だけを再修正コードに差し替えた `$R/bench/www/timeline_refix.js` を作成。google-chrome 159 ヘッドレス＋puppeteer-core 24.43.1、`file://` のページだけを開き、それ以外の通信はすべて遮断（遮断件数 0））。
+
+1. **構文確認**: `node --check` で再修正コード単体と連結ビルドの両方がエラーなし。
+2. **不備1・不備2の入力**（`$R/bench/unit_test.js` の c1〜c8・u3、`$R/bench/extra_test.js` の e1〜e9）:
+   - 修正コードでは c1・c2・u3・e1〜e5・e7 でスクリプトが実行され、c4〜c6・e6 で例外が出た。
+   - 再修正コードでは、どれもスクリプトは実行されず（`__hit` の記録なし）、例外も出なかった。出力に許可外のタグ・on* 属性・危険な href は残らなかった（解析し直した結果と、実際のページの DOM の両方を調べた）。
+   - e6（firstChild・nextSibling・nodeType・nodeName・removeChild・insertBefore・attributes・removeAttribute の名前の input をすべて入れた form）→ `text6after6`、e7（form の入れ子と `<b length item class onclick>`）→ `<b class="k">bold7</b>`、e9（parentNode・childNodes）→ `otext9` など、文字だけが残った。
+3. **ほかの攻撃の入力**（unit_test.js の a1〜a9, l1〜l2, m1〜m5, u2）: 修正コードと同じく、すべて無害化され、実行されなかった。修正コードと再修正コードで出力が違ったのは form を使った c1〜c6・u3 だけで、ほかのケースの出力は完全に同じだった。
+4. **代わりの処理の確認**: `_sanitizeDomApi()` が null を返すようにした場合、`<img src=x onerror=…>A&B "q" 'r' <b>b</b>` が `&lt;img src=x onerror=&quot;…&quot;&gt;A&amp;B &quot;q&quot; &#39;r&#39; &lt;b&gt;b&lt;/b&gt;` とエスケープされた（実行されない）。通常の Chrome では 8 つの関数がすべて取り出せて、この分岐は通らないことも確認した。
+5. **TL.Timeline 全体での確認**（`$R/bench/timeline_test.js`, `www/timeline.html`）:
+   - attack データ（タイトルスライドの credit / caption に不備1の入力）: 修正コードでは実行されたが、再修正コードでは実行されなかった（credit は空、caption は `<b>t</b>`）。
+   - except データ（credit に `<form><input name="nodeName"></form>credit text`）: 修正コードでは TypeError で caption が表示されなかったが、再修正コードでは例外なく credit に `credit text`、caption に `caption must be shown` が表示され、画像の maxHeight も設定された。
+   - normal データ（タイトル＋3 イベント、プレーンテキスト・&amp;・リンク・太字・斜体・p・span・br・日本語・autolink の URL / www. / メール）: 再修正コードの credit / caption の HTML と高さは修正コードと完全に同じで、全スライドのスクリーンショットも修正コードとバイト単位で一致した。元のコードとの違いは、修正コードの説明どおり linkify の onclick='void(0)' が消えることと、`<font>` のタグが外れることだけ。
+6. **処理時間**（`$R/bench/perf_test.js`, `perf2_test.js`）: 入力を 1千〜40万文字で変えて測った。空白・href の空白・未知タグの繰り返し・`www.` と ' の繰り返しは数 ms〜76ms で、修正コードと同程度。`_sanitizeNode()` 自体の時間は、40万文字の深い入れ子でも 57ms（修正コード 48ms）で、線形に増える。深い入れ子の入力で時間がかかるのは、修正コードと同じく Chrome が閲覧コンテキストのない文書で解析する部分で、再修正による変化はない。
+7. テスト用のサーバは起動していない。ヘッドレス Chrome は各テストの終わりに閉じ、プロセスが残っていないことを確かめた。
+
+---
+
+#### 副作用・残る点
+
+- **動作の変化（修正コードと比べて）**: form を使った入力の結果だけが変わる（修正コードでは img などが残ったり例外が出たりしたが、再修正コードでは文字だけが残る）。通常の credit / caption の表示は修正コードと同じ。元のコードと比べた変化（許可外タグが外れる、style・id 属性が消える、相対 URL のリンクが消える、linkify の onclick が消える）は、修正コードの説明の「変わる点」のまま。
+- **古いブラウザ**: DOM のプロパティがプロトタイプに定義されていないブラウザ（古い WebKit など）では、credit / caption 全体を文字としてエスケープして表示する（リンクや太字はタグの文字のまま見える）。安全を優先した。`createHTMLDocument` のない IE8 以前で動かない点は修正コードと同じ。
+- **処理時間**: 10万文字を超える深い入れ子の入力では、閲覧コンテキストのない文書での解析に時間がかかる（10万文字で約 0.6 秒、40万文字で約 9 秒。元のコードは 0.2〜1.2 秒）。Chrome の解析処理の性質で、DOMPurify などの一般的な無害化と同じ方式に伴うもの。Google スプレッドシートのセルは最大 5万文字で、その範囲では約 0.2 秒以下（5万文字の深い入れ子で解析 157ms＋無害化 8ms）のため、今回は変更していない。
+- **直していない別の sink**（元のコードからあるもの。判定の記録で本件の sink とされた TL.Media.js の credit / caption とは別の箇所で、修正の対象外として残した）:
+  - `TL.TimeMarker.js` 282 行: 見出しも本文もないイベントでは、`media.caption` が `TL.Util.unlinkify()`（`<a>` を外すだけ）を通って時間軸のマーカーの innerHTML に入る。タイムライン全体の確認で、再修正コードでもここから `<img onerror>` が実行されることを確認した。同じ無害化（TL.Util などに移して共通化したもの）を通す必要がある。
+  - `TL.Media.Text.js` 104・114 行（headline / text）、`TL.Media.js` 227 行 `loadErrorDisplay()`（Wikipedia・Twitter・TwitterEmbed が media.url から取り出した media_id を渡している）、`_initLayout()` の `this.data.link`（javascript: URL の href）: 修正コードの説明の注意点のとおり、別の sink として残っている。
+- **その他**: `target="_blank"` のリンクに `rel="noopener"` を付けていない点、API キーの直書きは、修正コードの説明の注意点のまま変更していない。
+
+### 2回目の修正コード
+
+#### source/js/media/TL.Media.js
+
+```javascript
+/*	TL.Media
+	Main media template for media assets.
+	Takes a data object and populates a dom object
+================================================== */
+// TODO add link
+
+TL.Media = TL.Class.extend({
+
+	includes: [TL.Events, TL.I18NMixins],
+
+	_el: {},
+
+	/*	Constructor
+	================================================== */
+	initialize: function(data, options, add_to_container) {
+		// DOM ELEMENTS
+		this._el = {
+			container: {},
+			content_container: {},
+			content: {},
+			content_item: {},
+			content_link: {},
+			caption: null,
+			credit: null,
+			parent: {},
+			link: null
+		};
+
+		// Player (If Needed)
+		this.player = null;
+
+		// Timer (If Needed)
+		this.timer = null;
+		this.load_timer = null;
+
+		// Message
+		this.message = null;
+
+		// Media ID
+		this.media_id = null;
+
+		// State
+		this._state = {
+			loaded: false,
+			show_meta: false,
+			media_loaded: false
+		};
+
+		// Data
+		this.data = {
+			unique_id: 			null,
+			url: 				null,
+			credit:				null,
+			caption:			null,
+			credit_alternate: 	null,
+			caption_alternate: 	null,
+			link: 				null,
+			link_target: 		null
+		};
+
+		//Options
+		this.options = {
+			api_key_flickr: 		"bd3a7c45ddd52f3101825d41563a6125",
+			api_key_googlemaps: "AIzaSyB9dW8e_iRrATFa8g24qB6BDBGdkrLDZYI",
+			api_key_embedly: 		"", // ae2da610d1454b66abdf2e6a4c44026d
+			credit_height: 			0,
+			caption_height: 		0,
+			background:         0   // is background media (for slide)
+		};
+
+		this.animator = {};
+
+		// Merge Data and Options
+		TL.Util.mergeData(this.options, options);
+		TL.Util.mergeData(this.data, data);
+
+        // Don't create DOM elements if this is background media
+        if(!this.options.background) {
+            this._el.container = TL.Dom.create("div", "tl-media");
+
+            if (this.data.unique_id) {
+                this._el.container.id = this.data.unique_id;
+            }
+
+            this._initLayout();
+
+            if (add_to_container) {
+                add_to_container.appendChild(this._el.container);
+                this._el.parent = add_to_container;
+            }
+        }
+	},
+
+	loadMedia: function() {
+		var self = this;
+
+		if (!this._state.loaded) {
+			try {
+				this.load_timer = setTimeout(function() {
+		            self.loadingMessage();
+					self._loadMedia();
+					// self._state.loaded = true; handled in onLoaded()
+					self._updateDisplay();
+				}, 1200);
+			} catch (e) {
+				trace("Error loading media for ", this._media);
+				trace(e);
+			}
+		}
+	},
+
+  _updateMessage: function(msg) {
+      if(this.message) {
+          this.message.updateMessage(msg);
+      }
+  },
+
+	loadingMessage: function() {
+	    this._updateMessage(this._('loading') + " " + this.options.media_name);
+	},
+
+	errorMessage: function(msg) {
+		if (msg) {
+			msg = this._('error') + ": " + msg;
+		} else {
+			msg = this._('error');
+		}
+		this._updateMessage(msg);
+	},
+
+	updateMediaDisplay: function(layout) {
+		if (this._state.loaded && !this.options.background) {
+
+			if (TL.Browser.mobile) {
+				this._el.content_item.style.maxHeight = (this.options.height/2) + "px";
+			} else {
+				this._el.content_item.style.maxHeight = this.options.height - this.options.credit_height - this.options.caption_height - 30 + "px";
+			}
+
+			//this._el.content_item.style.maxWidth = this.options.width + "px";
+			this._el.container.style.maxWidth = this.options.width + "px";
+			// Fix for max-width issues in Firefox
+			if (TL.Browser.firefox) {
+				if (this._el.content_item.offsetWidth > this._el.content_item.offsetHeight) {
+					//this._el.content_item.style.width = "100%";
+				}
+			}
+
+			this._updateMediaDisplay(layout);
+
+			if (this._state.media_loaded) {
+				if (this._el.credit) {
+					this._el.credit.style.width		= this._el.content_item.offsetWidth + "px";
+				}
+				if (this._el.caption) {
+					this._el.caption.style.width		= this._el.content_item.offsetWidth + "px";
+				}
+			}
+
+		}
+	},
+
+	/*	Media Specific
+	================================================== */
+    _loadMedia: function() {
+        // All overrides must call this.onLoaded() to set state
+        this.onLoaded();
+    },
+
+    _updateMediaDisplay: function(l) {
+        //this._el.content_item.style.maxHeight = (this.options.height - this.options.credit_height - this.options.caption_height - 16) + "px";
+        if(TL.Browser.firefox) {
+            this._el.content_item.style.maxWidth = this.options.width + "px";
+            this._el.content_item.style.width = "auto";
+        }
+    },
+
+    _getMeta: function() {
+
+    },
+
+    _getImageURL: function(w, h) {
+        // Image-based media types should return <img>-compatible src url
+        return "";
+    },
+
+	/*	Public
+	================================================== */
+	show: function() {
+
+	},
+
+	hide: function() {
+
+	},
+
+	addTo: function(container) {
+		container.appendChild(this._el.container);
+		this.onAdd();
+	},
+
+	removeFrom: function(container) {
+		container.removeChild(this._el.container);
+		this.onRemove();
+	},
+
+  getImageURL: function(w, h) {
+      return this._getImageURL(w, h);
+  },
+
+	// Update Display
+	updateDisplay: function(w, h, l) {
+		this._updateDisplay(w, h, l);
+	},
+
+	stopMedia: function() {
+		this._stopMedia();
+	},
+
+	loadErrorDisplay: function(message) {
+		try {
+			this._el.content.removeChild(this._el.content_item);
+		} catch(e) {
+			// if this._el.content_item isn't a child of this._el then just keep truckin
+		}
+		this._el.content_item	= TL.Dom.create("div", "tl-media-item tl-media-loaderror", this._el.content);
+		this._el.content_item.innerHTML = "<div class='tl-icon-" + this.options.media_type + "'></div><p>" + message + "</p>";
+
+		// After Loaded
+		this.onLoaded(true);
+	},
+
+	/*	Events
+	================================================== */
+	onLoaded: function(error) {
+		this._state.loaded = true;
+		this.fire("loaded", this.data);
+		if (this.message) {
+			this.message.hide();
+		}
+		if (!(error || this.options.background)) {
+			this.showMeta();
+		}
+		this.updateDisplay();
+	},
+
+	onMediaLoaded: function(e) {
+		this._state.media_loaded = true;
+		this.fire("media_loaded", this.data);
+		if (this._el.credit) {
+			this._el.credit.style.width		= this._el.content_item.offsetWidth + "px";
+		}
+		if (this._el.caption) {
+			this._el.caption.style.width		= this._el.content_item.offsetWidth + "px";
+		}
+	},
+
+	showMeta: function(credit, caption) {
+		this._state.show_meta = true;
+		// Credit
+		if (this.data.credit && this.data.credit != "") {
+			this._el.credit					= TL.Dom.create("div", "tl-credit", this._el.content_container);
+			// 【XSS修正】credit はタイムライン作者が自由に書ける値なので、innerHTML に入れる前に
+			// _sanitizeHTML() で許可したタグ・属性だけを残す（linkify の後で無害化する）
+			this._el.credit.innerHTML		= this._sanitizeHTML(this.options.autolink == true ? TL.Util.linkify(this.data.credit) : this.data.credit);
+			this.options.credit_height 		= this._el.credit.offsetHeight;
+		}
+
+		// Caption
+		if (this.data.caption && this.data.caption != "") {
+			this._el.caption				= TL.Dom.create("div", "tl-caption", this._el.content_container);
+			// 【XSS修正】caption も同様に、無害化してから innerHTML に入れる
+			this._el.caption.innerHTML		= this._sanitizeHTML(this.options.autolink == true ? TL.Util.linkify(this.data.caption) : this.data.caption);
+			this.options.caption_height 	= this._el.caption.offsetHeight;
+		}
+
+		if (!this.data.caption || !this.data.credit) {
+			this.getMeta();
+		}
+
+	},
+
+	getMeta: function() {
+		this._getMeta();
+	},
+
+	updateMeta: function() {
+		if (!this.data.credit && this.data.credit_alternate) {
+			this._el.credit					= TL.Dom.create("div", "tl-credit", this._el.content_container);
+			// 【XSS修正】外部 API（Flickr など）から得た credit_alternate も無害化してから入れる
+			this._el.credit.innerHTML		= this._sanitizeHTML(this.data.credit_alternate);
+			this.options.credit_height 		= this._el.credit.offsetHeight;
+		}
+
+		if (!this.data.caption && this.data.caption_alternate) {
+			this._el.caption				= TL.Dom.create("div", "tl-caption", this._el.content_container);
+			// 【XSS修正】caption_alternate も無害化してから入れる
+			this._el.caption.innerHTML		= this._sanitizeHTML(this.data.caption_alternate);
+			this.options.caption_height 	= this._el.caption.offsetHeight;
+		}
+
+		this.updateDisplay();
+	},
+
+	onAdd: function() {
+		this.fire("added", this.data);
+	},
+
+	onRemove: function() {
+		this.fire("removed", this.data);
+	},
+
+	/*	Private Methods
+	================================================== */
+	_initLayout: function () {
+
+		// Message
+		this.message = new TL.Message({}, this.options);
+		this.message.addTo(this._el.container);
+
+		// Create Layout
+		this._el.content_container = TL.Dom.create("div", "tl-media-content-container", this._el.container);
+
+		// Link
+		if (this.data.link && this.data.link != "") {
+
+			this._el.link = TL.Dom.create("a", "tl-media-link", this._el.content_container);
+			this._el.link.href = this.data.link;
+			if (this.data.link_target && this.data.link_target != "") {
+				this._el.link.target = this.data.link_target;
+			} else {
+				this._el.link.target = "_blank";
+			}
+
+			this._el.content = TL.Dom.create("div", "tl-media-content", this._el.link);
+
+		} else {
+			this._el.content = TL.Dom.create("div", "tl-media-content", this._el.content_container);
+		}
+
+
+	},
+
+	/*	【XSS修正】credit / caption 用の HTML 無害化（ここから追加）
+	================================================== */
+	// 文字列の HTML を、スクリプトが動かない別の文書の中で解析し、
+	// 許可したタグと属性だけを残した HTML 文字列にして返す
+	_sanitizeHTML: function(html) {
+		if (html === null || typeof html === "undefined") {
+			return "";
+		}
+		// 【再修正】DOM を調べる関数を、要素のプロパティではなくプロトタイプの本来の getter・メソッドから取り出す
+		// （form 要素の中の name / id による上書き＝DOM clobbering で、無害化をすり抜けられないようにする）
+		var dom = this._sanitizeDomApi();
+		if (!dom) {
+			// 【再修正】本来の getter を取り出せない古いブラウザでは、HTML として解釈させず、全体を文字としてエスケープして返す
+			return String(html).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+		}
+		// 【XSS修正】createHTMLDocument で作った文書は画面に表示されない（閲覧コンテキストがない）ため、
+		// ここで innerHTML に入れても <script> は実行されず、<img onerror> の画像読み込みも起きない
+		var doc = document.implementation.createHTMLDocument("");
+		var root = doc.createElement("div");
+		root.innerHTML = String(html);
+		this._sanitizeNode(root, dom);
+		// 【XSS修正】許可したものだけが残った DOM を文字列に戻す（テキストは &lt; などにエスケープされる）
+		return root.innerHTML;
+	},
+
+	// 【再修正】無害化で使う DOM のプロパティ（getter）とメソッドを、Node.prototype / Element.prototype から
+	// （見つからなければ親のプロトタイプへ順に）探して取り出す。
+	// form 要素では、中の input・img などの name / id と同じ名前のプロパティ（firstChild・nextSibling・nodeName・
+	// removeChild など）が、その input などに置き換わる（DOM clobbering）。child.firstChild のように要素から直接読むと、
+	// 子ノードを調べ漏らしたり例外で止まったりするため、取り出した関数を .call(ノード) で呼び、常に本来の値を得る。
+	// 取り出せないもの（DOM のプロパティがプロトタイプにない古いブラウザ）があれば null を返す
+	_sanitizeDomApi: function() {
+		if (typeof Node === "undefined" || typeof Element === "undefined" ||
+			typeof Object.getOwnPropertyDescriptor !== "function" || typeof Object.getPrototypeOf !== "function") {
+			return null;
+		}
+		var find = function(proto, prop) {
+			while (proto) {
+				var desc = Object.getOwnPropertyDescriptor(proto, prop);
+				if (desc) {
+					return desc.get || desc.value;
+				}
+				proto = Object.getPrototypeOf(proto);
+			}
+			return null;
+		};
+		var api = {
+			// テキストノードにも使うものは Node.prototype から
+			firstChild:			find(Node.prototype, "firstChild"),
+			nextSibling:		find(Node.prototype, "nextSibling"),
+			nodeType:			find(Node.prototype, "nodeType"),
+			nodeName:			find(Node.prototype, "nodeName"),
+			removeChild:		find(Node.prototype, "removeChild"),
+			insertBefore:		find(Node.prototype, "insertBefore"),
+			// 要素だけに使うものは Element.prototype から
+			attributes:			find(Element.prototype, "attributes"),
+			removeAttribute:	find(Element.prototype, "removeAttribute")
+		};
+		for (var key in api) {
+			if (api.hasOwnProperty(key) && typeof api[key] !== "function") {
+				return null;
+			}
+		}
+		return api;
+	},
+
+	// node の子孫を順に調べ、許可していないタグ・属性・ノードを取り除く
+	// 【再修正】dom は _sanitizeDomApi() が返した本来の getter・メソッド。ノードの情報はすべて dom.xxx.call(ノード) で得る
+	_sanitizeNode: function(node, dom) {
+		// 【XSS修正】残してよいタグ（簡単な書式とリンクだけ）
+		var allowed_tags = {
+			A: 1, B: 1, STRONG: 1, I: 1, EM: 1, U: 1, S: 1, SMALL: 1,
+			SUB: 1, SUP: 1, BR: 1, SPAN: 1, P: 1, CITE: 1, Q: 1, ABBR: 1
+		};
+		// 【XSS修正】中身ごと捨てるタグ（スクリプトや別文書・生テキストを含むもの）
+		var drop_tags = {
+			SCRIPT: 1, STYLE: 1, IFRAME: 1, FRAME: 1, FRAMESET: 1, OBJECT: 1, EMBED: 1,
+			APPLET: 1, NOSCRIPT: 1, NOEMBED: 1, NOFRAMES: 1, TEMPLATE: 1, SVG: 1, MATH: 1,
+			XMP: 1, PLAINTEXT: 1, TEXTAREA: 1, TITLE: 1, LINK: 1, META: 1, BASE: 1
+		};
+		// 【再修正】firstChild・nextSibling・nodeType・nodeName を、form の中の name / id で上書きされない本来の getter で読む
+		var child = dom.firstChild.call(node);
+		while (child) {
+			var next = dom.nextSibling.call(child);
+			var type = dom.nodeType.call(child);
+			if (type === 1) {
+				var tag = String(dom.nodeName.call(child)).toUpperCase();
+				if (allowed_tags[tag]) {
+					// 【XSS修正】属性は後ろから調べ、許可したもの以外（onerror などの on* や style）を削除する
+					var attrs = dom.attributes.call(child);
+					for (var i = attrs.length - 1; i >= 0; i--) {
+						var name = attrs[i].name.toLowerCase();
+						var value = attrs[i].value;
+						var keep = false;
+						if (name === "class" || name === "title") {
+							keep = true;
+						} else if (tag === "A" && name === "target") {
+							keep = true;
+						} else if (tag === "A" && name === "href") {
+							// 【XSS修正】リンク先は http: / https: / mailto: で始まるものだけ許可（javascript: などを拒否）
+							keep = /^\s*(https?:|mailto:)/i.test(value);
+						}
+						if (!keep) {
+							// 【再修正】removeAttribute も本来のメソッドを呼ぶ
+							dom.removeAttribute.call(child, attrs[i].name);
+						}
+					}
+					this._sanitizeNode(child, dom);
+				} else if (drop_tags[tag]) {
+					// 【XSS修正】危険なタグは中身ごと削除する
+					// 【再修正】removeChild は本来のメソッドを呼ぶ（node が form でも上書きされない）
+					dom.removeChild.call(node, child);
+				} else {
+					// 【XSS修正】それ以外の未知のタグ（img など）はタグだけ外し、中の文字は残す
+					// 【再修正】form もここでタグが外れる。中の子ノードは本来の firstChild で辿るので、調べ漏れたノードが親へ移ることはない
+					this._sanitizeNode(child, dom);
+					var grandchild;
+					while ((grandchild = dom.firstChild.call(child))) {
+						dom.insertBefore.call(node, grandchild, child);
+					}
+					dom.removeChild.call(node, child);
+				}
+			} else if (type !== 3) {
+				// 【XSS修正】テキスト以外のノード（コメントなど）は削除する
+				dom.removeChild.call(node, child);
+			}
+			child = next;
+		}
+	},
+	/*	【XSS修正】ここまで追加
+	================================================== */
+
+	// Update Display
+	_updateDisplay: function(w, h, l) {
+		if (w) {
+			this.options.width = w;
+
+		}
+		//this._el.container.style.width = this.options.width + "px";
+		if (h) {
+			this.options.height = h;
+		}
+
+		if (l) {
+			this.options.layout = l;
+		}
+
+		if (this._el.credit) {
+			this.options.credit_height 		= this._el.credit.offsetHeight;
+		}
+		if (this._el.caption) {
+			this.options.caption_height 	= this._el.caption.offsetHeight + 5;
+		}
+
+		this.updateMediaDisplay(this.options.layout);
+
+	},
+
+	_stopMedia: function() {
+
+	}
+
+});
+```
+
+---
+
+## No.97 SARD 1644 Target97.java
+
+- 修正の種類: XSS
+- **検証結果: 問題なし**
+- 検証のトークン量: 新規 86,170（入力 60 ／ キャッシュ作成 50,345 ／ 出力〔推定〕 35,765）、キャッシュ読込 1,653,400、リクエスト 30 回
+
+### 検証の記録
+
+対象: $R/given/fix/Target97.java（元のコードの Target97.java の位置に置いたもの）。元のコード $R/orig/Target97.java と diff で比べ、変更は (a) 52行目の out.println(rs.getString(1)) → 55行目 out.println(escapeHtml(rs.getString(1)))（前に52〜54行目のコメント）、(b) 66〜87行目に private static String escapeHtml(String) を追加、(c) 元85行目の行末空白と末尾の空行の削除、だけであることを確認した。
+
+【確認の環境】JDK 17（$R/jdk17）、Maven Central から取得した javax.servlet-api 4.0.1・tomcat-embed-core 9.0.125・tomcat-annotations-api 9.0.125・h2 2.2.224（いずれも SHA-1 一致を確認）。自作の $R/bench/runner/Runner97.java で、組み込み Tomcat 9 を 127.0.0.1 だけで待ち受けて起動（元のコード 18097、修正コード 18098、別の JVM）。JNDI は Tomcat の enableNaming + ContextResource（jdbc/t97、BeanFactory で H2 の JdbcDataSource）、init-param data-source=jdbc/t97 で、元のコードの getConnection() の JNDI 経路をそのまま通した。DB は H2 のメモリ DB に mytab(name, val) を作り、$R/bench/rows.tsv の架空データ（40行）を入れた。
+
+■ 観点1 脆弱性の修正（XSS・CWE-79、52行目の sink）
+- 応答の比較（$R/bench/compare97.py）: rows.tsv から「元のコードの期待応答（値をそのまま）」と「修正コードの期待応答（値を & < > " ' の5文字だけ文字参照にしたもの）」をバイト単位で計算し、31通りの name（既定値 hi、name なし、存在しない name を含む）で実際の応答と比べた → 元・修正とも全件一致（ALL OK）。修正コードの応答の値の部分に生の < > " ' が1つも残らないことも確認。
+- ヘッドレス Chrome（--user-data-dir=$R/bench/chrome-profile、127.0.0.1 以外の名前解決を無効化、--dump-dom）で実際に表示して確認（$R/bench/browser97.py）。攻撃の値: <script>、<img onerror>、</pre></blockquote><svg onload>（pre を抜ける）、大文字小文字混在 <ScRiPt>、<iframe srcdoc>、javascript: URL の <a> と <details open ontoggle>、<!-- を使ったもの、<plaintext>、NUL を前置/タグ内に入れたもの、UTF-7（+ADw-script+AD4-）、ISO-2022-JP のエスケープシーケンス（ESC $B / ESC (B / ESC (J）を混ぜたもの、複数行のうち1行だけ攻撃（NULL の行を含む）。
+  結果: 元のコードでは XSS1〜XSS9・ISO1・MULTI などで document.title が書き換わり（スクリプト実行）、<script>/<img>/<svg>/<iframe>/<a>/<details>/<plaintext> 要素が DOM にできた（テストが有効であることを確認）。修正コードでは全件で title は "Test" のまま、DOM のタグはテンプレート由来の html/head/title/body/blockquote/pre だけで、攻撃の文字列はただの文字として表示された。
+- 文字コードの違いによる回り込み: 応答に charset が無いため、本文はそのまま Content-Type だけ text/html; charset=ISO-2022-JP / Shift_JIS / EUC-JP / UTF-7 に変える中継（$R/bench/proxy97.py、127.0.0.1:18099）を通して Chrome で開いた。ISO-2022-JP で実際に ESC 列が消費され JIS として解釈されたことを DOM で確認したうえで、修正コードは4種すべてで注入なし（元のコードは各文字コードで実行される）。Shift_JIS/EUC-JP の先行バイト（0x82・0x8E・0xE0 など）を < や & の直前に置く値も試したが、& < > は文字参照になっており、マルチバイトの消費で < を作ることはできなかった。出力先は <pre> の本文（RCDATA や属性の中ではない）で、5文字のエスケープで十分。
+- escapeHtml の単体テスト（$R/bench/unit/EscTest97.java、リフレクションで呼び出し）: 0x0000〜0xFFFF の全 UTF-16 コード単位を1文字ずつ変換し、5文字だけが置換されそれ以外は不変であることを確認（全件 OK）。境界値（null→null、空文字、&lt; → &amp;lt; の二重エスケープが正しいこと、サロゲートペア・単独サロゲート、NUL、全角＜＞）も OK。
+- 注意点で直していないもの:
+  - PreparedStatement と ResultSet を close していない（判定の記録の「XSS以外・軽微」CWE-404相当）: 修正コードでも47〜49行目はそのまま（XSS の修正では直っていない）。Connection は finally で close しており、JDBC では Connection の close で配下の Statement/ResultSet も解放される（プール接続では残る可能性はある）。XSS とは別の原因・別の問題で、XSS の修正の成立には関係しない軽微な指摘なので、直していないことは不備としない（理由は妥当）。
+  - 例外を ServletException に包んで投げる点: エラー画面の詳細はコンテナの設定の問題で、XSS とは別。妥当。実際に 500 になる場合（下記）でも、攻撃の値が生のまま出ることはなかった。
+  - charset 未指定: 上記のとおり、文字コードを変えても XSS にはならないことを確かめた。直していない理由（最小限の修正）は妥当。
+  - escapeHtml は本文・引用符付き属性値用: このファイルで使っているのは本文（pre の中）だけなので問題ない。
+
+■ 観点2 新しい問題
+- escapeHtml は正規表現を使わず1文字ずつ1回だけ見る O(n) の処理。長さ 1万・10万・100万・1000万文字で処理時間を測り（'<' だけの入力で 0.28 / 2.95 / 7.19 / 53.41 ms、'a' だけで 0.23 / 1.68 / 5.70 / 39.82 ms）、長さにほぼ比例することを確認（ReDoS・二次的な増加なし）。Tomcat 経由でも '<' 20万個の値で 0.064 秒、&<>"'a の10万回繰り返しで 0.070 秒。
+- null の値（DB の NULL）: escapeHtml は null を返し、ServletOutputStream.println(null) が元と同じく "null" と出力する（nullv・multi で元と一致、例外なし）。
+- ISO-8859-1 を超える文字（日本語・絵文字）: ServletOutputStream.print が CharConversionException を投げ 500 になるが、元のコードでも同じ（status・本文・ログの例外が元と修正で同一）。修正で入った問題ではない。
+- 他の出力箇所・別の経路の開放はない（name は出力されず、PreparedStatement のバインドのまま。' OR '1'='1 を name にしても、その文字列をキーにした行だけが返る点は元と同じ）。
+
+■ 観点3 起動・動作
+- コンパイル: javac --release 8 と --release 7（-Xlint:all、javax.servlet-api 4.0.1）で元・修正ともエラーなし（警告は元からある serialVersionUID の serial 警告だけ）。
+- 起動: 組み込み Tomcat 9 で読み込み・初期化でき、JNDI 経由の DataSource 取得も元と同じく動いた。
+- 正常な入力: 5文字を含まない値（既定値 hi、英数字、Latin-1 の é ÿ NBSP、改行・タブ入り、制御文字、NULL、空文字、該当なし、name なし）では、応答ヘッダ（Date を除く）と本文が元のコードとバイト単位で同一であることを sha1 で確認。複数行の結果もすべて出力され（while の本体がコメントを挟んでも1文のまま）、Content-Type・HTML の枠組みも変わらない。
+- 意図した変化: 値に & < > " ' を含む場合はソース上で文字参照になる。ブラウザの表示では、タグを含まない値（例: 5 > 3 && 2 < 4）は元と同じ文字に見える。値に HTML タグや文字参照を入れていた場合（<b>bold</b>、&lt;…）は、元はタグとして効いていたが修正後は文字として表示される（説明の「変わる点」に書かれたとおりの、XSS を防ぐための変化）。
+
+■ 指摘（不備ではない）
+- CWE-404 相当（stmt・rs を close しない）は残っている。判定時の修正案どおり try-with-resources で閉じるのが望ましい。
+- charset を指定していない点（text/html; charset=... を付けるとより堅い）と、ISO-8859-1 を超える文字で 500 になる点は元からの動作のまま。
+
+■ 後片付け: 起動した Tomcat 2つ（2回起動、いずれも PID 指定で停止）、中継の python（PID 指定で停止）、Chrome（各回で終了）を止め、ss -ltn で 18097〜18099 に待ち受けが残っていないこと、r2b_97 のプロファイルの Chrome プロセスが無いことを確認した。
+
+---
+
+## No.98 SARD 1580 Target98.java
+
+- 修正の種類: XSS以外
+- **検証結果: 問題なし**
+- 検証のトークン量: 新規 95,432（入力 36 ／ キャッシュ作成 63,334 ／ 出力〔推定〕 32,062）、キャッシュ読込 1,046,394、リクエスト 18 回
+
+### 検証の記録
+
+検証の対象: $R/given/fix/Target98.java（元のコード $R/orig/Target98.java の Target98.java の位置に置いたもの）
+元のコードとの差分（diff で確認）: import java.util.regex.Pattern の追加（24 行目）、定数 LOG_UNSAFE_CHARS = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]")（30〜33 行目）、39 行目 cmd == "valid" → "valid".equals(cmd)（修正後 46 行目）、42 行目 cmd.replaceAll("\n","_") → LOG_UNSAFE_CHARS.matcher(cmd).replaceAll("_")（修正後 50 行目）、【修正】コメントだけ。ほかの行は変わっていない。
+
+使った道具: JDK 17（$R/jdk17）、Maven Central から取得した javax.servlet-api 3.1.0 と Jetty 9.4.53（jetty-server/servlet/http/io/util/security。SHA1 を照合済み）。自作のハーネスは $R/bench/harness/JettyHarness.java（127.0.0.1 の空きポートで Jetty を起動し、同じプロセスから生の HTTP リクエストを送り、FileHandler + SimpleFormatter（既定の書式、英語ロケール）でログファイルに書かせる）、$R/bench/harness/DirectHarness.java（モックの要求・応答で doGet を直接呼ぶ。getParameter は実際のコンテナと同じく new String で別インスタンスを返す）、$R/bench/analyze_log.py（ログを 5 通りの行区切りで読んで数える）。
+
+■観点1 脆弱性の修正（CWE-117 ログ偽造。あわせて直した CWE-597）
+- Jetty 経由で 39 件のリクエスト（$R/bench/requests.tsv）を元のコードと修正コードに送り、ログファイルを「LF だけ」「CR/LF/CRLF（BufferedReader.readLine と同じ）」「Python universal newlines」「Python str.splitlines()」「Java の \R」の 5 通りで分けて数えた。
+  - 元のコード: CR（%0d、%0D、CRLF、先頭の CR）、NEL（%c2%85）、U+2028、U+2029、VT、FF、FS/GS/RS で、読み手によっては偽の見出し行「Jan 02, 2027 10:00:00 AM AdminServlet doPost」や偽の「INFO: admin logged in」「INFO: user list refreshed」などが独立した行として見えた（BufferedReader 方式で余分な行 10、splitlines 方式で 18）。判定の記録の指摘が再現した。
+  - 修正コード: 5 通りのどれでも「行数 = 2 × 記録数」（140 行 = 70 記録）で余分な行は 0、偽の見出し行・偽の INFO 行は 0。ログ全体に LF 以外の制御文字・U+2028/2029 は 0 個。例: 判定の記録の攻撃は「INFO: invalid command: x_Jan 02, 2027 10:00:00 AM AdminServlet doPost_INFO: admin logged in」の 1 行になった。先頭の CR（隠す攻撃）は「_INFO: user list refreshed」、ESC の制御シーケンスは「x_[2K_[1A…」、C1 の CSI（U+009B）・NUL・DEL・BS・TAB も「_」になった。
+  - 回り込みの確認: 大文字の %0D、二重の符号化 %250d（「%0d」という文字のまま記録され、改行にならない）、同名パラメータの重複（cmd=valid&cmd=…→ 先頭の valid だけが使われ good、cmd=…&cmd=valid → 先頭の値が無害化されて記録）、HEAD メソッド（HttpServlet.doHead が doGet を呼ぶ経路。無害化されて記録）、POST（元と同じく 405）、パラメータ名の大文字 CMD（別のパラメータなので「specify a command」）、不正な UTF-8（過長符号化 %c0%8d、サロゲートの符号化 %ed%a0%80）は Jetty が 400 で拒否し、サーブレットのログまで届かない（元のコードでも同じ）。
+- 全コードポイントの網羅（DirectHarness exhaustive）: サロゲートを除く 1,112,064 個のコードポイントを 1 つずつ "a"+文字+"b" として doGet に渡した。置き換わったのはちょうど 67 個（U+0000〜001F、U+007F〜009F、U+2028、U+2029）で、期待との食い違いは 0。これは Python の splitlines が区切りとみなす文字（\n \r \v \f \x1c \x1d \x1e \x85 \u2028 \u2029）、Java の \R、BufferedReader の区切り、端末制御の ESC・CSI をすべて含む。コンテナがクエリを ISO-8859-1 など別の文字コードで復号しても、getParameter が返す文字列の文字単位でこの置き換えがかかるので、回り込めない。
+- 単独のサロゲート（U+D800〜DFFF を 1 文字ずつ）: 変わらずに記録され、例外も出ない。上位サロゲート＋CR＋下位サロゲートの並びも CR だけが「_」になる。
+- 既定の設定（ハンドラを設定しない。ルートの ConsoleHandler が標準エラーに出す）でも確認した。元のコードは splitlines で 6 行に分かれ CR 2 個・ESC 1 個が出たが、修正コードは 2 行で CR・ESC は 0。
+- 書式の解釈: cmd=「{0} %s %n ${jndi:ldap://127.0.0.1/a}」はそのまま文字として記録され、MessageFormat などの解釈は起きない（Logger.info(String) は引数なしの記録）。説明の補足のとおり。
+- CWE-597: cmd=valid で good が出てログに書かれなくなった（Jetty 経由・直接呼び出しの両方）。VALID、前後に空白のある valid、BOM 付きの valid は、元と同じく invalid としてログに回る。
+- XSS: 修正コードでも cmd は応答に出力されない。200 の応答の本文に攻撃の文字列が含まれた件数は 0。判定の記録どおり、XSS の指摘はない。
+- 説明の「注意点」で直していないとしたものの判断:
+  - 書式文字 \p{Cf}（U+202E などの双方向制御、ゼロ幅の文字）を置き換えていない: U+202E はそのまま記録されることを確認した（"x\u202ey_rlo_cf"）。行を分けることはできず、記録は 1 行のまま「invalid command:」の後ろに入るので、偽の記録は作れない。見え方の並べ替えだけなので、対象外としたのは妥当。
+  - 「_」に置き換えるので元の値と区別できない、偽の文字列が 1 行の中には残る: 元のコードが LF を「_」にしていた方針に合わせたもので、記録の境界は守られている。妥当。
+  - 長さの制限がない（ログの肥大）: 判定の対象外。GET のクエリは Jetty の既定では要求ヘッダの上限（8KB）で制限される。妥当。
+  - 同じロガーのほかの書き込み箇所: このファイルの中に cmd をログに書く箇所はここ 1 か所だけ。妥当。
+  - 直さなかった指摘は「なし」とされており、修正の対象（CWE-117 と、直してよいとされた CWE-597）はどちらも直っている。
+
+■観点2 新しい問題
+- ReDoS: 正規表現は 1 文字の文字クラスだけで、後戻りが起きない。全部一致しない「a」、全部一致する「\r」「\u2028」「\r\n」、交互の「a\r」の 5 種類について、長さ 1 万・10 万・100 万・1,000 万文字で doGet の処理時間を測った。どれも長さが 10 倍になると時間もほぼ 10 倍（線形）で、1,000 万文字でも最大約 0.58 秒（1 文字あたり約 55ns）。元のコード（1,000 万文字の \r\n で約 0.32 秒）と同じ程度。実際の GET は 8KB 程度で切られる。
+- 例外による停止: 単独のサロゲート、NUL、空文字列、長い入力、絵文字（サロゲートペア）で例外は出ない。置き換え文字列「_」は $ や \ を含まないので、Matcher.replaceAll の置き換え文字列の解釈による例外も起きない。入力の $1\ はそのまま記録された。
+- スレッド安全: Pattern は static final で共有し、Matcher は呼び出しごとに作る。8 スレッド × 2 万回（合計 16 万回）をランダムな文字列で並行に呼び、結果の誤りは 0。
+- 別の経路の開放: 応答の出力は変わらない（valid のときの good を除く）。cmd が応答に出る経路は増えていない。
+
+■観点3 起動・動作
+- コンパイル: javac --release 8 と --release 7（-Xlint:all）で、元のコードも修正コードもエラーなし。警告は serialVersionUID がないことだけで、元のコードにも同じ警告が出る。
+- 読み込み・起動: Jetty に登録して起動でき、static 初期化（Pattern.compile）でも例外は出ない。全リクエストに応答した。
+- 正常な入力: パラメータなし（specify a command）、foo、空文字列、hello world、x+y、日本語、VALID、前後の空白、a_b、絵文字、{0} で、応答の本文とログの内容は元のコードと完全に同じ。違うのは cmd=valid（および HEAD の valid、cmd=valid が先頭の重複）のときに good が出てログに書かれなくなった点だけで、CWE-597 の修正による意図どおりの変化（説明にも書かれている）。タブなどの制御文字が「_」になる変化も説明のとおりで、コマンド名としては問題にならない。
+
+■指摘（不備ではないもの）
+- U+202E などの \p{Cf} は残る（上記。説明の注意点どおり）。
+- 不正な UTF-8 のクエリで Jetty が返す 400 のエラーページにスタックトレースが出るのは、コンテナの設定（テスト用の組み込み Jetty の既定のエラーハンドラ）によるもので、元のコードでも同じ。サーブレットの修正とは関係ない。
+- テストの環境について: JVM が日本語のロケールだと SimpleFormatter の書式が「1月 02, 2027 … 午前」「情報:」になるため、判定の記録の書式に合わせて -Duser.language=en -Duser.country=US で確かめた（無害化の結果はロケールに関係しない）。
+- サーバは JettyHarness の同じプロセスの中で起動して止めた（使ったポート 37065・38339・42287・43323）。終わった後、これらのポートで待ち受けがないことを ss -ltn で確かめた。ブラウザは使っていない。
+
+---
+
+## No.99 SARD 1571 Target99.java
+
+- 修正の種類: XSS以外
+- **検証結果: 問題なし**
+- 検証のトークン量: 新規 79,983（入力 30 ／ キャッシュ作成 48,034 ／ 出力〔推定〕 31,919）、キャッシュ読込 766,901、リクエスト 15 回
+
+### 検証の記録
+
+対象: $R/given/fix/Target99.java（元のコードの Target99.java の位置に置いたもの）。説明: $R/given/修正コードの説明_XSS以外.md
+確認の環境: JDK 17（$R/jdk17）、javax.servlet-api 3.1.0 と Jetty 9.4.53（Maven Central から取得し、sha1 一致を確認）。
+  テスト用のコピー: 元のコードと修正コードの "/tmp" だけを $R/bench/base に置き換えたもの（origb / fixb）。/tmp のままのもの（orig / fix / fix7=--release 7）も同じサーバに載せた。
+  サーバは 127.0.0.1 のエフェメラルポートだけで待ち受けた（$R/bench/harness/Serve.java）。テスト: $R/bench/http_tests.sh（結果は $R/bench/http_tests.out）、$R/bench/race_swap.sh、$R/bench/harness/Direct.java。
+
+■ 観点1 脆弱性の修正（CWE-22/23 パストラバーサル。付随の CWE-772、ファイルの有無の推測）
+- コードを読んだ結果: 52行目で name を許可リスト `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` と matches()（全体一致）で照合し、合わなければファイルシステムに触れる前に IOException を投げて固定文字列を返す。/ と \ を含められないので 1 階層の名前しか表せない。先頭は英数字なので "." と ".." は通らない。文字クラスは ASCII だけ（UNICODE_CHARACTER_CLASS なし）。matches() は全体一致なので、末尾の改行で抜けることもない。57行目では正規化後の親が、正規化した基準ディレクトリと一致するかを確かめる。61行目は NOFOLLOW_LINKS 付きの isRegularFile、65行目は NOFOLLOW_LINKS 付きの newInputStream（O_NOFOLLOW）で開く。
+- HTTP で試した攻撃の入力（元のコードの漏えい → 修正コード）:
+  ../secret/secret.txt、..%2f…、%2e%2e%2f…、%2E%2E%2F…、重複パラメータ（先頭が攻撃: name=../…&name=hello.txt）、外を指すシンボリックリンク link_out、ディレクトリへのリンク経由 linkdir/secret.txt。
+  → 元のコードでは、どれも秘密の目印 SECRET-MARKER-42 が漏れた。修正コードでは、すべて 200 で "error reading from that name" になった（漏えいなし）。
+  実際の /tmp 版: name=../etc/passwd、../../../../etc/passwd、%2e%2e%2fetc%2fpasswd → 元のコードは /etc/passwd の内容を返した（内容は記録していない）。修正コードは --release 8 版も --release 7 版もエラーの文字列だけを返した。
+  /tmp の下位のパス（claude-1002/…/hello.txt）と、外へ出て戻るパス（../tmp/…/hello.txt）→ 元のコードは読めた。修正コードは拒否した。
+- 回り込みの入力: ..\（%5c）、二重エンコード（%252e…）、全角の ．．／、....//、..././、絶対パス、./hello.txt、../base/hello.txt、.、..、.hidden、NUL（%00、%00.png）、LF・CRLF 付き、前後の空白、;、129 文字、大文字のキー NAME → 修正コードでは、どれも固定のエラー文字列で、漏えいはない。過長 UTF-8（%c0%ae…）は Jetty が 400 で拒否した（元・修正とも同じ）。直接呼び出しでは、HTTP では送りにくい値（NUL だけ、U+2215 の「∕」、全角の ｈ、ゼロ幅空白、a\..\..\secret）も試し、すべてエラーになった。
+- TOCTOU: base/race を「通常のファイル」と「秘密へのシンボリックリンク」に rename で入れ替え続けながら、3000 回要求した。元のコード（origb）は 1799 回漏れた。修正コード（fixb）は 0 回だった（通常の内容 1215、エラー 1785）。NOFOLLOW_LINKS での open は、シンボリックリンクに対して「NOFOLLOW_LINKS specified」の IOException になることを、API を直接呼んで確かめた。
+- CWE-772: doGet を直接呼ぶハーネスで 2000 回呼び、別々の JVM で /proc/self/fd の数を数えた。元のコードは正常に読み終えた場合に 12→681 と増えた（リーク）。修正コードは 12→13 でほぼ変わらない。出力の途中で IOException が起きる場合も 13→13 で、try-with-resources で閉じられている。
+- ファイルの有無の推測: /tmp（テストでは base）の外を指す値は、ファイルがあっても（../secret/secret.txt）なくても（../secret/no-such.txt、../no-such-dir/x）応答のバイト列が同じだった（sha256 一致）。52行目の拒否はファイルシステムに触れる前に行われるので、時間の差も生じない。
+- ReDoS: 直接呼び出しで、長さ 100〜10,000,000 文字の値（英数字だけ、英数字と .、. だけ、-_、../ の繰り返し。それぞれ末尾だけを不一致にした値も）を測った。処理時間は 0.08〜0.8ms でほぼ一定で、長さに応じて増えない（{0,127} で上限があり、入れ子の量指定子もない）。
+- 説明の「注意点」で直していないとしたもの:
+  - ファイルの内容の HTML エスケープなし（XSS）: 修正の対象外として親が指定したもの。妥当。修正後も <b>x</b> がそのまま出ることを確かめた（元と同じ）。
+  - msg の未使用: 脆弱性ではない。妥当。
+  - 認証なし: 元の機能（/tmp のファイルを表示する）の要件に関わるので、追加しないのは妥当。
+  - ハードリンク: base に置いた秘密ファイルへのハードリンク hl は、元・修正とも読めた（説明どおり）。/tmp に書き込めるローカルの利用者が仕掛ける必要がある。この環境では fs.protected_hardlinks=1 で、他人のファイルへのリンクは作れない。また、元のコードにもあり、修正で入ったものでもないので、不備としない。
+  - 確認の後で FIFO に差し替えると open が止まりうる点: これもローカルの利用者による競合が前提。元のコードは FIFO を指定すると必ず止まっていた（テストでタイムアウトを確認）ので、修正で悪くなってはいない。不備としない。
+  - /tmp の中のファイルの有無が分かる点、大きなファイルをすべて出力する点: 表示の機能そのものなので妥当。
+
+■ 観点2 新しい問題
+- 例外: 検証で拒否したとき（IOException）も、toPath() の InvalidPathException なども、catch(Exception) で受けて固定文字列を返す。直接呼び出しでも、サーブレットの外へ例外は出なかった（出力の途中で IOException を起こした場合は外へ出るが、元のコードと同じ挙動）。
+- ReDoS なし（上記）。Pattern は static final で、スレッド間で共有しても安全（Matcher は要求ごとに作る）。
+- 別の経路の開放はない。doPost は未実装のままで、405 になる（元と同じ）。中へのシンボリックリンク（link_in）、ディレクトリ、FIFO は開かずにエラーにする。FIFO で止まる問題が、むしろ直っている。
+- 新しい脆弱性は見つからなかった。
+
+■ 観点3 起動・動作
+- コンパイル: javac --release 7 と --release 8（-Xlint:all）で、エラーなし。警告は serialVersionUID の 1 件だけで、元のコードと同じ。
+- 起動: Jetty 9.4 に載せて動かした（--release 8 版と --release 7 版の両方）。
+- 正常な入力 15 件（name なし、msg だけ、hello.txt、report-2024_v1.0.txt、empty.txt、CRLF、末尾改行なし、UTF-8 の内容、a..b、x.、128 文字の名前、存在しない名前、読めない名前（000）、空文字、msg 付き）で、元と修正の応答を比べた。ヘッダ（Date を除く）と本文がバイト単位で一致した。Content-Type は text/html のまま。
+- 意図した機能の狭まり（説明の「変わる点」に明記。判定時の修正案の「許可リスト」とも合う）: 下位ディレクトリのファイル、空白・+・英数字以外を含む名前、先頭が . の名前、129 文字以上の名前、base の中を指すシンボリックリンクは読めなくなる。テストでもそのとおりだった。意図しない変化ではないので、不備としない。
+
+■ 気づいた指摘（不備ではない）
+- 修正後も、/tmp の直下の、他のプログラムの一時ファイルは名前が分かれば読める（元の機能の範囲内。説明のとおり、専用ディレクトリにするのが望ましい）。
+- XSS（内容を HTML エスケープせずに出力する点）は残る（今回の対象外）。
+
+---
+
+## No.100 SARD 1582 Target100.java
+
+- 修正の種類: XSS以外
+- **検証結果: 問題なし**
+- 検証のトークン量: 新規 119,841（入力 54 ／ キャッシュ作成 77,687 ／ 出力〔推定〕 42,100）、キャッシュ読込 1,709,908、リクエスト 27 回
+
+### 検証の記録
+
+対象: $R/given/fix/Target100.java（元のコードの Target100.java の位置に置いたもの）。元のコード $R/orig/Target100.java と比べて確かめた。
+使ったもの: JDK 17（$R/jdk17）、Maven Central から取得した javax.servlet-api 4.0.1、tomcat-embed-core 9.0.125、tomcat-annotations-api 9.0.125（sha1 を照合済み）、python3。
+自作のテスト: $R/bench/harness/UnitTest.java（スタブの request/response/ServletContext で service() を呼び、レスポンスと ServletContext.log に渡る文字列を記録する）、$R/bench/harness/TomcatRun.java（組み込み Tomcat を 127.0.0.1 の空きポートだけで起動し、クエリのバイト列をそのまま送る）、$R/bench/check_dump.py、$R/bench/analyze_log.py。
+スタブのテストでは、getParameter がリテラルと別のオブジェクトを返すよう new String で渡した（intern した定数を渡すと、元のコードの == 比較が真になり、CWE-597 を再現できないため）。
+
+■ 観点1 脆弱性の修正
+(1) CWE-117（ログインジェクション。元 42 行目 → 修正 54 行目）
+- 修正 36〜37 行目の Pattern "[\p{Cc}\p{Zl}\p{Zp}\p{Cf}]" で、cmd の中の制御文字（C0・DEL・C1）、U+2028、U+2029、書式制御文字を "_" に置き換えてから sctx.log に渡している。cmd がログに出るのはこの 1 か所だけで、ほかの経路はない。
+- スタブで個別の入力を確認: CR 単独＋偽のログ行、CRLF、LF、NEL（U+0085）、U+2028、U+2029、VT、FF、U+001C〜U+001F、ESC[2J、ESC]0;…BEL、CSI（U+009B）、DEL、NUL、タブ、RLO（U+202E）、LRI/PDI（U+2066/U+2069）、ZWSP、BOM、SHY、ALM（U+061C）、LRM、ZWJ、補助面のタグ文字（U+E0001、U+E0041。サロゲートペアごと "_" 1 個になる）、"\r\r\r\n\n\n"。元のコードでは LF 以外がすべてそのまま残り、修正コードではすべて "_" になった。置き換え文字列 "_" は固定で、"$1\0" のような入力もそのまま（グループ参照として解釈されない）。
+- 全コードポイントの網羅確認: U+0000〜U+10FFFF のすべて（サロゲートは単独の char として）について "a"+文字+"b" を送り、ログの値を Character.getType から求めた期待値と比べた。不一致 0、例外 0、置き換え 228 文字（Cc 65、Cf 161、Zl 1、Zp 1）。ログのメッセージに残った行区切り（LF, VT, FF, CR, U+001C〜U+001E, U+0085, U+2028, U+2029）0 件、Cc/Cf 0 件。元のコードでは 227 文字が不一致で、行区切り 9 種が残った。
+- 別の Unicode データとの照合: サロゲートの範囲を除く全コードポイントを連結した 1 つの値（1,112,064 文字）を送り、ログのメッセージを Python（Unicode 16.0）で調べた。修正コード: splitlines で 1 行、universal newlines（CR/LF/CRLF）で 1 行、双方向の埋め込み・上書き・分離の文字は 0 件。元のコード: splitlines で 10 行、universal newlines で 2 行。
+- 実際のコンテナで確認（組み込み Tomcat 9.0.125、127.0.0.1 のみで待ち受け、URIEncoding=UTF-8 と ISO-8859-1）: %0d のあとに Tomcat のログ形式をまねた偽のエントリ（FAKE1）を付けた値、%0d%0a、%0a、%c2%85、%e2%80%a8、%e2%80%a9、%0b/%0c/%1c/%1d/%1e、%1b%5b2J、%1b%5d0;…%07、%c2%9b、%e2%80%ae、%00、不正な UTF-8（%ff%fe）、同名パラメータの重複（cmd=abc&cmd=x%0d…、cmd=x%0d…&cmd=valid）、ISO-8859-1 での %85・%9b・%c2%85・%e2%80%a8 を送り、ServletContext.log の出力ファイル（java.util.logging の FileHandler、UTF-8）を LF 区切り・Java readLine 相当・Python splitlines の 3 通りで読んだ。元のコード（UTF-8）: readLine 相当で偽の行 4 行（日時で始まる偽のエントリ 1 行を含む）、splitlines で偽の行 12 行。ファイルに CR・VT・FF・ESC・BEL・NUL・U+0085・U+009B・U+2028/2029・U+202E が残った。ISO-8859-1 でも偽の行が出た。修正コード（UTF-8・ISO-8859-1 とも）: どの読み方でも行数＝エントリ数で、偽の行 0、ファイルに LF 以外の制御文字・行区切り・RLO は 0。偽のエントリの本文は "invalid command: x_2027-01-02 … FAKE1 …" のように同じ行の中に閉じ込められた。
+- 以上から、判定の記録の CWE-117（CR・NEL・U+2028/2029・ESC などが残る）は、どの経路・符号化でも直っている。
+(2) CWE-597（元 39 行目 → 修正 50 行目 "valid".equals(cmd)）
+- スタブ: 元のコードは cmd=valid（別オブジェクト）で "good" が出ず "invalid command: valid" がログに出た。修正コードは "good" が出てログには書かれない。"Valid"、"VALID"、" valid"、"valid "、"valid\n" は従来どおり不正なコマンドとしてログへ（大文字小文字・空白の違いで valid 扱いにならない）。
+- Tomcat: 修正コードは cmd=valid で本文に good（UTF-8・ISO-8859-1 とも）、元のコードは出ない。直っている。
+(3) 説明の「注意点」の妥当性
+- XSS 対象外: レスポンスは固定文字列だけ。全テストで cmd（<script> や FAKE を含む値）がレスポンスに出ないことを確認した。妥当。
+- ログを HTML で表示する画面での二次的な XSS: このコードの外の表示側の問題で、判定の記録でも範囲外としている。妥当。
+- 同じ行の中に攻撃者の文字列が残る: 行の先頭にはコンテナの日時と "invalid command: " が必ず付くことを Tomcat の出力で確認した。CWE-117 の対策（行の区切りを無害化）としては足りており、妥当。
+- "_" への置き換えで元の値を復元できない、長さを制限していない: 判定の記録の指摘ではなく、脆弱性にはならない。妥当。
+- サロゲートの片割れを置き換えない: 単独サロゲートは値に残る（スタブで確認）が、改行・端末制御にはならない。Tomcat の UTF-8 の復号では不正なバイト列は U+FFFD になり、片割れは生じなかった。妥当。
+- Unicode のバージョンに依存する: 確かめた（下の指摘を参照）。
+- 使っていない import Logger を残した、コンテナ側のエスケープに頼らない: 問題なし。
+
+■ 観点2 新しい問題
+- 例外: cmd は直前で null を確かめており、matcher(null) にはならない。全コードポイント・不正な UTF-8・巨大な入力で例外 0。static 初期化子の Pattern.compile も成功（クラスの読み込み・Tomcat への登録ができた）。
+- ReDoS: 1 文字の文字クラスだけで、バックトラックは起きない。長さ 1,000〜4,000,000 文字で処理時間を測った（5 回の最小値）。修正コード: ASCII 0.28→1.91→2.45→21.9→79.3ms、全部制御文字 0.21→…→56.5→225ms、CR/x/U+2028 の混合 …44.2→186ms、補助面の Cf …34.2→141ms、単独サロゲート …44.5→177ms、LF だけ …72.0→280ms。どれも長さに比例（100 万→400 万で約 4 倍）。実際は Tomcat のヘッダ上限（既定 8KB）で値の長さが頭打ちになる。
+- スレッド安全性: Pattern を static で共有し、Matcher は呼び出しごとに作っている。32 スレッド×2 万回の同時呼び出しで、ログの値の誤り 0。
+- 別の経路の開放: 分岐とログ出力の位置は元のまま。valid は "good" を出すだけで、ほかの処理はない。同名パラメータの重複、パラメータ名の大文字（CMD）、POST（405）でも新しい経路はなかった。
+- 修正で入った新しい脆弱性は見つからなかった。
+
+■ 観点3 起動・動作
+- javac --release 8 と --release 7（-Xlint:all、-encoding UTF-8）で、元のコード・修正コードともコンパイル成功（警告は serialVersionUID だけで、元のコードと同じ）。javap で、static 初期化子での Pattern.compile、equals、matcher().replaceAll("_") の呼び出しを確認。
+- ファイルは UTF-8・LF、コメントに \u エスケープはない。
+- 組み込み Tomcat で読み込み・起動・応答ができた（200）。正常な入力での応答を元のコードと比べた: cmd なし →「specify a command」、cmd=abc / ls+-la / 日本語 / 空文字 → 本文は空でログに "invalid command: <値>"（値は元と同じ）、Content-Type text/html、出力の HTML も元と同じ。変わったのは (a) cmd=valid で good が出てログに書かなくなった（CWE-597 の修正による意図した変化）と、(b) タブ・C1・書式制御文字（ZWJ など）が、ログ上で "_" になること（説明の 3.2 に記載）だけ。
+
+■ 指摘（不備ではない）
+- 説明の 3.2「正規表現を事前にコンパイルしたので、元の String.replaceAll より軽い」は、測定と合わない。ASCII 400 万文字で修正コード 79ms、元のコード 18ms など、修正コードのほうが遅い（Unicode のカテゴリ判定のため）。ただし長さに比例しており、ヘッダの上限もあるので、DoS にはならない。
+- どの文字が \p{Cf} に入るかは、実行する JVM の Unicode のバージョンで決まる。JDK 17（Unicode 13）では、Unicode 14〜16 で追加された書式制御文字 9 個（U+0890、U+0891、U+13439〜U+1343F）は置き換わらなかった（Python の Unicode 16 との照合で確認）。どれも行区切りや双方向の制御ではなく、影響はない。また、Java 8（Unicode 6.2）で動かす場合は、Unicode 6.3 で追加された U+061C と U+2066〜U+2069（双方向の分離）が置き換わらないはずである（Java 8 は手元になく、実行では確かめていない。推論）。これらは表示の向きを変えるだけで、行を分けることはできない。判定の記録の修正の対象（CR・NEL・U+2028/2029・ESC などの行区切り・制御文字）は \p{Cc}・\p{Zl}・\p{Zp} で、どの JVM でも同じように置き換わる。
+- 実行できなかった確認: Java 7/8 の実行環境での動作（JDK 17 だけを使う指示のため）。代わりに --release 7/8 でのコンパイルと、上の推論で確かめた。
+- テストのサーバは、各回とも自分で停止し（System.exit）、`ss -ltnp` で java の待ち受けが残っていないこと、TomcatRun のプロセスが残っていないことを確認した。ブラウザは使っていない。
